@@ -1,6 +1,7 @@
 /**
  * 企业问答新问题 → 测试号模板消息，逐个推给开发小组
- * 开发小组 = metadata.cnt_dev 第 5 位为 1（算法同登录后 USER_TYPE_CNT_DEV）且未注销（status!==3）且已绑微信（value.wxu）
+ * 开发小组 = metadata.cnt_dev 第 5 位为 1（分字段存在时优先；否则按聚合 type 掩码 0x10 位兜底，
+ * 算法同登录后 USER_TYPE_CNT_DEV）且未注销（status!==3）且已绑微信（value.wxu）
  */
 import { getMpAccessToken, ACCESS_TOKEN_KEY } from "./wx-mp.js";
 import { listKvUserStorageKeys, readKvUserByStorageKey } from "./kv-secure.js";
@@ -38,7 +39,12 @@ export function isDevTeamMember(row) {
   if (!row) return false;
   const role = roleOf(row);
   if (role.status === 3) return false;
-  return cntDevBitOn((row.metadata || {}).cnt_dev) === 1;
+  const meta = row.metadata || {};
+  if (meta.cnt_dev != null && String(meta.cnt_dev).trim() !== "") {
+    return cntDevBitOn(meta.cnt_dev) === 1;
+  }
+  /** VPS KV 为聚合九位掩码模型（type_layout=v2，无 cnt_dev 分字段）：兜底按聚合掩码第 5 位（0x10）判定 */
+  return (role.typeMask & 0x10) !== 0;
 }
 
 export function normalizeQuestion(q) {
@@ -138,6 +144,23 @@ export async function forgetQaCode(kv, code) {
   await kv.delete(QA_CODE_PREFIX + Number(code));
 }
 
+/** 录制总开关（M5）：agentChatRecordEnabled（user_settings.__system__，默认开） */
+async function recordEnabled(d1) {
+  try {
+    const row = await d1
+      .prepare("SELECT settings_json FROM user_settings WHERE user_id = ?")
+      .bind("__system__")
+      .first();
+    if (!row || !row.settings_json) return true;
+    const obj = JSON.parse(String(row.settings_json));
+    const sw = obj && obj.agentChatRecordEnabled;
+    if (sw === undefined || sw === null) return true;
+    return !(Number(sw) === 0 || sw === false);
+  } catch (e) {
+    return true;
+  }
+}
+
 /**
  * @returns {Promise<{ skipped?: string, recipients?: number, sent?: number, failed?: any[] }>}
  */
@@ -145,6 +168,11 @@ export async function notifyDevTeamOfNewQuestion(env, kv, d1, qa) {
   if (!qa || !kv || !d1) return { skipped: "no_binding" };
   if (qa.answer_mode === "gold") return { skipped: "gold" };
   if (!env.WX_MP_APPID || !env.WX_MP_APPSECRET) return { skipped: "no_mp" };
+  // M5：录制总开关关闭 → 停止微信通知
+  if (!(await recordEnabled(d1))) {
+    console.log("[wx-notify] skipped: recording_disabled", qa.id);
+    return { skipped: "recording_disabled" };
+  }
 
   const stats = {};
   const openids = await listDevTeamOpenids(kv, env, stats);
@@ -158,10 +186,18 @@ export async function notifyDevTeamOfNewQuestion(env, kv, d1, qa) {
     .catch(() => {});
   const q = String(qa.question || "").replace(/\s+/g, " ").trim();
   const a = String(qa.reply_text || "").replace(/\s+/g, " ").trim();
+  // 模板附件数摘要（R8 §9）
+  const attachCount =
+    (Array.isArray(qa.question_attachments) ? qa.question_attachments.length : 0) +
+    (Array.isArray(qa.reply_attachments) ? qa.reply_attachments.length : 0);
+  const attachNote = attachCount ? "（附 " + attachCount + " 张图）" : "";
   const data = {
     question: { value: "【" + code + "】" + (q.length > QUESTION_MAX ? q.slice(0, QUESTION_MAX) + "…" : q) },
     answer: { value: a ? (a.length > ANSWER_MAX ? a.slice(0, ANSWER_MAX) + "…" : a) : "（无）" },
-    hint: { value: "要发布标准答，直接回复：" + code + " 加空格再写答案" },
+    hint: {
+      value:
+        "要发布标准答，直接回复：" + code + " 加空格再写答案" + attachNote,
+    },
     category: { value: CATEGORY_LABEL[qa.category] || qa.category || "其他" },
     mode: { value: MODE_LABEL[qa.answer_mode] || qa.answer_mode || "未知" },
     asker: { value: maskPhone(qa.user_phone) },

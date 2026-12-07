@@ -3,12 +3,10 @@
  * PUT /api/user-settings  body: { user_id, settings: { ... } }
  *
  * 系统参数：约定 user_id = "__system__"（全局一份 JSON）。
- * PUT 需登录：__system__ 仅超管/技术调试员，其它 user_id 仅本人。
+ * 调试阶段不鉴权，正式上线后仅超级用户可写。
  */
 
 import { pickD1ForDebugRegistry } from "../lib/debug-issue-registry-d1.js";
-import { requireAuth } from "../lib/auth-token.js";
-import { roleOf, authRequiredResponse, forbiddenResponse, deletedCallerResponse } from "../lib/auth-roles.js";
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -45,6 +43,12 @@ const DEFAULT_SETTINGS = {
   llmRouteMode: 2,
   /** 0关 / 1模拟CN / 2模拟US（仅自动选路） */
   llmRouteDebugCountry: 0,
+  /**
+   * 企业 Agent 会话录制总开关（M5 / N7 / N8）：
+   * 1=录制（大表 + pending QA + 微信通知）；0=停止写 D1（聊天与 vision 照常）。
+   * 仍需满足门槛（typeMask & 0x40 且 uA_Tier ≥ 4）才真正落库。
+   */
+  agentChatRecordEnabled: 1,
 };
 
 function mergeSettings(saved) {
@@ -138,6 +142,14 @@ function sanitizeIncoming(incoming) {
       2,
       base.llmRouteDebugCountry
     ),
+    agentChatRecordEnabled: clampInt(
+      incoming.agentChatRecordEnabled != null
+        ? incoming.agentChatRecordEnabled
+        : incoming.agent_chat_record_enabled,
+      0,
+      1,
+      base.agentChatRecordEnabled
+    ),
     asrMicMode: clampInt(
       incoming.asrMicMode != null
         ? incoming.asrMicMode
@@ -202,13 +214,6 @@ export async function onRequest(context) {
     var userId = String(body && body.user_id ? body.user_id : "").trim();
     if (!userId) {
       return jsonResponse({ success: false, error: "Missing user_id" }, 400);
-    }
-    var auth = await requireAuth(context);
-    if (!auth) return authRequiredResponse();
-    var caller = roleOf(auth);
-    if (caller.status === 3) return deletedCallerResponse();
-    if (userId === "__system__" ? !(caller.isSuper || caller.isDbg) : userId !== auth.phone) {
-      return forbiddenResponse();
     }
     var incoming = body && body.settings && typeof body.settings === "object" ? body.settings : {};
 

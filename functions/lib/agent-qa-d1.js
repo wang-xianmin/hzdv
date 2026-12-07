@@ -136,14 +136,49 @@ export function qaVectorId(goldId) {
   return QA_VECTOR_ID_PREFIX + String(goldId || "").trim();
 }
 
+/** attachments_json 契约项压缩（N6 / P7 / Q3）：字段固定，禁自由结构 */
+function compactAttachments(list) {
+  const arr = Array.isArray(list) ? list : [];
+  return arr.slice(0, 10).map((a) => {
+    const o = {
+      attachment_id: String((a && a.attachment_id) || ""),
+      r2_key: String((a && a.r2_key) || ""),
+      mime: String((a && a.mime) || ""),
+      bytes: Number((a && a.bytes) || 0),
+      sha256: String((a && a.sha256) || ""),
+      caption: String((a && a.caption) || "").slice(0, 500),
+      source: String((a && a.source) || "user"),
+      sort_order: Number((a && a.sort_order) || 1),
+      created_at: Number((a && a.created_at) || 0),
+      status: String((a && a.status) || "active"),
+    };
+    if (a && a.ocr_text) o.ocr_text = String(a.ocr_text).slice(0, 2000);
+    if (a && a.width != null) o.width = Number(a.width) || 0;
+    if (a && a.height != null) o.height = Number(a.height) || 0;
+    if (a && a.truncated) o.truncated = true;
+    return o;
+  });
+}
+
 const QA_EXTRA_COLUMNS = [
   ["q_embed", "q_embed TEXT"],
   ["ask_count", "ask_count INTEGER NOT NULL DEFAULT 1"],
   ["q_variants", "q_variants TEXT NOT NULL DEFAULT '[]'"],
   ["last_asked_at", "last_asked_at INTEGER"],
   ["wx_code", "wx_code INTEGER"],
+  // R8/D1：QA 附件双列 + 软删列 + 保留期计时列（MF1：现网 agent_enterprise_qa 无 updated_at）
+  ["question_attachments_json", "question_attachments_json TEXT NOT NULL DEFAULT '[]'"],
+  ["reply_attachments_json", "reply_attachments_json TEXT NOT NULL DEFAULT '[]'"],
+  ["deleted_at", "deleted_at INTEGER"],
+  ["updated_at", "updated_at INTEGER"],
 ];
 let qaExtraColumnsReady = false;
+
+/** gold 双附件列（D3 对称；现网 gold 表无此列） */
+const GOLD_EXTRA_COLUMNS = [
+  ["question_attachments_json", "question_attachments_json TEXT NOT NULL DEFAULT '[]'"],
+  ["reply_attachments_json", "reply_attachments_json TEXT NOT NULL DEFAULT '[]'"],
+];
 
 async function ensureQaExtraColumns(d1) {
   if (qaExtraColumnsReady) return;
@@ -156,6 +191,24 @@ async function ensureQaExtraColumns(d1) {
     } catch (e) {
       /* ignore race */
     }
+  }
+  const ginfo = await d1.prepare(`PRAGMA table_info(agent_qa_gold)`).all();
+  const gcols = ((ginfo && ginfo.results) || []).map((r) => String(r.name || "").toLowerCase());
+  for (const [col, ddl] of GOLD_EXTRA_COLUMNS) {
+    if (gcols.indexOf(col) >= 0) continue;
+    try {
+      await d1.prepare(`ALTER TABLE agent_qa_gold ADD COLUMN ${ddl}`).run();
+    } catch (e) {
+      /* ignore race */
+    }
+  }
+  // MF1 回填兜底：老行 updated_at 以 created_at 起算（迁移 0007 已回填；此处保证 d1-init 路径也满足「回填 NULL=0」）
+  try {
+    await d1
+      .prepare(`UPDATE agent_enterprise_qa SET updated_at = created_at WHERE updated_at IS NULL`)
+      .run();
+  } catch (e) {
+    /* ignore: updated_at 尚未就绪 */
   }
   qaExtraColumnsReady = true;
 }
@@ -192,14 +245,17 @@ export async function insertEnterpriseQa(d1, row) {
   await d1
     .prepare(
       `INSERT INTO agent_enterprise_qa (
-        id, created_at, session_id, user_phone,
+        id, created_at, updated_at, session_id, user_phone,
         question, category, category_source, intent_tier, intent_catalog,
         answer_mode, reply_text, hits_json,
+        question_attachments_json, reply_attachments_json,
         review_status, model_badge, locale
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
     )
     .bind(
       id,
+      created_at,
+      // MF1：insert 时初始化 updated_at = created_at（老行由迁移回填）
       created_at,
       String((row && row.session_id) || "").slice(0, 80),
       String((row && row.user_phone) || "").slice(0, 32),
@@ -211,6 +267,8 @@ export async function insertEnterpriseQa(d1, row) {
       normalizeAnswerMode(row && row.answer_mode),
       String((row && row.reply_text) || "").slice(0, 8000),
       JSON.stringify(hits),
+      JSON.stringify(compactAttachments(row && row.question_attachments)),
+      JSON.stringify(compactAttachments(row && row.reply_attachments)),
       String((row && row.model_badge) || "").slice(0, 80),
       String((row && row.locale) || "").slice(0, 16)
     )
@@ -265,6 +323,10 @@ function mapQaRow(r) {
     q_variants: parseJsonArray(r.q_variants).map(String),
     last_asked_at: r.last_asked_at != null ? Number(r.last_asked_at) : null,
     wx_code: r.wx_code != null ? Number(r.wx_code) : null,
+    question_attachments: parseJsonArray(r.question_attachments_json),
+    reply_attachments: parseJsonArray(r.reply_attachments_json),
+    deleted_at: r.deleted_at != null ? Number(r.deleted_at) : null,
+    updated_at: r.updated_at != null ? Number(r.updated_at) : Number(r.created_at) || 0,
   };
 }
 
@@ -283,6 +345,8 @@ function mapGoldRow(r) {
     bind_item_ids: parseJsonArray(r.bind_item_ids).map(String),
     vector_id: r.vector_id || null,
     published_at: r.published_at != null ? Number(r.published_at) : null,
+    question_attachments: parseJsonArray(r.question_attachments_json),
+    reply_attachments: parseJsonArray(r.reply_attachments_json),
   };
 }
 
@@ -358,7 +422,8 @@ export async function updateEnterpriseQaReview(d1, id, patch) {
         review_note = ?,
         corrected_category = ?,
         corrected_reply = ?,
-        corrected_hit_ids = ?
+        corrected_hit_ids = ?,
+        updated_at = ?
        WHERE id = ?`
     )
     .bind(
@@ -368,10 +433,44 @@ export async function updateEnterpriseQaReview(d1, id, patch) {
       corrected_category,
       corrected_reply,
       JSON.stringify(corrected_hit_ids || []),
+      // MF4 刷新点 1/6：人工修订保存 → 重置保留期计时
+      nowMs(),
       String(id)
     )
     .run();
 
+  return getEnterpriseQa(d1, id);
+}
+
+/**
+ * 更新 QA 行的附件双列（side=a final 化 / 补图），并刷新 updated_at（MF4 刷新点 6）。
+ */
+export async function updateQaAttachments(d1, qaId, patch) {
+  await ensureAgentQaTables(d1);
+  const id = String(qaId || "");
+  if (!id) throw new Error("缺少 qa_id");
+  const cur = await getEnterpriseQa(d1, id);
+  if (!cur) throw new Error("记录不存在");
+  const p = patch || {};
+  const question =
+    p.question_attachments != null
+      ? compactAttachments(p.question_attachments)
+      : cur.question_attachments;
+  const reply =
+    p.reply_attachments != null
+      ? compactAttachments(p.reply_attachments)
+      : cur.reply_attachments;
+  const t = nowMs();
+  await d1
+    .prepare(
+      `UPDATE agent_enterprise_qa
+          SET question_attachments_json = ?,
+              reply_attachments_json = ?,
+              updated_at = ?
+        WHERE id = ?`
+    )
+    .bind(JSON.stringify(question), JSON.stringify(reply), t, id)
+    .run();
   return getEnterpriseQa(d1, id);
 }
 
@@ -446,7 +545,7 @@ export async function publishQaFromReview(d1, qaId, opts) {
       : [];
 
   const t = nowMs();
-  let goldId = qa.published_gold_id || "";
+  let goldId = String((opts && opts.gold_id) || "") || qa.published_gold_id || "";
   if (goldId) {
     const existing = await getQaGold(d1, goldId);
     if (!existing) goldId = "";
@@ -459,8 +558,9 @@ export async function publishQaFromReview(d1, qaId, opts) {
       `INSERT INTO agent_qa_gold (
         id, source_qa_id, created_at, updated_at, is_active,
         question_canonical, question_variants, category,
-        answer_kind, reply_text, bind_item_ids, vector_id, published_at
-      ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+        answer_kind, reply_text, bind_item_ids, vector_id, published_at,
+        question_attachments_json, reply_attachments_json
+      ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         source_qa_id = excluded.source_qa_id,
         updated_at = excluded.updated_at,
@@ -472,7 +572,9 @@ export async function publishQaFromReview(d1, qaId, opts) {
         reply_text = excluded.reply_text,
         bind_item_ids = excluded.bind_item_ids,
         vector_id = excluded.vector_id,
-        published_at = excluded.published_at`
+        published_at = excluded.published_at,
+        question_attachments_json = excluded.question_attachments_json,
+        reply_attachments_json = excluded.reply_attachments_json`
     )
     .bind(
       goldId,
@@ -486,7 +588,9 @@ export async function publishQaFromReview(d1, qaId, opts) {
       reply_text,
       JSON.stringify(bind_item_ids),
       vector_id,
-      t
+      t,
+      JSON.stringify(compactAttachments((opts && opts.question_attachments) || qa.question_attachments)),
+      JSON.stringify(compactAttachments((opts && opts.reply_attachments) || qa.reply_attachments))
     )
     .run();
 
@@ -495,13 +599,20 @@ export async function publishQaFromReview(d1, qaId, opts) {
       `UPDATE agent_enterprise_qa SET
         review_status = 'published',
         publish_target = ?,
-        published_gold_id = ?
+        published_gold_id = ?,
+        updated_at = ?
        WHERE id = ?`
     )
-    .bind(answer_kind, goldId, qa.id)
+    // MF4 刷新点 2：发布 → 重置保留期计时
+    .bind(answer_kind, goldId, t, qa.id)
     .run();
 
   return getQaGold(d1, goldId);
+}
+
+/** 供调用方预先生成 gold id（R2 复制必须先于 gold 行落库） */
+export function newGoldId() {
+  return newId();
 }
 
 export async function unpublishQaGold(d1, goldId) {
@@ -515,18 +626,49 @@ export async function unpublishQaGold(d1, goldId) {
     )
     .bind(t, String(goldId))
     .run();
+  // MF4 刷新点 3：下架 → 源 QA 保留期重新计时
+  if (gold.source_qa_id) {
+    await d1
+      .prepare("UPDATE agent_enterprise_qa SET updated_at = ? WHERE id = ?")
+      .bind(t, String(gold.source_qa_id))
+      .run();
+  }
   return getQaGold(d1, goldId);
 }
 
-/** 嵌入文本：规范问 + 变体 */
+/**
+ * QA 行可检索文本（M6）：用户文本 + caption/OCR 摘要。
+ * 只取纯文本摘要，绝不把 attachments_json / base64 混入嵌入文本。
+ */
+export function qaEmbeddingText(row) {
+  const q = String((row && row.question) || "").trim();
+  const atts = parseJsonArray(row && row.question_attachments_json);
+  const caps = [];
+  for (const a of atts) {
+    const cap = String((a && a.caption) || "").trim();
+    const ocr = String((a && a.ocr_text) || "").trim();
+    if (cap) caps.push(cap);
+    else if (ocr) caps.push(ocr.slice(0, 200));
+  }
+  if (!caps.length) return q;
+  return (q + " " + caps.join(" ").slice(0, 500)).trim();
+}
+
+/** 嵌入文本：规范问 + 变体（含附件配文 caption，M6：文本+caption 语义） */
 export function goldEmbeddingTexts(gold) {
   const texts = [];
+  const captions = [];
+  for (const a of (gold && gold.question_attachments) || []) {
+    const cap = String((a && a.caption) || "").trim();
+    if (cap) captions.push(cap);
+  }
+  const capSuffix = captions.length ? " " + captions.join(" ").slice(0, 500) : "";
   const main = String((gold && gold.question_canonical) || "").trim();
-  if (main) texts.push(main);
+  if (main) texts.push(main + capSuffix);
   const variants = (gold && gold.question_variants) || [];
   for (const v of variants) {
     const t = String(v || "").trim();
-    if (t && texts.indexOf(t) < 0) texts.push(t);
+    if (t && texts.indexOf(t + capSuffix) < 0) texts.push(t + capSuffix);
   }
   return texts.length ? texts : main ? [main] : [];
 }
