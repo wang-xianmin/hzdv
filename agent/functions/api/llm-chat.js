@@ -1236,7 +1236,7 @@ export async function onRequest(context) {
   }
 }
 
-async function handleLlmChat(env, body, reqOpts) {
+export async function handleLlmChat(env, body, reqOpts) {
   const message = String(body.message || body.prompt || "").trim();
   if (!message) {
     return jsonResponse({ success: false, error: "缺少 message" }, 400);
