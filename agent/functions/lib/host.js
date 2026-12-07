@@ -11,11 +11,45 @@ export {
 } from "../../../functions/lib/kv-binding.js";
 
 export {
+  pickD1Binding,
+  pickR2Binding,
+} from "../../../functions/lib/cloudflare-bindings.js";
+
+export {
+  requireAgentSession,
+  resolvePersistGate,
+  agentSessionErrorResponse,
+} from "../../../functions/lib/agent-session.js";
+
+export {
+  ensureAgentChatTables,
+  ensureConversation,
+  insertChatMessage,
+  buildConversationTitle,
+  getConversationOwner,
+} from "../../../functions/lib/agent-chat-store.js";
+
+export {
+  getAttachmentStash,
+  chatStashKey,
+  qaStashKey,
+  buildAttachmentMeta,
+  ATTACH_SCOPE_CHAT,
+  ATTACH_SCOPE_QA,
+  REASON_ATTACH_EPHEMERAL_REJECTED,
+} from "../../../functions/lib/agent-attachments.js";
+
+export {
   assertOpsAccess,
   assertHeroOpsAccess,
   assertAnyLoginAccess,
   opsAuthErrorResponse,
 } from "../../../functions/lib/ops-auth.js";
+
+export {
+  assertTranslatorAccess,
+  translatorAuthErrorResponse,
+} from "../../../functions/lib/translator-auth.js";
 
 export {
   COMPANY_REF_HINT_ZH,

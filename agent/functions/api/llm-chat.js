@@ -4,13 +4,11 @@
  *
  * Body: { phone, message, modelId?: "auto" | <registry id>, lang?: "zh"|"en",
  *         history?: [{ role, content }] 近期对话（短期记忆）,
- *         memory?: string 前情摘要（更早对话的要点，见 /api/llm-summary）,
  *         stream?: true  → ③ 生成以 SSE 推送（delta/done + keepalive，破同步墙钟） }
  * Returns: JSON 包；或 stream 时 text/event-stream（event: meta|note|delta|done|error）
  *
  * 流式借鉴 Cloudflare Agents SDK：连接保持期间无同步墙钟硬限；: keepalive 防边缘空闲掐断；
- * 进度写入 KV（/api/llm-turn?turnId=）便于断线后续看；客户端断开后 waitUntil 后台写完。
- * ③ 亦可经 /api/llm-session WebSocket 推送（轻量会话壳，无 Durable Object）。
+ * 进度写入 KV（/api/llm-turn?turnId=）便于断线后续看。
  *
  * Auto：先用 VPS 上的 Qwen2.5-1.5B 分类器给消息定级（见 lib/intent.js），
  * 再按模型库（KV）里对应梯队的排序依次尝试：
@@ -38,6 +36,13 @@ import {
   COMPANY_PROMPT_ZH,
   COMPANY_PROMPT_EN,
 } from "../lib/host.js";
+import {
+  resolveChatPersistPlan,
+  loadAttachmentVision,
+  beginChatTurn,
+  finishChatTurn,
+  persistResult,
+} from "../lib/agent-persist.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
 import {
   chatCompletions,
@@ -63,7 +68,6 @@ import { createSseResponse } from "../lib/sse.js";
 import {
   newTurnId,
   saveAgentTurn,
-  createThrottledTurnSaver,
 } from "../lib/agent-turn-store.js";
 import { loadWebsearchRefineRules } from "../lib/websearch-refine-store.js";
 
@@ -83,12 +87,12 @@ function clampInt(v, min, max, fallback) {
 /** 短期记忆：规范化前端传来的 history */
 function normalizeChatHistory(raw) {
   if (!Array.isArray(raw)) return [];
-  const maxTurns = 24;
+  const maxTurns = 8;
   const maxPer = 500;
-  const maxTotal = 8000;
+  const maxTotal = 4000;
   const out = [];
   let total = 0;
-  for (let i = raw.length - 1; i >= 0 && out.length < maxTurns; i--) {
+  for (let i = 0; i < raw.length; i++) {
     const row = raw[i];
     if (!row || typeof row !== "object") continue;
     const role = row.role === "assistant" ? "assistant" : row.role === "user" ? "user" : "";
@@ -99,24 +103,10 @@ function normalizeChatHistory(raw) {
     content = content.slice(0, maxPer);
     if (total + content.length > maxTotal) break;
     total += content.length;
-    out.unshift({ role, content });
+    out.push({ role, content });
   }
+  if (out.length > maxTurns) return out.slice(-maxTurns);
   return out;
-}
-
-/** 前情摘要：客人本机保存的更早对话要点 */
-function normalizeChatMemory(raw) {
-  return String(raw || "").trim().slice(0, 600);
-}
-
-function chatMemoryBlock(memory, replyLang) {
-  const m = String(memory || "").trim();
-  if (!m) return "";
-  return replyLang === "en"
-    ? "\n\n[Earlier conversation summary] Key points from earlier in this chat, before the recent turns. Use them when the user refers back to something said before:\n" +
-        m
-    : "\n\n【前情摘要】以下是本次对话更早部分的要点（在下方近期对话之前），用户提到「前面说的」「之前」等时据此回答：\n" +
-        m;
 }
 
 function resolveOcrLimits(raw) {
@@ -487,10 +477,11 @@ function buildUserContent(message, ocr, useVision) {
       : "") || "";
   const parts = [{ type: "text", text: String(message || "") + (hint ? "\n" + hint : "") }];
   for (const img of images) {
-    const page = img.page != null ? "page-" + img.page : "page";
+    const page = img.label || (img.page != null ? "page-" + img.page : "page");
+    const cap = String((img && img.caption) || "").trim();
     parts.push({
       type: "text",
-      text: "\n[" + page + "]",
+      text: "\n[" + page + "]" + (cap ? " " + cap : ""),
     });
     parts.push({
       type: "image_url",
@@ -579,9 +570,7 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
     messages: [
       {
         role: "system",
-        content:
-          systemPrompt(replyLang, ocr, hasWeb, hasCatalog) +
-          chatMemoryBlock(opts && opts.memory, replyLang),
+        content: systemPrompt(replyLang, ocr, hasWeb, hasCatalog),
       },
       ...history,
       { role: "user", content: userContent },
@@ -692,9 +681,7 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
     messages: [
       {
         role: "system",
-        content:
-          systemPrompt(replyLang, ocr, hasWeb, hasCatalog) +
-          chatMemoryBlock(opts && opts.memory, replyLang),
+        content: systemPrompt(replyLang, ocr, hasWeb, hasCatalog),
       },
       ...history,
       { role: "user", content: userContent },
@@ -847,370 +834,369 @@ function failNote(attempt, uiLang) {
     : attempt.label + " 调用失败：" + why;
 }
 
-function attachWaitUntil(ssePack, waitUntil) {
-  if (ssePack && ssePack.finished && typeof waitUntil === "function") {
-    try {
-      waitUntil(ssePack.finished);
-    } catch (e) {}
+/**
+ * 持久化助手（R8 §8）：模型调用前写 user 行。
+ * 写失败不阻断对话——降级为 persist=skipped（零 D1 写或半写，详见日志）。
+ */
+async function persistBegin(env, plan, payload) {
+  const info = { conversation_id: "", message_id: "", assistant_message_id: "" };
+  if (!plan || !plan.enabled) return info;
+  try {
+    const head = await beginChatTurn(env, plan, payload);
+    info.conversation_id = String((head && head.conversation_id) || "");
+    info.message_id = String((head && head.message_id) || "");
+  } catch (e) {
+    console.error("[agent-chat] persist begin failed:", e);
+    plan.enabled = false;
+    plan.reason = "persist_write_failed";
   }
-  return ssePack && ssePack.response ? ssePack.response : ssePack;
+  return info;
+}
+
+/** 持久化助手：回复产出后写 assistant 行（v1 附件空）。 */
+async function persistFinish(env, plan, info, payload) {
+  const out = info || { conversation_id: "", message_id: "", assistant_message_id: "" };
+  if (!plan || !plan.enabled) return out;
+  try {
+    const tail = await finishChatTurn(
+      env,
+      plan,
+      Object.assign({ conversation_id: out.conversation_id }, payload || {})
+    );
+    out.assistant_message_id = String((tail && tail.assistant_message_id) || "");
+    out.conversation_id =
+      String((tail && tail.conversation_id) || out.conversation_id || "");
+  } catch (e) {
+    console.error("[agent-chat] persist finish failed:", e);
+  }
+  return out;
 }
 
 /**
- * SSE 或外部 eventSink（WebSocket）共用生成循环。
- * ctx.eventSink 存在时走 WS 壳；否则 createSseResponse。
+ * 附件 vision 合入 OCR 上下文（R8 §8.2 / §8.3）。
+ * persisted 与 ephemeral 都只读 chat-scope 对象；每页 ≤2.5MB，总 cap 6。
  */
-function runGenerateTransport(ctx, handler, onDisconnect) {
-  if (ctx.eventSink) {
-    const api = ctx.eventSink;
-    if (typeof api.setOnDisconnect === "function" && onDisconnect) {
-      api.setOnDisconnect(onDisconnect);
-    }
-    let resolveFinished;
-    const finished = new Promise(function (resolve) {
-      resolveFinished = resolve;
+function mergeAttachmentVision(ocr, attachVision) {
+  if (!attachVision || !attachVision.length) return ocr;
+  const base = Array.isArray(ocr.visionImages) ? ocr.visionImages.slice() : [];
+  const pages = Array.isArray(ocr.visionPages) ? ocr.visionPages.slice() : [];
+  let nextPage = pages.length ? Math.max.apply(null, pages) : 0;
+  attachVision.forEach(function (img, idx) {
+    if (base.length >= 6) return;
+    nextPage += 1;
+    base.push({
+      page: nextPage,
+      label: "附件" + (idx + 1),
+      mime: img.mime,
+      base64: img.base64,
+      caption: img.caption || "",
     });
-    const work = Promise.resolve()
-      .then(function () {
-        return handler(api);
-      })
-      .catch(function (err) {
-        try {
-          api.send("error", {
-            error: String((err && err.message) || err || "stream failed"),
-          });
-        } catch (e2) {}
-      })
-      .then(function () {
-        if (typeof api.close === "function") api.close();
-        resolveFinished();
-      });
-    if (typeof ctx.waitUntil === "function") {
-      try {
-        ctx.waitUntil(finished);
-      } catch (e) {}
-    }
-    return work.then(function () {
-      return { transport: "ws", ok: true };
-    });
-  }
-
-  const ssePack = createSseResponse(handler, {
-    abortOnCancel: false,
-    onDisconnect: onDisconnect,
+    pages.push(nextPage);
   });
-  return attachWaitUntil(ssePack, ctx.waitUntil);
+  return Object.assign({}, ocr, {
+    present: true,
+    source: ocr.source || "image",
+    visionImages: base,
+    visionPages: pages,
+    needsVision: true,
+    attachVision: true,
+  });
 }
 
 async function streamManualGenerate(env, ctx) {
   const turnId = newTurnId();
   const createdAt = Date.now();
-  const phone = String(ctx.phone || "").trim();
-  const baseTurn = {
+  await saveAgentTurn(env, {
     id: turnId,
-    phone,
     status: "running",
     partialReply: "",
     notes: ctx.notes || [],
     createdAt,
-  };
-  await saveAgentTurn(env, baseTurn);
-  const saver = createThrottledTurnSaver(env, baseTurn);
-  let lastPartial = "";
+  });
 
-  return runGenerateTransport(
-    ctx,
-    async function (api) {
-      api.send("meta", {
-        turnId,
-        via: "manual",
-        transport: ctx.eventSink ? "ws" : "sse",
-      });
-      (ctx.notes || []).forEach(function (n) {
-        if (n) api.send("note", { text: n });
-      });
+  return createSseResponse(async function (api) {
+    api.send("meta", { turnId, via: "manual" });
+    (ctx.notes || []).forEach(function (n) {
+      if (n) api.send("note", { text: n });
+    });
 
-      const result = await callModelStream(
-        env,
-        ctx.hit,
-        ctx.message,
-        ctx.replyLang,
-        ctx.ocr,
-        ctx.useVision,
-        ctx.webCtx || "",
-        {
-          systemSettings: ctx.systemSettings,
-          country: ctx.country,
-          catalogCtx: ctx.catalogCtx,
-          history: ctx.history,
-          memory: ctx.memory,
-          onDelta: function (full) {
-            lastPartial = full;
-            api.send("delta", { text: full });
-            saver.update({
-              status: api.clientGone() ? "background" : "streaming",
-              partialReply: full,
-              notes: ctx.notes || [],
-            });
-          },
-        }
-      );
-
-      const notes = (ctx.notes || []).slice();
-      if (result.usedVision) {
-        notes.push(
-          ctx.uiLang === "en"
-            ? "Vision: " +
-              (ctx.ocr.visionPages || []).join(", ") +
-              " page image(s)"
-            : "视觉：" + (ctx.ocr.visionPages || []).join("、") + " 页整页渲图"
-        );
+    let lastPartial = "";
+    const result = await callModelStream(
+      env,
+      ctx.hit,
+      ctx.message,
+      ctx.replyLang,
+      ctx.ocr,
+      ctx.useVision,
+      ctx.webCtx || "",
+      {
+        systemSettings: ctx.systemSettings,
+        country: ctx.country,
+        catalogCtx: ctx.catalogCtx,
+        history: ctx.history,
+        signal: api.signal,
+        onDelta: function (full) {
+          lastPartial = full;
+          api.send("delta", { text: full });
+          saveAgentTurn(env, {
+            id: turnId,
+            status: "streaming",
+            partialReply: full,
+            notes: ctx.notes || [],
+            createdAt,
+          }).catch(function () {});
+        },
       }
-      const bodyOut = packChatResult(result, ctx.hit, "manual", ctx.langInfo, {
-        notes,
-        webSearch: ctx.webSearch,
-        turnId,
-      });
-      await saver.flush({
-        status: bodyOut.success ? "done" : "error",
-        partialReply: lastPartial || bodyOut.reply || "",
-        reply: bodyOut.reply || "",
-        error: bodyOut.error || null,
-        model: bodyOut.model || null,
-        notes,
-        doneAt: Date.now(),
-      });
-      api.send("done", bodyOut);
-    },
-    function () {
-      saver.update({
-        status: "background",
-        partialReply: lastPartial,
-        notes: ctx.notes || [],
-      });
+    );
+
+    const notes = (ctx.notes || []).slice();
+    if (result.usedVision) {
+      notes.push(
+        ctx.uiLang === "en"
+          ? "Vision: " + (ctx.ocr.visionPages || []).join(", ") + " page image(s)"
+          : "视觉：" + (ctx.ocr.visionPages || []).join("、") + " 页整页渲图"
+      );
     }
-  );
+    await persistFinish(env, ctx.persistPlan, ctx.persistInfo, {
+      reply: (result && result.reply) || "",
+      model_badge: (ctx.hit && (ctx.hit.id || ctx.hit.modelId)) || "",
+    });
+    const bodyOut = packChatResult(result, ctx.hit, "manual", ctx.langInfo, {
+      notes,
+      webSearch: ctx.webSearch,
+      turnId,
+      persist: persistResult(ctx.persistPlan, ctx.persistInfo),
+    });
+    await saveAgentTurn(env, {
+      id: turnId,
+      status: bodyOut.success ? "done" : "error",
+      partialReply: lastPartial || bodyOut.reply || "",
+      reply: bodyOut.reply || "",
+      error: bodyOut.error || null,
+      model: bodyOut.model || null,
+      notes,
+      createdAt,
+      doneAt: Date.now(),
+    });
+    api.send("done", bodyOut);
+  });
 }
 
 async function streamAutoGenerate(env, ctx) {
   const turnId = newTurnId();
   const createdAt = Date.now();
-  const phone = String(ctx.phone || "").trim();
   const notes = (ctx.notes || []).slice();
   const attempts = Array.isArray(ctx.attempts) ? ctx.attempts.slice() : [];
-  const baseTurn = {
+  await saveAgentTurn(env, {
     id: turnId,
-    phone,
     status: "running",
     partialReply: "",
     notes,
     attempts,
     createdAt,
-  };
-  await saveAgentTurn(env, baseTurn);
-  const saver = createThrottledTurnSaver(env, baseTurn);
-  let lastPartial = "";
+  });
 
-  return runGenerateTransport(
-    ctx,
-    async function (api) {
-      api.send("meta", {
-        turnId,
-        via: "auto",
-        transport: ctx.eventSink ? "ws" : "sse",
-      });
-      notes.forEach(function (n) {
-        if (n) api.send("note", { text: n });
-      });
+  return createSseResponse(async function (api) {
+    api.send("meta", { turnId, via: "auto" });
+    notes.forEach(function (n) {
+      if (n) api.send("note", { text: n });
+    });
 
-      const queue = ctx.queue || [];
-      const streamOpts = Object.assign({}, ctx.callOpts || {}, {
-        timeoutMs:
-          (ctx.callOpts && ctx.callOpts.timeoutMs) > 60000
-            ? ctx.callOpts.timeoutMs
-            : 150000,
-      });
+    const queue = ctx.queue || [];
+    const streamOpts = Object.assign({}, ctx.callOpts || {}, {
+      timeoutMs:
+        (ctx.callOpts && ctx.callOpts.timeoutMs) > 60000
+          ? ctx.callOpts.timeoutMs
+          : 150000,
+      signal: api.signal,
+    });
 
-      let lastFail = null;
-      for (const item of queue) {
-        if (!item || !item.target) continue;
-        const target = item.target;
-        const via = item.via || "auto";
-        const tCall = Date.now();
-        api.send("note", {
-          text:
-            ctx.uiLang === "en"
-              ? "Streaming " + (target.label || target.modelId)
-              : "流式尝试 " + (target.label || target.modelId),
-        });
-
-        lastPartial = "";
-        const result = await callModelStream(
-          env,
-          target,
-          ctx.message,
-          ctx.replyLang,
-          ctx.ocr,
-          ctx.useVision,
-          ctx.webCtx || "",
-          Object.assign({}, streamOpts, {
-            onDelta: function (full) {
-              lastPartial = full;
-              api.send("delta", { text: full });
-              saver.update({
-                status: api.clientGone() ? "background" : "streaming",
-                partialReply: full,
-                notes,
-                attempts,
-                model: modelMeta(target, via, ctx.langInfo),
-              });
-            },
-          })
-        );
-
-        notes.push(
+    let lastFail = null;
+    for (const item of queue) {
+      if (!item || !item.target) continue;
+      if (api.signal && api.signal.aborted) break;
+      const target = item.target;
+      const via = item.via || "auto";
+      const tCall = Date.now();
+      api.send("note", {
+        text:
           ctx.uiLang === "en"
-            ? "Tried " +
-              (target.label || target.modelId) +
-              " · " +
-              (Date.now() - tCall) +
-              "ms"
-            : "尝试 " +
-              (target.label || target.modelId) +
-              " · " +
-              (Date.now() - tCall) +
-              "ms"
-        );
-        const attempt = {
-          label: target.label,
-          modelId: target.modelId,
-          preference: target.preference || String(via).replace("auto→", ""),
-          ok: !!(result.ok && String(result.reply || "").trim()),
-          error: result.error || null,
-          latencyMs: result.latencyMs,
-          usedVision: !!result.usedVision,
-        };
-        attempts.push(attempt);
+            ? "Streaming " + (target.label || target.modelId)
+            : "流式尝试 " + (target.label || target.modelId),
+      });
 
-        if (attempt.ok) {
-          if (result.usedVision) {
-            notes.push(
-              ctx.uiLang === "en"
-                ? "Used vision page image(s)"
-                : "已附复杂页整页渲图"
-            );
-          }
-          const bodyOut = packChatResult(result, target, via, ctx.langInfo, {
-            attempts,
-            notes,
-            webSearch: ctx.webMeta,
-            turnId,
-          });
-          await saver.flush({
-            status: "done",
-            partialReply: lastPartial || bodyOut.reply || "",
-            reply: bodyOut.reply || "",
-            error: null,
-            model: bodyOut.model || null,
-            notes,
-            attempts,
-            doneAt: Date.now(),
-          });
-          api.send("done", bodyOut);
-          return;
-        }
-        if (result.ok && !result.error) attempt.error = "上游返回空内容";
-        notes.push(failNote(attempt, ctx.uiLang));
-        api.send("note", { text: failNote(attempt, ctx.uiLang) });
-        lastFail = { result, target, via };
-      }
-
-      const listReply = formatDeterministicNewsReply(
-        ctx.structuredResults,
-        ctx.replyLang
-      );
-      if (listReply) {
-        notes.push(
-          ctx.uiLang === "en"
-            ? "③ Generate: model failed → verbatim list"
-            : "③ 生成：模型失败 → 列表直出（原样标题+URL）"
-        );
-        const bodyOut = packChatResult(
-          { ok: true, reply: listReply, latencyMs: 0, status: 200, error: null },
-          ctx.listModel || {
-            id: "auto",
-            label: "Verbatim list",
-            modelId: "verbatim-list",
+      let lastPartial = "";
+      const result = await callModelStream(
+        env,
+        target,
+        ctx.message,
+        ctx.replyLang,
+        ctx.ocr,
+        ctx.useVision,
+        ctx.webCtx || "",
+        Object.assign({}, streamOpts, {
+          onDelta: function (full) {
+            lastPartial = full;
+            api.send("delta", { text: full });
+            saveAgentTurn(env, {
+              id: turnId,
+              status: "streaming",
+              partialReply: full,
+              notes,
+              attempts,
+              model: modelMeta(target, via, ctx.langInfo),
+              createdAt,
+            }).catch(function () {});
           },
-          "auto→list",
-          ctx.langInfo,
-          { notes, webSearch: ctx.webMeta, attempts, turnId }
-        );
-        await saver.flush({
+        })
+      );
+
+      notes.push(
+        ctx.uiLang === "en"
+          ? "Tried " +
+            (target.label || target.modelId) +
+            " · " +
+            (Date.now() - tCall) +
+            "ms"
+          : "尝试 " +
+            (target.label || target.modelId) +
+            " · " +
+            (Date.now() - tCall) +
+            "ms"
+      );
+      const attempt = {
+        label: target.label,
+        modelId: target.modelId,
+        preference: target.preference || String(via).replace("auto→", ""),
+        ok: !!(result.ok && String(result.reply || "").trim()),
+        error: result.error || null,
+        latencyMs: result.latencyMs,
+        usedVision: !!result.usedVision,
+      };
+      attempts.push(attempt);
+
+      if (attempt.ok) {
+        if (result.usedVision) {
+          notes.push(
+            ctx.uiLang === "en" ? "Used vision page image(s)" : "已附复杂页整页渲图"
+          );
+        }
+        await persistFinish(env, ctx.persistPlan, ctx.persistInfo, {
+          reply: (result && result.reply) || "",
+          model_badge: (target && (target.id || target.modelId)) || "",
+        });
+        const bodyOut = packChatResult(result, target, via, ctx.langInfo, {
+          attempts,
+          notes,
+          webSearch: ctx.webMeta,
+          turnId,
+          persist: persistResult(ctx.persistPlan, ctx.persistInfo),
+        });
+        await saveAgentTurn(env, {
+          id: turnId,
           status: "done",
-          reply: listReply,
-          partialReply: listReply,
-          error: null,
+          partialReply: lastPartial || bodyOut.reply || "",
+          reply: bodyOut.reply || "",
+          model: bodyOut.model || null,
           notes,
           attempts,
+          createdAt,
           doneAt: Date.now(),
         });
         api.send("done", bodyOut);
         return;
       }
+      if (result.ok && !result.error) attempt.error = "上游返回空内容";
+      notes.push(failNote(attempt, ctx.uiLang));
+      api.send("note", { text: failNote(attempt, ctx.uiLang) });
+      lastFail = { result, target, via };
+    }
 
-      const bodyOut = lastFail
-        ? packChatResult(
-            lastFail.result,
-            lastFail.target,
-            lastFail.via,
-            ctx.langInfo,
-            {
-              attempts,
-              notes,
-              webSearch: ctx.webMeta,
-              turnId,
-            }
-          )
-        : {
-            success: false,
-            error:
-              ctx.uiLang === "en"
-                ? "No usable model for Auto stream."
-                : "Auto 流式未找到可用模型",
-            model: {
-              id: "auto",
-              label: "Auto",
-              modelId: "",
-              tier: 0,
-              via: "auto→none",
-              ...(ctx.langInfo || {}),
-            },
-            attempts,
-            notes,
-            webSearch: ctx.webMeta,
-            turnId,
-          };
-      await saver.flush({
-        status: "error",
-        error: bodyOut.error || null,
-        partialReply: lastPartial || "",
-        reply: "",
+    // 模型全失败：有联网材料则列表直出
+    const listReply = formatDeterministicNewsReply(
+      ctx.structuredResults,
+      ctx.replyLang
+    );
+    if (listReply) {
+      notes.push(
+        ctx.uiLang === "en"
+          ? "③ Generate: model failed → verbatim list"
+          : "③ 生成：模型失败 → 列表直出（原样标题+URL）"
+      );
+      await persistFinish(env, ctx.persistPlan, ctx.persistInfo, {
+        reply: listReply,
+        model_badge: "auto→list",
+      });
+      const bodyOut = packChatResult(
+        { ok: true, reply: listReply, latencyMs: 0, status: 200, error: null },
+        ctx.listModel || {
+          id: "auto",
+          label: "Verbatim list",
+          modelId: "verbatim-list",
+        },
+        "auto→list",
+        ctx.langInfo,
+        {
+          notes,
+          webSearch: ctx.webMeta,
+          attempts,
+          turnId,
+          persist: persistResult(ctx.persistPlan, ctx.persistInfo),
+        }
+      );
+      await saveAgentTurn(env, {
+        id: turnId,
+        status: "done",
+        reply: listReply,
+        partialReply: listReply,
         notes,
         attempts,
+        createdAt,
         doneAt: Date.now(),
       });
       api.send("done", bodyOut);
-    },
-    function () {
-      saver.update({
-        status: "background",
-        partialReply: lastPartial,
-        notes,
-        attempts,
-      });
+      return;
     }
-  );
+
+    const bodyOut = lastFail
+      ? packChatResult(lastFail.result, lastFail.target, lastFail.via, ctx.langInfo, {
+          attempts,
+          notes,
+          webSearch: ctx.webMeta,
+          turnId,
+          persist: persistResult(ctx.persistPlan, ctx.persistInfo),
+        })
+      : {
+          success: false,
+          error:
+            ctx.uiLang === "en"
+              ? "No usable model for Auto stream."
+              : "Auto 流式未找到可用模型",
+          model: {
+            id: "auto",
+            label: "Auto",
+            modelId: "",
+            tier: 0,
+            via: "auto→none",
+            ...(ctx.langInfo || {}),
+          },
+          attempts,
+          notes,
+          webSearch: ctx.webMeta,
+          turnId,
+          persist: persistResult(ctx.persistPlan, ctx.persistInfo),
+        };
+    await saveAgentTurn(env, {
+      id: turnId,
+      status: "error",
+      error: bodyOut.error || null,
+      notes,
+      attempts,
+      createdAt,
+      doneAt: Date.now(),
+    });
+    api.send("done", bodyOut);
+  });
 }
 
 export async function onRequest(context) {
@@ -1228,7 +1214,7 @@ export async function onRequest(context) {
 
   /** 与「系统运维」解耦：任意已注册用户即可对话（暂不按 type 收紧） */
   try {
-    body.phone = (await assertAnyLoginAccess(env, body.phone || "", request)).phone;
+    await assertAnyLoginAccess(env, body.phone || "");
   } catch (err) {
     return opsAuthErrorResponse(err);
   }
@@ -1237,10 +1223,6 @@ export async function onRequest(context) {
     return await handleLlmChat(env, body, {
       country: clientCountryFromRequest(request),
       request,
-      waitUntil:
-        context && typeof context.waitUntil === "function"
-          ? context.waitUntil.bind(context)
-          : null,
     });
   } catch (e) {
     console.error("llm-chat:", e);
@@ -1254,7 +1236,7 @@ export async function onRequest(context) {
   }
 }
 
-export async function handleLlmChat(env, body, reqOpts) {
+async function handleLlmChat(env, body, reqOpts) {
   const message = String(body.message || body.prompt || "").trim();
   if (!message) {
     return jsonResponse({ success: false, error: "缺少 message" }, 400);
@@ -1272,10 +1254,56 @@ export async function handleLlmChat(env, body, reqOpts) {
   const history = normalizeChatHistory(
     body.history || body.messages || body.chatHistory
   );
-  const memory = normalizeChatMemory(body.memory);
   const wantId = String(body.modelId || body.model || "auto").trim() || "auto";
   const ocrLimits = resolveOcrLimits(body.systemSettings || body.system_settings);
-  const ocr = normalizeOcrContext(body.ocr, ocrLimits);
+  let ocr = normalizeOcrContext(body.ocr, ocrLimits);
+
+  /**
+   * R8 §8：persist 分支前置（会话 → 用户记录 → 门禁 → 附件解析）。
+   * - 无会话 / USER_NOT_FOUND / ACCOUNT_DISABLED → persist=skipped，对话继续（零 D1 写）。
+   * - PHONE_SESSION_MISMATCH（含会话归属不符）→ 403 整笔拒绝。
+   * - 附件解析失败（ephemeral stash / stash 缺失）→ 400 整笔拒绝（M2）。
+   */
+  const persistPlan = await resolveChatPersistPlan(
+    env,
+    reqOpts && reqOpts.request,
+    body,
+    { allowQa: false } // P1：qa-scope 附件不进 chat 消息行
+  );
+  if (persistPlan && persistPlan.error) {
+    console.warn(
+      "[agent-chat] persist rejected:",
+      persistPlan.code,
+      persistPlan.reason,
+      persistPlan.status
+    );
+    return jsonResponse(
+      {
+        success: false,
+        error:
+          uiLang === "en"
+            ? "Attachment/session check failed: " +
+              (persistPlan.code || persistPlan.reason)
+            : "附件/会话校验失败：" + (persistPlan.code || persistPlan.reason),
+        code: persistPlan.code || persistPlan.reason,
+        hint: persistPlan.hint || "",
+        persist: {
+          status: "skipped",
+          reason: persistPlan.reason || persistPlan.code,
+        },
+      },
+      persistPlan.status || 400
+    );
+  }
+  // R30 观测点：老客户端无会话凭据 → 不落大表（persist=skipped reason=no_session_phone）
+  if (
+    persistPlan &&
+    !persistPlan.error &&
+    !persistPlan.enabled &&
+    persistPlan.reason === "no_session_phone"
+  ) {
+    console.warn("[agent-chat] persist skipped: no_session_phone (R30 老客户端无凭据)");
+  }
   const country = String((reqOpts && reqOpts.country) || "").trim().toUpperCase();
   const routeOpts = { country };
 
@@ -1287,9 +1315,7 @@ export async function handleLlmChat(env, body, reqOpts) {
   const systemSettings = body.systemSettings || body.system_settings || {};
   const routeDecision = resolveRouteDecision(systemSettings, env, routeOpts);
   const routeMode = routeDecision.mode;
-  const streamMode =
-    !!(reqOpts && reqOpts.eventSink) ||
-    wantsStreamMode(body, reqOpts && reqOpts.request);
+  const streamMode = wantsStreamMode(body, reqOpts && reqOpts.request);
 
   let pinnedT1 = null;
   if (wantId !== "auto") {
@@ -1301,6 +1327,19 @@ export async function handleLlmChat(env, body, reqOpts) {
       pinnedT1 = hit;
     }
   }
+
+  // 附件 vision（chat-scope 对象 → 临时 base64 送模；persisted / ephemeral 同口径）
+  if (persistPlan && persistPlan.attachments && persistPlan.attachments.length) {
+    const attachVision = await loadAttachmentVision(env, persistPlan.attachments, {
+      cap: 6,
+    });
+    if (attachVision.length) {
+      ocr = mergeAttachmentVision(ocr, attachVision);
+    }
+  }
+  // 写 user 消息行（模型调用之前）；写失败降级为 skipped，对话继续
+  const persistInfo = await persistBegin(env, persistPlan, { user_text: message });
+
   if (wantId !== "auto" && !pinnedT1) {
     const hit = (models || []).find((m) => m.id === wantId);
     const useVision = !!(ocr.needsVision && ocr.visionImages && ocr.visionImages.length);
@@ -1316,12 +1355,8 @@ export async function handleLlmChat(env, body, reqOpts) {
     if (streamMode) {
       notes.push(
         uiLang === "en"
-          ? "③ Generate via " +
-            ((reqOpts && reqOpts.eventSink) ? "WebSocket" : "SSE") +
-            " stream (Agents-style wall-clock)"
-          : "③ 生成走 " +
-            ((reqOpts && reqOpts.eventSink) ? "WebSocket" : "SSE") +
-            " 流式（借鉴 Agents：连接保活破墙钟）"
+          ? "③ Generate via SSE stream (Agents-style wall-clock)"
+          : "③ 生成走 SSE 流式（借鉴 Agents：连接保活破墙钟）"
       );
       return streamManualGenerate(env, {
         hit,
@@ -1334,13 +1369,11 @@ export async function handleLlmChat(env, body, reqOpts) {
         country,
         catalogCtx,
         history,
-        memory,
         langInfo,
         notes,
         uiLang,
-        phone: body.phone || "",
-        waitUntil: reqOpts && reqOpts.waitUntil,
-        eventSink: reqOpts && reqOpts.eventSink,
+        persistPlan,
+        persistInfo,
         webSearch: web.used
           ? {
               query: web.pack && web.pack.query,
@@ -1358,7 +1391,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       ocr,
       useVision,
       web.webCtx || "",
-      { systemSettings, country, catalogCtx, history, memory }
+      { systemSettings, country, catalogCtx, history }
     );
     if (result.usedVision) {
       notes.push(
@@ -1367,8 +1400,14 @@ export async function handleLlmChat(env, body, reqOpts) {
           : "视觉：" + (ocr.visionPages || []).join("、") + " 页整页渲图"
       );
     }
+    const modelBadge = modelMeta(hit, "manual", langInfo);
+    await persistFinish(env, persistPlan, persistInfo, {
+      reply: (result && result.reply) || "",
+      model_badge: (modelBadge && modelBadge.id) || hit.modelId || "",
+    });
     const bodyOut = packChatResult(result, hit, "manual", langInfo, {
       notes,
+      persist: persistResult(persistPlan, persistInfo),
       webSearch: web.used
         ? {
             query: web.pack && web.pack.query,
@@ -1653,7 +1692,6 @@ export async function handleLlmChat(env, body, reqOpts) {
         country,
         catalogCtx,
         history,
-        memory,
       })
     : null;
 
@@ -1819,23 +1857,32 @@ export async function handleLlmChat(env, body, reqOpts) {
     tier: routeTier || 0,
   };
 
-  function respondListDirect(reasonZh, reasonEn) {
+  async function respondListDirect(reasonZh, reasonEn) {
     const reply = formatDeterministicNewsReply(structuredResults, replyLang);
     if (!reply) return null;
     notes.push(uiLang === "en" ? reasonEn : reasonZh);
+    await persistFinish(env, persistPlan, persistInfo, {
+      reply,
+      model_badge: "auto→list",
+    });
     return jsonResponse(
       packChatResult(
         { ok: true, reply, latencyMs: 0, status: 200, error: null },
         listModel,
         "auto→list",
         langInfo,
-        { notes, webSearch: webMeta, attempts }
+        {
+          notes,
+          webSearch: webMeta,
+          attempts,
+          persist: persistResult(persistPlan, persistInfo),
+        }
       )
     );
   }
 
   if (remMs() < 2500) {
-    const direct = respondListDirect(
+    const direct = await respondListDirect(
       "③ 生成：预算不足 → 列表直出（原样标题+URL）",
       "③ Generate: low budget → verbatim list"
     );
@@ -1855,6 +1902,7 @@ export async function handleLlmChat(env, body, reqOpts) {
         notes,
         attempts,
         webSearch: webMeta,
+        persist: persistResult(persistPlan, persistInfo),
         model: {
           id: "auto",
           label: "Auto",
@@ -1876,7 +1924,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       ? 2
       : 4;
   const callOpts = Object.assign(
-    { systemSettings, country, catalogCtx, history, memory },
+    { systemSettings, country, catalogCtx, history },
     phased
       ? {
           timeoutMs: proxy
@@ -1905,12 +1953,8 @@ export async function handleLlmChat(env, body, reqOpts) {
   if (streamMode) {
     notes.push(
       uiLang === "en"
-        ? "③ Generate via " +
-          ((reqOpts && reqOpts.eventSink) ? "WebSocket" : "SSE") +
-          " stream + keepalive (Agents-style; no sync wall-clock JSON wait)"
-        : "③ 生成走 " +
-          ((reqOpts && reqOpts.eventSink) ? "WebSocket" : "SSE") +
-          " 流式 + keepalive（借鉴 Agents；不再同步死等整包 JSON）"
+        ? "③ Generate via SSE stream + keepalive (Agents-style; no sync wall-clock JSON wait)"
+        : "③ 生成走 SSE 流式 + keepalive（借鉴 Agents；不再同步死等整包 JSON）"
     );
     // 流式路径：列表直出仍可立即结束，不占用 LLM
     if (structuredResults && structuredResults.length && remMs() < 2500) {
@@ -1921,13 +1965,22 @@ export async function handleLlmChat(env, body, reqOpts) {
             ? "③ Generate: low budget → verbatim list"
             : "③ 生成：预算不足 → 列表直出（原样标题+URL）"
         );
+        await persistFinish(env, persistPlan, persistInfo, {
+          reply,
+          model_badge: "auto→list",
+        });
         return jsonResponse(
           packChatResult(
             { ok: true, reply, latencyMs: 0, status: 200, error: null },
             listModel,
             "auto→list",
             langInfo,
-            { notes, webSearch: webMeta, attempts }
+            {
+              notes,
+              webSearch: webMeta,
+              attempts,
+              persist: persistResult(persistPlan, persistInfo),
+            }
           )
         );
       }
@@ -1947,9 +2000,8 @@ export async function handleLlmChat(env, body, reqOpts) {
       uiLang,
       structuredResults,
       listModel,
-      phone: body.phone || "",
-      waitUntil: reqOpts && reqOpts.waitUntil,
-      eventSink: reqOpts && reqOpts.eventSink,
+      persistPlan,
+      persistInfo,
     });
   }
 
@@ -2030,11 +2082,16 @@ export async function handleLlmChat(env, body, reqOpts) {
             : "已附复杂页整页渲图"
         );
       }
+      await persistFinish(env, persistPlan, persistInfo, {
+        reply: (result && result.reply) || "",
+        model_badge: (target && (target.id || target.modelId)) || "",
+      });
       return jsonResponse(
         packChatResult(result, target, via, langInfo, {
           attempts,
           notes,
           webSearch: webMeta,
+          persist: persistResult(persistPlan, persistInfo),
         })
       );
     }
@@ -2044,7 +2101,7 @@ export async function handleLlmChat(env, body, reqOpts) {
   }
 
   if (lastFail) {
-    const direct = respondListDirect(
+    const direct = await respondListDirect(
       "③ 生成：模型失败 → 列表直出（原样标题+URL）",
       "③ Generate: model failed → verbatim list"
     );
@@ -2053,11 +2110,12 @@ export async function handleLlmChat(env, body, reqOpts) {
       attempts,
       notes,
       webSearch: webMeta,
+      persist: persistResult(persistPlan, persistInfo),
     });
     return jsonResponse(bodyOut, 502);
   }
 
-  const directEmpty = respondListDirect(
+  const directEmpty = await respondListDirect(
     "③ 生成：无可用总结模型 → 列表直出（原样标题+URL）",
     "③ Generate: no summarizer → verbatim list"
   );
@@ -2074,6 +2132,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       attempts,
       notes,
       webSearch: webMeta,
+      persist: persistResult(persistPlan, persistInfo),
     },
     400
   );

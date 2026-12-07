@@ -2,9 +2,15 @@
  * 企业问答判重（向量找候选 + LLM 裁判）、合并重复、彻底删除
  */
 import { embedTexts, pickAiBinding, deleteQaGoldVectors, indexQaGold } from "./catalog-vectorize.js";
-import { getEnterpriseQa, getQaGold } from "./agent-qa-d1.js";
+import { getEnterpriseQa, getQaGold, qaEmbeddingText } from "./agent-qa-d1.js";
 import { normalizeQuestion, notifyDevTeamOfNewQuestion, forgetQaCode } from "./wx-notify.js";
 import { COMPANY_REF_HINT_ZH, normalizeCompanyRefs } from "./company-profile.js";
+import { pickR2Binding } from "./cloudflare-bindings.js";
+
+/** 单条消息附件上限（S5 同口径：agent-attachments.js ATTACH_MAX_PER_MESSAGE） */
+const ATTACH_MAX_PER_MESSAGE = 6;
+const QA_SIDE_Q = "q";
+const QA_SIDE_A = "a";
 
 const CANDIDATE_SCAN_LIMIT = 500;
 const BACKFILL_LIMIT = 50;
@@ -44,12 +50,15 @@ export function cosine(a, b) {
 
 async function backfillEmbeddings(d1, ai) {
   const rs = await d1
-    .prepare("SELECT id, question FROM agent_enterprise_qa WHERE q_embed IS NULL ORDER BY created_at DESC LIMIT ?")
+    .prepare(
+      "SELECT id, question, question_attachments_json FROM agent_enterprise_qa WHERE q_embed IS NULL ORDER BY created_at DESC LIMIT ?"
+    )
     .bind(BACKFILL_LIMIT)
     .all();
   const rows = ((rs && rs.results) || []).filter((r) => String(r.question || "").trim());
   if (!rows.length) return 0;
-  const vecs = await embedTexts(ai, rows.map((r) => normalizeCompanyRefs(r.question)));
+  // M6：嵌入文本 = 用户文本 + caption/OCR 摘要
+  const vecs = await embedTexts(ai, rows.map((r) => normalizeCompanyRefs(qaEmbeddingText(r))));
   for (let i = 0; i < rows.length; i++) {
     await d1
       .prepare("UPDATE agent_enterprise_qa SET q_embed = ? WHERE id = ?")
@@ -145,17 +154,183 @@ export async function findDuplicateQa(env, d1, qa) {
   return { dupOf: "", method: j.pick === 0 ? "llm_new" : "llm_error", candidates: cands, error: j.error };
 }
 
+/**
+ * 附件去重键：sha256 优先（S4：软删重传 → 新 attachment_id 同内容），退化 attachment_id。
+ */
+export function attachDedupKey(a) {
+  const sha = String((a && a.sha256) || "").trim();
+  if (sha) return "sha:" + sha;
+  return "aid:" + String((a && a.attachment_id) || "");
+}
+
+/** 软删附件不计入上限、不参与合流（S4：deleted 不进计数不展示） */
+export function isActiveAttachment(a) {
+  return String((a && a.status) || "active") !== "deleted";
+}
+
+/** 从 R2 键解析 side（agent/qa/{qa_id}/{side}/…）；解析不到用列口径兜底 */
+export function sideFromR2Key(key, fallback) {
+  const m = /^agent\/qa\/[^/]+\/([^/]+)\//.exec(String(key || ""));
+  if (m && (m[1] === QA_SIDE_Q || m[1] === QA_SIDE_A)) return m[1];
+  return String(fallback || QA_SIDE_Q);
+}
+
+/** 合流目标键：agent/qa/{keep_id}/{side}/{n}_{attachment_id}.{ext}（copy 保留 side 前缀） */
+export function mergedQaR2Key(keepId, side, attachment, ext) {
+  const n = Number((attachment && attachment.sort_order) || 1) || 1;
+  const aid = String((attachment && attachment.attachment_id) || "");
+  const e = String(ext || "bin").replace(/[^\w]/g, "") || "bin";
+  return `agent/qa/${String(keepId || "")}/${String(side || QA_SIDE_Q)}/${n}_${aid}.${e}`;
+}
+
+/** R2 复制 + 终态校验（head → get 兜底）；失败抛错（调用方放弃合流，不丢附件） */
+async function copyAttachmentObject(r2, src, dest, mime) {
+  const obj = await r2.get(src);
+  if (!obj) throw new Error(`附件源对象不存在：${src}`);
+  const buf = await obj.arrayBuffer();
+  await r2.put(dest, buf, {
+    httpMetadata: { contentType: String(mime || "application/octet-stream") },
+  });
+  let exists = false;
+  try {
+    exists = !!(await r2.head(dest));
+  } catch (e) {
+    exists = false;
+  }
+  if (!exists) {
+    try {
+      exists = !!(await r2.get(dest));
+    } catch (e) {
+      exists = false;
+    }
+  }
+  if (!exists) throw new Error(`附件复制校验失败：${dest}`);
+  return buf;
+}
+
+/**
+ * 分 side 附件合流计划（MF-NEW1 / 草案 S3 / 验收 #13）：
+ * - q 侧 = question_attachments_json，a 侧 = reply_attachments_json；两侧独立计数
+ * - 单侧上限 6：某一侧已满 → 该侧不合（skipped_over_limit），另一侧照合
+ * - 去重：sha256 优先，退化 attachment_id（重复内容只留一份）
+ * - copy 目标保留 side 前缀：agent/qa/{keep_id}/{side}/{n}_{attachment_id}.{ext}
+ * - 软删附件不计入上限、不参与合流
+ * 纯函数（无 I/O），便于自测；实际复制由 mergeQaInto 执行。
+ * @returns {{list: object[], copies: object[], stats: object}}
+ */
+export function planAttachmentMerge(keepList, dupList, side, keepId, opts) {
+  const o = opts || {};
+  const max = Number(o.max || ATTACH_MAX_PER_MESSAGE) || ATTACH_MAX_PER_MESSAGE;
+  const list = Array.isArray(keepList) ? keepList.slice() : [];
+  const dup = Array.isArray(dupList) ? dupList : [];
+  const stats = {
+    side: String(side || QA_SIDE_Q),
+    added: 0,
+    deduped: 0,
+    skipped_over_limit: 0,
+    skipped_inactive: 0,
+    skipped_no_key: 0,
+    kept: list.length,
+  };
+  const copies = [];
+  const seen = new Set();
+  for (const a of list) seen.add(attachDedupKey(a));
+  let active = list.filter(isActiveAttachment).length;
+  for (const a of dup) {
+    if (!a || typeof a !== "object") continue;
+    if (!isActiveAttachment(a)) {
+      stats.skipped_inactive++;
+      continue;
+    }
+    const key = attachDedupKey(a);
+    if (seen.has(key)) {
+      stats.deduped++;
+      continue;
+    }
+    if (active >= max) {
+      stats.skipped_over_limit++;
+      continue;
+    }
+    const src = String(a.r2_key || "");
+    if (!src) {
+      stats.skipped_no_key++;
+      continue;
+    }
+    const s = sideFromR2Key(src, side);
+    const ext = (src.split(".").pop() || "bin").replace(/[^\w]/g, "") || "bin";
+    const order = active + 1;
+    const dest = mergedQaR2Key(
+      keepId,
+      s,
+      { attachment_id: a.attachment_id, sort_order: order },
+      ext
+    );
+    copies.push({
+      src,
+      dest,
+      mime: String(a.mime || ""),
+      attachment_id: String(a.attachment_id || ""),
+      side: s,
+    });
+    list.push(Object.assign({}, a, { r2_key: dest, sort_order: order, status: "active" }));
+    seen.add(key);
+    active++;
+    stats.added++;
+  }
+  stats.kept = list.length;
+  return { list, copies, stats };
+}
+
 export async function mergeQaInto(env, d1, keepId, dup) {
   const keep = await getEnterpriseQa(d1, keepId);
   if (!keep) return { merged: false };
+  const dupId = String((dup && dup.id) || "");
   const q = String((dup && dup.question) || "").trim();
   const variants = keep.q_variants.slice();
   if (q && q !== keep.question && variants.indexOf(q) < 0) variants.push(q);
+
+  // MF-NEW1：分 side 合流附件（先做；复制失败 → 放弃合流，dup 行保留 → 附件不丢）
+  let dupQ = (dup && dup.question_attachments) || [];
+  let dupA = (dup && dup.reply_attachments) || [];
+  if (dupId) {
+    const dupRow = await getEnterpriseQa(d1, dupId).catch(() => null);
+    if (dupRow) {
+      dupQ = dupRow.question_attachments || [];
+      dupA = dupRow.reply_attachments || [];
+    }
+  }
+  const qPlan = planAttachmentMerge(keep.question_attachments, dupQ, QA_SIDE_Q, keep.id);
+  const aPlan = planAttachmentMerge(keep.reply_attachments, dupA, QA_SIDE_A, keep.id);
+  if (qPlan.copies.length || aPlan.copies.length) {
+    const r2 = pickR2Binding(env);
+    if (!r2) return { merged: false, error: "R2_NOT_CONFIGURED" };
+    try {
+      for (const c of qPlan.copies.concat(aPlan.copies)) {
+        await copyAttachmentObject(r2, c.src, c.dest, c.mime);
+      }
+    } catch (e) {
+      console.warn(
+        "[qa-dedupe] merge attachment copy failed (keep dup row):",
+        e && e.message ? e.message : e
+      );
+      return { merged: false, error: "attach_merge_failed" };
+    }
+  }
+
+  // MF4 刷新点：merge 必须刷新 keep.updated_at（保留期计时重置）
+  const now = Date.now();
   await d1
     .prepare(
-      "UPDATE agent_enterprise_qa SET ask_count = COALESCE(ask_count, 1) + 1, q_variants = ?, last_asked_at = ? WHERE id = ?"
+      "UPDATE agent_enterprise_qa SET ask_count = COALESCE(ask_count, 1) + 1, q_variants = ?, last_asked_at = ?, updated_at = ?, question_attachments_json = ?, reply_attachments_json = ? WHERE id = ?"
     )
-    .bind(JSON.stringify(variants.slice(-VARIANTS_MAX)), Number(dup && dup.created_at) || Date.now(), keep.id)
+    .bind(
+      JSON.stringify(variants.slice(-VARIANTS_MAX)),
+      Number(dup && dup.created_at) || now,
+      now,
+      JSON.stringify(qPlan.list),
+      JSON.stringify(aPlan.list),
+      keep.id
+    )
     .run();
   await d1.prepare("DELETE FROM agent_enterprise_qa WHERE id = ?").bind(String(dup.id)).run();
 
@@ -175,7 +350,13 @@ export async function mergeQaInto(env, d1, keepId, dup) {
       }
     }
   }
-  return { merged: true, keep: keep.id, ask_count: keep.ask_count + 1, gold_error };
+  return {
+    merged: true,
+    keep: keep.id,
+    ask_count: keep.ask_count + 1,
+    gold_error,
+    attachments: { q: qPlan.stats, a: aPlan.stats },
+  };
 }
 
 export async function processNewQa(env, kv, d1, qa) {

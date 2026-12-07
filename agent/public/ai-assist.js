@@ -80,6 +80,16 @@
   var pendingOcr = null;
   /** 输入框附件：{ kind, name, file, previewUrl, ext } */
   var pendingAttachment = null;
+  /**
+   * R8 企业会话大表 / QA 附件：当前会话 id（服务端回填 conversation_id）。
+   * 空串 = 尚未建立（服务端首轮自动建会话）。
+   */
+  var agentConversationId = "";
+  /**
+   * R8-MF2：非录制门槛账号发 qa scope 上传会被服务端 400 QA_SCOPE_EPHEMERAL_REJECTED。
+   * 收到该错误后降级为「只发 chat scope」，本会话不再重试 qa scope（R37 行为变更观测点）。
+   */
+  var agentQaScopeBlocked = false;
   var ocrAbort = null;
   var asrAbort = null;
   var attachStrip = null;
@@ -1403,101 +1413,6 @@
   /** 手机（≤768px）答完后收起 Agent，让主展区占满屏 */
   var mobileCollapseTimer = null;
   var messages = [];
-  var CHAT_STORE_PREFIX = "hzdv_agent_chat:";
-  var CHAT_KEEP_MS = 30 * 24 * 3600 * 1000;
-  var CHAT_STORE_MAX = 400;
-  var historyOwner = null;
-  var saveHistoryTimer = null;
-  var CHAT_MEM_PREFIX = "hzdv_agent_mem:";
-  var CHAT_RECENT = 16;
-  var CHAT_RECENT_MAX = 24;
-  var CHAT_MEM_BATCH = 8;
-  var CHAT_SESSION_GAP_MS = 24 * 3600 * 1000;
-  var memoryBusy = false;
-
-  function chatStoreKey(phone) {
-    return CHAT_STORE_PREFIX + phone;
-  }
-
-  function persistableMessages() {
-    var cutoff = Date.now() - CHAT_KEEP_MS;
-    return messages
-      .filter(function (m) {
-        if (!m || m.__asrLive) return false;
-        if (m.role !== "user" && m.role !== "assistant") return false;
-        if (/^思考中|^Thinking/i.test(String(m.text || ""))) return false;
-        return (m.ts || 0) >= cutoff;
-      })
-      .slice(-CHAT_STORE_MAX)
-      .map(function (m) {
-        var row = { role: m.role, text: String(m.text || ""), ts: m.ts };
-        if (m.modelBadge) row.modelBadge = m.modelBadge;
-        if (m.modelNote) row.modelNote = m.modelNote;
-        if (m.mono) row.mono = true;
-        return row;
-      });
-  }
-
-  function saveChatHistory() {
-    saveHistoryTimer = null;
-    if (!historyOwner) return;
-    try {
-      localStorage.setItem(
-        chatStoreKey(historyOwner),
-        JSON.stringify(persistableMessages())
-      );
-    } catch (e) {}
-  }
-
-  function scheduleSaveChatHistory() {
-    if (!historyOwner || saveHistoryTimer) return;
-    saveHistoryTimer = setTimeout(saveChatHistory, 400);
-  }
-
-  function flushChatHistory() {
-    if (!saveHistoryTimer) return;
-    clearTimeout(saveHistoryTimer);
-    saveChatHistory();
-  }
-
-  function loadChatHistory(phone) {
-    try {
-      var rows = JSON.parse(localStorage.getItem(chatStoreKey(phone)) || "[]");
-      var cutoff = Date.now() - CHAT_KEEP_MS;
-      return (Array.isArray(rows) ? rows : []).filter(function (m) {
-        return (
-          m &&
-          (m.role === "user" || m.role === "assistant") &&
-          (m.ts || 0) >= cutoff
-        );
-      });
-    } catch (e) {
-      return [];
-    }
-  }
-
-  /** 登录用户变化时换成该用户本机保存的聊天记录（未登录不保存） */
-  function syncChatHistoryOwner() {
-    var phone = currentPhone();
-    if (phone === (historyOwner || "")) return;
-    flushChatHistory();
-    historyOwner = phone || null;
-    messages.length = 0;
-    if (phone) Array.prototype.push.apply(messages, loadChatHistory(phone));
-  }
-
-  function clearChatHistory() {
-    messages.length = 0;
-    if (historyOwner) {
-      try {
-        localStorage.removeItem(chatStoreKey(historyOwner));
-        localStorage.removeItem(CHAT_MEM_PREFIX + historyOwner);
-      } catch (e) {}
-    }
-    renderThread();
-  }
-
-  global.addEventListener("pagehide", flushChatHistory);
   var selectedModelId = "auto";
 
   function currentLang() {
@@ -1670,15 +1585,7 @@
       '<button type="button" class="ai-assist__plus-item" id="aiAssistUploadNotebook" role="menuitem">' +
       '<span class="ai-assist__plus-item-label" id="aiAssistUploadNotebookLabel">Notebooks</span>' +
       "</button>" +
-      "</div></div>" +
-      '<button type="button" class="ai-assist__plus-item" id="aiAssistClearChat" role="menuitem">' +
-      '<span class="ai-assist__plus-item-icon" aria-hidden="true">' +
-      '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-      '<path d="M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>' +
-      "</svg></span>" +
-      '<span class="ai-assist__plus-item-label" id="aiAssistClearChatLabel">清空聊天记录</span>' +
-      "</button>" +
-      "</div></div>" +
+      "</div></div></div></div>" +
       '<input class="ai-assist__input" id="aiAssistInput" type="text" maxlength="2000" />' +
       '<div class="ai-assist__model" id="aiAssistModel">' +
       '<button type="button" class="ai-assist__model-btn" id="aiAssistModelBtn" aria-haspopup="listbox" aria-expanded="false">' +
@@ -1860,20 +1767,6 @@
       e.preventDefault();
       e.stopPropagation();
       pickUploadFile();
-    });
-    root.querySelector("#aiAssistClearChat").addEventListener("click", function (e) {
-      e.preventDefault();
-      e.stopPropagation();
-      closePlusMenu();
-      if (!messages.length) return;
-      if (
-        !global.confirm(
-          t("确定清空本机保存的聊天记录吗？", "Clear the chat history saved on this device?")
-        )
-      ) {
-        return;
-      }
-      clearChatHistory();
     });
     moreBtn.addEventListener("click", function (e) {
       e.preventDefault();
@@ -2063,8 +1956,6 @@
     if (moreLabel) moreLabel.textContent = t("更多上传选项", "More upload options");
     if (albumLabel) albumLabel.textContent = t("相册", "Photos");
     if (nbLabel) nbLabel.textContent = "Notebooks";
-    var clearLabel = root.querySelector("#aiAssistClearChatLabel");
-    if (clearLabel) clearLabel.textContent = t("清空聊天记录", "Clear chat history");
     var plusBtn = root.querySelector("#aiAssistPlusBtn");
     if (plusBtn) plusBtn.setAttribute("aria-label", t("添加", "Add"));
     root.querySelector("#aiAssistLegal").innerHTML = t(
@@ -2166,6 +2057,94 @@
     }
   }
 
+  /**
+   * R8：消息 id（客户端预生成，供附件维度 msg: 与大表 message 行共用）。
+   * 与服务端 agent-persist.js 的 newMessageId 口径一致（uuid 去横线）。
+   */
+  function newAgentMessageId() {
+    try {
+      if (
+        typeof window !== "undefined" &&
+        window.crypto &&
+        typeof window.crypto.randomUUID === "function"
+      ) {
+        return String(window.crypto.randomUUID()).replace(/-/g, "");
+      }
+    } catch (e) {}
+    return "ms" + String(Date.now()) + Math.random().toString(16).slice(2, 10);
+  }
+
+  /**
+   * R8：附件上传（multipart → POST /api/agent-attach-upload）。
+   * 同源 Cookie 自动携带会话凭据（hz_auth / passkey session）。
+   * @returns {Promise<{ok:boolean,status:number,j:object}>}
+   */
+  function uploadAgentAttachment(file, opts) {
+    opts = opts || {};
+    if (!file) return Promise.resolve({ ok: false, status: 0, j: {} });
+    var fd = new FormData();
+    var name = String(opts.name || (file && file.name) || "upload.bin");
+    fd.append("file", file, name);
+    fd.append("phone", currentPhone() || "");
+    fd.append("scope", String(opts.scope || "chat"));
+    if (opts.side) fd.append("side", String(opts.side));
+    if (opts.caption) fd.append("caption", String(opts.caption).slice(0, 500));
+    if (opts.ocrText) fd.append("ocr_text", String(opts.ocrText).slice(0, 2000));
+    if (opts.conversationId) {
+      fd.append("conversation_id", String(opts.conversationId));
+    }
+    if (opts.messageId) fd.append("message_id", String(opts.messageId));
+    if (opts.qaId) fd.append("qa_id", String(opts.qaId));
+    return fetch("/api/agent-attach-upload", {
+      method: "POST",
+      body: fd,
+      cache: "no-store",
+      credentials: "same-origin",
+    })
+      .then(function (r) {
+        return r
+          .json()
+          .catch(function () {
+            return {};
+          })
+          .then(function (j) {
+            return { ok: r.ok, status: r.status, j: j || {} };
+          });
+      })
+      .catch(function (e) {
+        return {
+          ok: false,
+          status: 0,
+          j: { error: String((e && e.message) || e) },
+        };
+      });
+  }
+
+  /** R8：附件上传失败的统一提示（不阻断对话） */
+  function agentAttachErrorText(pack) {
+    var j = (pack && pack.j) || {};
+    var code = String(j.code || "");
+    var msg = String(j.error || "");
+    if (code === "QA_SCOPE_EPHEMERAL_REJECTED") {
+      return t(
+        "当前账号不录制企业问答，附件已按临时附件发送。",
+        "This account is not recorded for enterprise Q&A; the attachment was sent as a temporary one."
+      );
+    }
+    if (code === "ATTACH_TOO_LARGE") {
+      return t("附件超过 10MB，已跳过上传。", "Attachment exceeds 10MB; upload skipped.");
+    }
+    if (code === "ATTACH_MIME_NOT_ALLOWED") {
+      return t(
+        "仅支持 jpeg/png/webp/gif/pdf，附件已跳过上传。",
+        "Only jpeg/png/webp/gif/pdf are supported; upload skipped."
+      );
+    }
+    return msg
+      ? t("附件上传失败：", "Attachment upload failed: ") + msg
+      : t("附件上传失败，已跳过。", "Attachment upload failed; skipped.");
+  }
+
   function wantPipelineTrace() {
     try {
       var ss =
@@ -2260,17 +2239,13 @@
     });
     threadEl.scrollTop = threadEl.scrollHeight;
     syncChattingClass();
-    scheduleSaveChatHistory();
   }
 
   function appendMessage(role, text, extra) {
-    var now = Date.now();
-    var lastTs = messages.length ? messages[messages.length - 1].ts || 0 : 0;
     var row = {
       role: role,
       text: String(text || ""),
       model: selectedModelId,
-      ts: now > lastTs ? now : lastTs + 1,
     };
     if (extra && typeof extra === "object") {
       if (extra.modelBadge) row.modelBadge = extra.modelBadge;
@@ -2286,9 +2261,14 @@
     appendMessage("assistant", text, extra);
   }
 
-  /** 当前提问之前可作上下文的消息（不含本轮提问、思考中气泡、开场白） */
-  function historyRows(currentQuestion) {
-    var rows = [];
+  /**
+   * 短期记忆：取当前提问之前的最近对话（不含本轮思考中气泡）。
+   * @returns {{role:string,content:string}[]}
+   */
+  function buildChatHistory(currentQuestion) {
+    var maxTurns = 8;
+    var maxPer = 500;
+    var out = [];
     var end = messages.length;
     // 去掉末尾「思考中…」助手气泡
     if (
@@ -2320,107 +2300,13 @@
       if (/^你好，我是 HZDV|^Hi there, you’re speaking with HZDV/i.test(text)) {
         continue;
       }
-      rows.push({ role: m.role, text: text, ts: m.ts || 0 });
-    }
-    return rows;
-  }
-
-  function loadChatMemory(phone) {
-    try {
-      var mem = JSON.parse(localStorage.getItem(CHAT_MEM_PREFIX + phone) || "null");
-      if (mem && typeof mem.summary === "string" && mem.summary && mem.upto > 0) {
-        return mem;
-      }
-    } catch (e) {}
-    return null;
-  }
-
-  /** 本次会话起点：从最新往前，相邻两条（含最新一条与现在）间隔超 24 小时即断开 */
-  function sessionStartTs(rows) {
-    var prev = Date.now();
-    var start = prev;
-    for (var i = rows.length - 1; i >= 0; i--) {
-      var ts = rows[i].ts || 0;
-      if (prev - ts > CHAT_SESSION_GAP_MS) break;
-      start = ts;
-      prev = ts;
-    }
-    return start;
-  }
-
-  /** 有效的前情摘要 + 已挤出近期窗口、尚未并入摘要的本次会话消息 */
-  function chatMemoryState(rows) {
-    var start = sessionStartTs(rows);
-    var mem = historyOwner ? loadChatMemory(historyOwner) : null;
-    if (mem && mem.upto < start) mem = null;
-    var upto = mem ? mem.upto : 0;
-    var pending = [];
-    var cut = Math.max(0, rows.length - CHAT_RECENT);
-    for (var i = 0; i < cut; i++) {
-      var ts = rows[i].ts || 0;
-      if (ts >= start && ts > upto) pending.push(rows[i]);
-    }
-    return { mem: mem, pending: pending };
-  }
-
-  function toHistoryItem(r) {
-    return { role: r.role, content: r.text.slice(0, 500) };
-  }
-
-  /**
-   * 短期记忆：最近 8 轮；已挤出窗口但尚未并入前情摘要的也一并带上（最多 12 轮）。
-   * @returns {{role:string,content:string}[]}
-   */
-  function buildChatHistory(currentQuestion) {
-    var rows = historyRows(currentQuestion);
-    var st = chatMemoryState(rows);
-    var keep = Math.min(CHAT_RECENT_MAX, CHAT_RECENT + st.pending.length);
-    return rows.slice(-keep).map(toHistoryItem);
-  }
-
-  function buildChatMemory(currentQuestion) {
-    var st = chatMemoryState(historyRows(currentQuestion));
-    return st.mem ? st.mem.summary : "";
-  }
-
-  /** 挤出窗口的消息攒够 4 轮就后台合并进前情摘要（不阻塞本轮提问） */
-  function maybeUpdateChatMemory(currentQuestion) {
-    if (memoryBusy || !historyOwner) return;
-    var st = chatMemoryState(historyRows(currentQuestion));
-    if (st.pending.length < CHAT_MEM_BATCH) return;
-    var batch = st.pending.slice(0, CHAT_RECENT_MAX);
-    var phone = historyOwner;
-    memoryBusy = true;
-    fetch("/api/llm-summary", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      cache: "no-store",
-      body: JSON.stringify({
-        phone: phone,
-        summary: st.mem ? st.mem.summary : "",
-        messages: batch.map(toHistoryItem),
-      }),
-    })
-      .then(function (r) {
-        return r.json();
-      })
-      .then(function (j) {
-        if (!j || !j.success || !j.summary || historyOwner !== phone) return;
-        try {
-          localStorage.setItem(
-            CHAT_MEM_PREFIX + phone,
-            JSON.stringify({
-              summary: String(j.summary),
-              upto: batch[batch.length - 1].ts,
-              at: Date.now(),
-            })
-          );
-        } catch (e) {}
-      })
-      .catch(function () {})
-      .then(function () {
-        memoryBusy = false;
+      out.push({
+        role: m.role,
+        content: text.slice(0, maxPer),
       });
+    }
+    if (out.length > maxTurns) out = out.slice(-maxTurns);
+    return out;
   }
 
   function submitPrompt(text) {
@@ -2428,7 +2314,6 @@
     if (!q) return;
     cancelMobileCollapse();
     if (!opened) openChat();
-    syncChatHistoryOwner();
     var phone = currentPhone();
     var want = selectedModelId;
     var usePipe = want === "auto" || isTier1Selection(want);
@@ -2447,6 +2332,9 @@
     inputEl.value = "";
     var catalogPromise = searchCatalogForShowcase(q);
     var ocrPayload = pendingOcr;
+    // R8：附件在清空前先取出来（File 引用要留着上传用）
+    var attachFile = pendingAttachment && pendingAttachment.file ? pendingAttachment.file : null;
+    var attachName = pendingAttachment && pendingAttachment.name ? pendingAttachment.name : "";
     clearAttachment({ keepOcr: true });
     pendingOcr = null;
     syncSendState();
@@ -2538,14 +2426,88 @@
       modelId: want,
       lang: currentLang(),
       history: buildChatHistory(q),
-      memory: buildChatMemory(q),
     };
-    maybeUpdateChatMemory(q);
     if (ocrPayload) reqBody.ocr = ocrPayload;
     if (typeof window.getHzdvSystemSettings === "function") {
       try {
         reqBody.systemSettings = window.getHzdvSystemSettings();
       } catch (eSys) {}
+    }
+
+    /**
+     * R8：会话大表 + 附件维度（客户端侧）
+     * - message_id：客户端预生成（附件 msg: 维度与大表 message 行共用同一个 id）
+     * - conversation_id：沿用上一轮服务端回填的会话；首轮留空由服务端建会话
+     */
+    var messageId = newAgentMessageId();
+    reqBody.message_id = messageId;
+    reqBody.conversation_id = agentConversationId || "";
+
+    /** 本轮 qa scope 附件上传结果（企业轮次双传用；null = 无 qa 附件） */
+    var roundQaUpload = null;
+
+    /**
+     * R8 附件预上传：
+     * - chat scope 必传（消息行附件 + 当轮 vision 附图）
+     * - 企业轮次双传 qa scope（P1：QA 附件唯一来源=scope=qa）
+     * - R8-MF2：非 gate / 开关关账号发 qa scope 会被 400 QA_SCOPE_EPHEMERAL_REJECTED
+     *   → 降级为只留 chat scope（对话继续，不阻断）
+     */
+    function prepareAttachments() {
+      if (!attachFile) return Promise.resolve();
+      var ocrText = ocrPayload ? String(ocrPayload.text || "") : "";
+      return uploadAgentAttachment(attachFile, {
+        scope: "chat",
+        name: attachName,
+        ocrText: ocrText,
+        conversationId: reqBody.conversation_id,
+        messageId: messageId,
+      }).then(function (chatPack) {
+        if (!chatPack.ok || !chatPack.j || !chatPack.j.attachment_id) {
+          appendAssistant(agentAttachErrorText(chatPack), {
+            modelBadge: t("附件", "Attachment"),
+            mono: true,
+          });
+          return null;
+        }
+        reqBody.attachments = [
+          {
+            attachment_id: String(chatPack.j.attachment_id),
+            scope: "chat",
+            conversation_id: reqBody.conversation_id || "",
+            message_id: messageId,
+          },
+        ];
+        if (agentQaScopeBlocked) return null;
+        if (!isCompanyCatalogQuery(reqBody.message || "")) return null;
+        return uploadAgentAttachment(attachFile, {
+          scope: "qa",
+          side: "q",
+          name: attachName,
+          ocrText: ocrText,
+        }).then(function (qaPack) {
+          if (!qaPack.ok || !qaPack.j || !qaPack.j.attachment_id) {
+            var code = String((qaPack.j && qaPack.j.code) || "");
+            if (code === "QA_SCOPE_EPHEMERAL_REJECTED") {
+              // R8-MF2 / R37：非录制门槛账号 → 降级只发 chat scope，本会话不再试 qa scope
+              agentQaScopeBlocked = true;
+              try {
+                console.warn("[agent-attach] qa scope rejected (ephemeral), degrade to chat only");
+              } catch (eLog) {}
+              return null;
+            }
+            try {
+              console.warn("[agent-attach] qa scope upload failed:", code || qaPack.status);
+            } catch (eLog2) {}
+            return null;
+          }
+          roundQaUpload = {
+            attachment_id: String(qaPack.j.attachment_id),
+            qa_id: String(qaPack.j.qa_id || ""),
+          };
+          return null;
+        });
+      });
     }
 
     function parseLlmResponse(r) {
@@ -2642,6 +2604,13 @@
       var note = formatPipelineNote(j);
       if (notePrefix && note) note = notePrefix + "\n" + note;
       else if (notePrefix) note = notePrefix;
+      // R8：服务端回填会话 id（后续轮次沿用同一会话）
+      try {
+        var pr = j && j.persist ? j.persist : null;
+        if (pr && pr.conversation_id) {
+          agentConversationId = String(pr.conversation_id);
+        }
+      } catch (eConv) {}
       if (j.success && j.reply) {
         messages[thinkingIdx] = {
           role: "assistant",
@@ -2662,6 +2631,17 @@
               intent_catalog: true,
               model_badge: badge,
               enterprise: true,
+              qa_id: roundQaUpload ? roundQaUpload.qa_id : "",
+              attachments: roundQaUpload
+                ? [
+                    {
+                      attachment_id: roundQaUpload.attachment_id,
+                      scope: "qa",
+                    },
+                  ]
+                : [],
+              attachFile: attachFile,
+              attachName: attachName,
             });
           }
         } catch (eLog) {}
@@ -2790,7 +2770,9 @@
                 status: 502,
                 j: {
                   success: false,
-                  error: turn.error || t("生成失败", "Generation failed"),
+                  error:
+                    turn.error ||
+                    t("生成失败", "Generation failed"),
                   notes: turn.notes || [],
                   attempts: turn.attempts || [],
                   turnId: turnId,
@@ -3058,6 +3040,7 @@
 
     /**
      * ③ 生成：SSE 流式（WS 不可用时的回退）
+     * 流断且已有 turnId 时轮询 /api/llm-turn 续看（服务端 waitUntil 后台写完）
      */
     function postLlmChatSse(body, hooks) {
       hooks = hooks || {};
@@ -3434,7 +3417,10 @@
                   webCtx: webCtx || "",
                   catalogItems: ctx.catalogItems || [],
                   history: reqBody.history,
-                  memory: reqBody.memory,
+                  // R8：恢复重试沿用同一会话 / 同一条消息（幂等，不新建用户行）
+                  conversation_id: reqBody.conversation_id,
+                  message_id: reqBody.message_id,
+                  attachments: reqBody.attachments,
                 },
                 {
                   onDelta: function (full) {
@@ -3490,327 +3476,362 @@
         });
     }
 
-    var chain =
-      usePipe
-        ? postJson("/api/llm-intent", {
-            phone: reqBody.phone,
-            message: reqBody.message,
-            lang: reqBody.lang,
-            ocr: reqBody.ocr,
-            systemSettings: reqBody.systemSettings,
-          }).then(function (intentPack) {
-            var ij = intentPack.j || {};
-            var allNotes = mergeNotes(ij.notes);
-            if (allNotes.length && wantPipelineTrace()) {
-              messages[thinkingIdx].modelNote = formatPipelineNote({
-                notes: allNotes,
-              });
-            }
-            if (!intentPack.ok || ij.success === false) {
-              applyAssistantPack(intentPack, "");
-              return null;
-            }
-
-            var intentObj = ij.intent || null;
-            var intentCatalog = !!(intentObj && intentObj.catalog);
-            var companyCatalog =
-              intentCatalog || isCompanyCatalogQuery(reqBody.message || "");
-            var needWeb =
-              !companyCatalog &&
-              (!!(intentObj && intentObj.web) ||
-                /最新|今天|新闻|实时|股价|天气|latest|today|news/i.test(
-                  reqBody.message || ""
-                ));
-            if (companyCatalog && intentObj) {
-              intentObj = Object.assign({}, intentObj, {
-                catalog: true,
-                web: false,
-              });
-              allNotes.push(
-                t(
-                  "① 通道 catalog → 跳过联网，改用产品目录",
-                  "① Channel catalog → skip web, use site catalog"
-                )
-              );
-            }
-
-            setThinkingBusy(needWeb ? 2 : 3, {
-              verbose: needWeb
-                ? t("② 正在联网检索…", "② Searching the web…")
-                : companyCatalog
-                  ? t("③ 正在查询产品目录…", "③ Querying site catalog…")
-                  : t("③ 正在生成回答…", "③ Generating answer…"),
-              badge: needWeb
-                ? pipeTag + " · ②搜网"
-                : companyCatalog
-                  ? pipeTag + " · 目录"
-                  : pipeTag + " · ③生成",
-            });
-
-            var afterWeb = Promise.resolve({
-              webCtx: "",
-              webNote: null,
-              webSkipped: "not_needed",
-              notes: [],
-            });
-
-            if (needWeb) {
-              afterWeb = postJson("/api/llm-websearch", {
-                phone: reqBody.phone,
-                message: reqBody.message,
-                lang: reqBody.lang,
-                intent: intentObj,
-                systemSettings: reqBody.systemSettings,
-              }).then(function (webPack) {
-                var wj = webPack.j || {};
-                allNotes = mergeNotes(allNotes, wj.notes);
-                if (wantPipelineTrace()) {
-                  messages[thinkingIdx].modelNote = formatPipelineNote({
-                    notes: allNotes,
-                  });
-                  renderThread();
-                }
-                if (!webPack.ok || wj.success === false) {
-                  allNotes.push(
-                    t(
-                      "② 搜网请求失败，将无联网材料继续③生成",
-                      "② Websearch failed; continue to ③ generate without web"
-                    )
-                  );
-                  return {
-                    webCtx: "",
-                    webSkipped: "request_failed",
-                    notes: wj.notes || [],
-                  };
-                }
-                return {
-                  webCtx: typeof wj.webCtx === "string" ? wj.webCtx : "",
-                  webSkipped: wj.skipped || null,
-                  notes: wj.notes || [],
-                  webSearch: wj.webSearch || null,
-                  webPack: wj.webPack || null,
-                };
-              });
-            }
-
-            return afterWeb.then(function (webInfo) {
-              var catalogWait = Promise.resolve(catalogPromise || []);
-              if (companyCatalog) {
-                catalogWait = catalogWait.then(function (items) {
-                  if (items && items.length) return items;
-                  if (lastCatalogMeta && lastCatalogMeta.gold) {
-                    return items || [];
-                  }
-                  return searchCatalogForShowcase(reqBody.message || "", {
-                    forceBrowse: true,
-                  });
+    var chain = prepareAttachments()
+      .then(function () {
+        return usePipe
+          ? postJson("/api/llm-intent", {
+              phone: reqBody.phone,
+              message: reqBody.message,
+              lang: reqBody.lang,
+              ocr: reqBody.ocr,
+              systemSettings: reqBody.systemSettings,
+            }).then(function (intentPack) {
+              var ij = intentPack.j || {};
+              var allNotes = mergeNotes(ij.notes);
+              if (allNotes.length && wantPipelineTrace()) {
+                messages[thinkingIdx].modelNote = formatPipelineNote({
+                  notes: allNotes,
                 });
               }
-              return catalogWait.then(function (catalogItems) {
-                var gold = lastCatalogMeta && lastCatalogMeta.gold;
-                if (gold && gold.reply_text && !(catalogItems && catalogItems.length)) {
-                  var goldText = String(gold.reply_text);
-                  allNotes.push(
-                    t(
-                      "③ 黄金标准答命中（无展区条目）",
-                      "③ Gold QA hit (no showcase items)"
-                    )
-                  );
-                  clearThinkPulse();
-                  messages[thinkingIdx] = {
-                    role: "assistant",
-                    text: goldText,
-                    model: "auto",
-                    modelBadge: pipeTag + " · 标准答",
-                    modelNote: wantPipelineTrace()
-                      ? formatPipelineNote({ notes: allNotes })
-                      : "",
-                  };
-                  renderThread();
-                  logEnterpriseQa({
-                    question: reqBody.message || "",
-                    reply_text: goldText,
-                    answer_mode: "gold",
-                    hits: [],
-                    category: gold.category,
-                    intent_catalog: true,
-                    intent_tier: intentObj && intentObj.tier,
-                    model_badge: pipeTag + " · 标准答",
-                    enterprise: true,
-                  });
-                  collapseAgentAfterReplyOnMobile();
-                  return null;
-                }
-                if (catalogItems && catalogItems.length) {
-                  allNotes.push(
-                    gold
-                      ? t(
-                          "③ 黄金标准答 + 主展区",
-                          "③ Gold QA + showcase"
-                        )
-                      : t(
-                          "③ 目录命中 → 主展区展示，对话仅短提示",
-                          "③ Catalog hits → showcase; short chat tip only"
-                        )
-                  );
-                  if (wantPipelineTrace()) {
-                    messages[thinkingIdx].modelNote = formatPipelineNote({
-                      notes: allNotes,
-                    });
-                  }
-                  clearThinkPulse();
-                  var tipText =
-                    gold && gold.reply_text
-                      ? String(gold.reply_text)
-                      : t(
-                          "相关产品/方案已在左侧展示区列出，点击缩略图可查看详情。",
-                          "Matching products/solutions are in the showcase — tap a thumbnail for details."
-                        );
-                  messages[thinkingIdx] = {
-                    role: "assistant",
-                    text: tipText,
-                    model: "auto",
-                    modelBadge: gold ? pipeTag + " · 标准答" : pipeTag + " · 目录",
-                    modelNote: wantPipelineTrace()
-                      ? formatPipelineNote({ notes: allNotes })
-                      : "",
-                  };
-                  renderThread();
-                  logEnterpriseQa({
-                    question: reqBody.message || "",
-                    reply_text: tipText,
-                    answer_mode: gold ? "gold" : "showcase_pointer",
-                    hits: catalogItems,
-                    category: gold && gold.category,
-                    intent_catalog: true,
-                    intent_tier: intentObj && intentObj.tier,
-                    model_badge: gold ? pipeTag + " · 标准答" : pipeTag + " · 目录",
-                    enterprise: true,
-                  });
-                  collapseAgentAfterReplyOnMobile();
-                  return null;
-                }
-                if (companyCatalog) {
-                  allNotes.push(
-                    t(
-                      "③ 目录无命中 → 短提示（不联网）",
-                      "③ No catalog hits → short tip (no web)"
-                    )
-                  );
-                  if (wantPipelineTrace()) {
-                    messages[thinkingIdx].modelNote = formatPipelineNote({
-                      notes: allNotes,
-                    });
-                  }
-                  clearThinkPulse();
-                  var missText = t(
-                    "目录里暂未匹配到相关产品/方案。请确认产品目录有已启用条目；若刚录入，可在运维里点「重建向量索引」后再试。",
-                    "No matching catalog items. Ensure active catalog entries exist; after edits, rebuild the vector index."
-                  );
-                  messages[thinkingIdx] = {
-                    role: "assistant",
-                    text: missText,
-                    model: "auto",
-                    modelBadge: pipeTag + " · 目录",
-                    modelNote: wantPipelineTrace()
-                      ? formatPipelineNote({ notes: allNotes })
-                      : "",
-                  };
-                  renderThread();
-                  logEnterpriseQa({
-                    question: reqBody.message || "",
-                    reply_text: missText,
-                    answer_mode: "catalog_miss",
-                    hits: [],
-                    intent_catalog: true,
-                    intent_tier: intentObj && intentObj.tier,
-                    model_badge: pipeTag + " · 目录",
-                    enterprise: true,
-                  });
-                  collapseAgentAfterReplyOnMobile();
-                  return null;
-                }
+              if (!intentPack.ok || ij.success === false) {
+                applyAssistantPack(intentPack, "");
+                return null;
+              }
 
-                setThinkingBusy(3, {
-                  verbose: t("③ 正在生成回答…", "③ Generating answer…"),
-                  badge: pipeTag + " · ③生成",
+              var intentObj = ij.intent || null;
+              var intentCatalog = !!(intentObj && intentObj.catalog);
+              var companyCatalog =
+                intentCatalog || isCompanyCatalogQuery(reqBody.message || "");
+              var needWeb =
+                !companyCatalog &&
+                (!!(intentObj && intentObj.web) ||
+                  /最新|今天|新闻|实时|股价|天气|latest|today|news/i.test(
+                    reqBody.message || ""
+                  ));
+              if (companyCatalog && intentObj) {
+                intentObj = Object.assign({}, intentObj, {
+                  catalog: true,
+                  web: false,
                 });
-                if (wantPipelineTrace()) {
-                  messages[thinkingIdx].modelNote = formatPipelineNote({
-                    notes: allNotes,
-                  });
-                  renderThread();
-                }
+                allNotes.push(
+                  t(
+                    "① 通道 catalog → 跳过联网，改用产品目录",
+                    "① Channel catalog → skip web, use site catalog"
+                  )
+                );
+              }
 
-                var chatBody = Object.assign({}, reqBody, {
+              setThinkingBusy(needWeb ? 2 : 3, {
+                verbose: needWeb
+                  ? t("② 正在联网检索…", "② Searching the web…")
+                  : companyCatalog
+                    ? t("③ 正在查询产品目录…", "③ Querying site catalog…")
+                    : t("③ 正在生成回答…", "③ Generating answer…"),
+                badge: needWeb
+                  ? pipeTag + " · ②搜网"
+                  : companyCatalog
+                    ? pipeTag + " · 目录"
+                    : pipeTag + " · ③生成",
+              });
+
+              var afterWeb = Promise.resolve({
+                webCtx: "",
+                webNote: null,
+                webSkipped: "not_needed",
+                notes: [],
+              });
+
+              if (needWeb) {
+                afterWeb = postJson("/api/llm-websearch", {
+                  phone: reqBody.phone,
+                  message: reqBody.message,
+                  lang: reqBody.lang,
                   intent: intentObj,
-                  webProvided: true,
-                  webCtx: webInfo.webCtx || "",
-                  webSkipped: webInfo.webSkipped || null,
-                  webSearch: webInfo.webSearch || null,
-                  webPack: webInfo.webPack || null,
-                  catalogItems: [],
+                  systemSettings: reqBody.systemSettings,
+                }).then(function (webPack) {
+                  var wj = webPack.j || {};
+                  allNotes = mergeNotes(allNotes, wj.notes);
+                  if (wantPipelineTrace()) {
+                    messages[thinkingIdx].modelNote = formatPipelineNote({
+                      notes: allNotes,
+                    });
+                    renderThread();
+                  }
+                  if (!webPack.ok || wj.success === false) {
+                    allNotes.push(
+                      t(
+                        "② 搜网请求失败，将无联网材料继续③生成",
+                        "② Websearch failed; continue to ③ generate without web"
+                      )
+                    );
+                    return {
+                      webCtx: "",
+                      webSkipped: "request_failed",
+                      notes: wj.notes || [],
+                    };
+                  }
+                  return {
+                    webCtx: typeof wj.webCtx === "string" ? wj.webCtx : "",
+                    webSkipped: wj.skipped || null,
+                    notes: wj.notes || [],
+                    webSearch: wj.webSearch || null,
+                    webPack: wj.webPack || null,
+                  };
                 });
+              }
 
-                var afterChat;
-                if (wantForceFailGenerate()) {
-                  allNotes.push(
-                    t(
-                      "③ 调试：强制模拟生成墙钟失败（llmForceFailGenerate=1）",
-                      "③ Debug: force-simulate generate wall-clock fail (llmForceFailGenerate=1)"
-                    )
-                  );
-                  afterChat = Promise.resolve({
-                    ok: false,
-                    status: 502,
-                    j: {
-                      success: false,
-                      wallClockFail: true,
-                      error: t(
-                        "（调试）强制模拟 Cloudflare HTML 502，用于测试失败恢复编排",
-                        "(debug) Forced Cloudflare HTML 502 to test recovery orchestration"
-                      ),
-                      notes: allNotes.slice(),
-                    },
+              return afterWeb.then(function (webInfo) {
+                var catalogWait = Promise.resolve(catalogPromise || []);
+                if (companyCatalog) {
+                  catalogWait = catalogWait.then(function (items) {
+                    if (items && items.length) return items;
+                    if (lastCatalogMeta && lastCatalogMeta.gold) {
+                      return items || [];
+                    }
+                    return searchCatalogForShowcase(reqBody.message || "", {
+                      forceBrowse: true,
+                    });
                   });
-                } else {
-                  afterChat = streamChatWithUi(chatBody, allNotes);
                 }
-
-                return afterChat.then(function (chatPack) {
-                  var cj = chatPack.j || {};
-                  cj.notes = mergeNotes(allNotes, cj.notes);
-                  chatPack.j = cj;
-                  if (cj.success && cj.reply) {
-                    applyAssistantPack(chatPack, "");
+                return catalogWait.then(function (catalogItems) {
+                  var gold = lastCatalogMeta && lastCatalogMeta.gold;
+                  if (gold && gold.reply_text && !(catalogItems && catalogItems.length)) {
+                    var goldText = String(gold.reply_text);
+                    allNotes.push(
+                      t(
+                        "③ 黄金标准答命中（无展区条目）",
+                        "③ Gold QA hit (no showcase items)"
+                      )
+                    );
+                    clearThinkPulse();
+                    messages[thinkingIdx] = {
+                      role: "assistant",
+                      text: goldText,
+                      model: "auto",
+                      modelBadge: pipeTag + " · 标准答",
+                      modelNote: wantPipelineTrace()
+                        ? formatPipelineNote({ notes: allNotes })
+                        : "",
+                    };
+                    renderThread();
+                    logEnterpriseQa({
+                      question: reqBody.message || "",
+                      reply_text: goldText,
+                      answer_mode: "gold",
+                      hits: [],
+                      category: gold.category,
+                      intent_catalog: true,
+                      intent_tier: intentObj && intentObj.tier,
+                      model_badge: pipeTag + " · 标准答",
+                      enterprise: true,
+                      qa_id: roundQaUpload ? roundQaUpload.qa_id : "",
+                      attachments: roundQaUpload
+                        ? [
+                            {
+                              attachment_id: roundQaUpload.attachment_id,
+                              scope: "qa",
+                            },
+                          ]
+                        : [],
+                      attachFile: attachFile,
+                      attachName: attachName,
+                    });
+                    collapseAgentAfterReplyOnMobile();
                     return null;
                   }
-                  if (isWallClockFail(chatPack)) {
-                    return runRecoverPlan({
-                      intentObj: intentObj,
-                      webCtx: chatBody.webCtx || "",
-                      allNotes: cj.notes || allNotes,
-                      failReason: cj.error || "",
-                      failStatus: chatPack.status || 0,
-                      catalogItems: catalogItems || [],
+                  if (catalogItems && catalogItems.length) {
+                    allNotes.push(
+                      gold
+                        ? t(
+                            "③ 黄金标准答 + 主展区",
+                            "③ Gold QA + showcase"
+                          )
+                        : t(
+                            "③ 目录命中 → 主展区展示，对话仅短提示",
+                            "③ Catalog hits → showcase; short chat tip only"
+                          )
+                    );
+                    if (wantPipelineTrace()) {
+                      messages[thinkingIdx].modelNote = formatPipelineNote({
+                        notes: allNotes,
+                      });
+                    }
+                    clearThinkPulse();
+                    var tipText =
+                      gold && gold.reply_text
+                        ? String(gold.reply_text)
+                        : t(
+                            "相关产品/方案已在左侧展示区列出，点击缩略图可查看详情。",
+                            "Matching products/solutions are in the showcase — tap a thumbnail for details."
+                          );
+                    messages[thinkingIdx] = {
+                      role: "assistant",
+                      text: tipText,
+                      model: "auto",
+                      modelBadge: gold ? pipeTag + " · 标准答" : pipeTag + " · 目录",
+                      modelNote: wantPipelineTrace()
+                        ? formatPipelineNote({ notes: allNotes })
+                        : "",
+                    };
+                    renderThread();
+                    logEnterpriseQa({
+                      question: reqBody.message || "",
+                      reply_text: tipText,
+                      answer_mode: gold ? "gold" : "showcase_pointer",
+                      hits: catalogItems,
+                      category: gold && gold.category,
+                      intent_catalog: true,
+                      intent_tier: intentObj && intentObj.tier,
+                      model_badge: gold ? pipeTag + " · 标准答" : pipeTag + " · 目录",
+                      enterprise: true,
+                      qa_id: roundQaUpload ? roundQaUpload.qa_id : "",
+                      attachments: roundQaUpload
+                        ? [
+                            {
+                              attachment_id: roundQaUpload.attachment_id,
+                              scope: "qa",
+                            },
+                          ]
+                        : [],
+                      attachFile: attachFile,
+                      attachName: attachName,
                     });
+                    collapseAgentAfterReplyOnMobile();
+                    return null;
                   }
-                  applyAssistantPack(chatPack, "");
-                  return null;
+                  if (companyCatalog) {
+                    allNotes.push(
+                      t(
+                        "③ 目录无命中 → 短提示（不联网）",
+                        "③ No catalog hits → short tip (no web)"
+                      )
+                    );
+                    if (wantPipelineTrace()) {
+                      messages[thinkingIdx].modelNote = formatPipelineNote({
+                        notes: allNotes,
+                      });
+                    }
+                    clearThinkPulse();
+                    var missText = t(
+                      "目录里暂未匹配到相关产品/方案。请确认产品目录有已启用条目；若刚录入，可在运维里点「重建向量索引」后再试。",
+                      "No matching catalog items. Ensure active catalog entries exist; after edits, rebuild the vector index."
+                    );
+                    messages[thinkingIdx] = {
+                      role: "assistant",
+                      text: missText,
+                      model: "auto",
+                      modelBadge: pipeTag + " · 目录",
+                      modelNote: wantPipelineTrace()
+                        ? formatPipelineNote({ notes: allNotes })
+                        : "",
+                    };
+                    renderThread();
+                    logEnterpriseQa({
+                      question: reqBody.message || "",
+                      reply_text: missText,
+                      answer_mode: "catalog_miss",
+                      hits: [],
+                      intent_catalog: true,
+                      intent_tier: intentObj && intentObj.tier,
+                      model_badge: pipeTag + " · 目录",
+                      enterprise: true,
+                      qa_id: roundQaUpload ? roundQaUpload.qa_id : "",
+                      attachments: roundQaUpload
+                        ? [
+                            {
+                              attachment_id: roundQaUpload.attachment_id,
+                              scope: "qa",
+                            },
+                          ]
+                        : [],
+                      attachFile: attachFile,
+                      attachName: attachName,
+                    });
+                    collapseAgentAfterReplyOnMobile();
+                    return null;
+                  }
+
+                  setThinkingBusy(3, {
+                    verbose: t("③ 正在生成回答…", "③ Generating answer…"),
+                    badge: pipeTag + " · ③生成",
+                  });
+                  if (wantPipelineTrace()) {
+                    messages[thinkingIdx].modelNote = formatPipelineNote({
+                      notes: allNotes,
+                    });
+                    renderThread();
+                  }
+
+                  var chatBody = Object.assign({}, reqBody, {
+                    intent: intentObj,
+                    webProvided: true,
+                    webCtx: webInfo.webCtx || "",
+                    webSkipped: webInfo.webSkipped || null,
+                    webSearch: webInfo.webSearch || null,
+                    webPack: webInfo.webPack || null,
+                    catalogItems: [],
+                  });
+
+                  var afterChat;
+                  if (wantForceFailGenerate()) {
+                    allNotes.push(
+                      t(
+                        "③ 调试：强制模拟生成墙钟失败（llmForceFailGenerate=1）",
+                        "③ Debug: force-simulate generate wall-clock fail (llmForceFailGenerate=1)"
+                      )
+                    );
+                    afterChat = Promise.resolve({
+                      ok: false,
+                      status: 502,
+                      j: {
+                        success: false,
+                        wallClockFail: true,
+                        error: t(
+                          "（调试）强制模拟 Cloudflare HTML 502，用于测试失败恢复编排",
+                          "(debug) Forced Cloudflare HTML 502 to test recovery orchestration"
+                        ),
+                        notes: allNotes.slice(),
+                      },
+                    });
+                  } else {
+                    afterChat = streamChatWithUi(chatBody, allNotes);
+                  }
+
+                  return afterChat.then(function (chatPack) {
+                    var cj = chatPack.j || {};
+                    cj.notes = mergeNotes(allNotes, cj.notes);
+                    chatPack.j = cj;
+                    if (cj.success && cj.reply) {
+                      applyAssistantPack(chatPack, "");
+                      return null;
+                    }
+                    if (isWallClockFail(chatPack)) {
+                      return runRecoverPlan({
+                        intentObj: intentObj,
+                        webCtx: chatBody.webCtx || "",
+                        allNotes: cj.notes || allNotes,
+                        failReason: cj.error || "",
+                        failStatus: chatPack.status || 0,
+                        catalogItems: catalogItems || [],
+                      });
+                    }
+                    applyAssistantPack(chatPack, "");
+                    return null;
+                  });
                 });
               });
+            })
+          : Promise.resolve(catalogPromise || []).then(function (catalogItems) {
+              return streamChatWithUi(
+                Object.assign({}, reqBody, {
+                  catalogItems: catalogItems || [],
+                }),
+                []
+              ).then(function (pack) {
+                applyAssistantPack(pack, "");
+              });
             });
-          })
-        : Promise.resolve(catalogPromise || []).then(function (catalogItems) {
-            return streamChatWithUi(
-              Object.assign({}, reqBody, {
-                catalogItems: catalogItems || [],
-              }),
-              []
-            ).then(function (pack) {
-              applyAssistantPack(pack, "");
-            });
-          });
+      });
 
     chain.catch(function (err) {
       clearThinkPulse();
@@ -4005,7 +4026,13 @@
     });
   }
 
-  /** 企业问答打点（失败静默）；仅企业相关 */
+  /**
+   * 企业问答打点（失败静默）；仅企业相关
+   *
+   * R8：QA 附件唯一来源=scope=qa 上传（P1）。
+   * - payload.attachments 携带 qa scope 引用 + payload.qa_id（上传时服务端预生成）
+   * - 未双传（预判失误）→ 服务端 400 ATTACH_SCOPE_MISMATCH → 兜底补传 scope=qa 后重打
+   */
   function logEnterpriseQa(payload) {
     try {
       var phone = currentPhone();
@@ -4024,12 +4051,69 @@
         locale: global.currentLang === "en" ? "en" : "zh",
         enterprise: !!payload.enterprise,
       };
-      fetch("/api/agent-qa-log", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        cache: "no-store",
-        body: JSON.stringify(body),
-      }).catch(function () {});
+      var atts = Array.isArray(payload.attachments) ? payload.attachments : [];
+      if (atts.length) body.attachments = atts;
+      if (payload.qa_id) body.qa_id = String(payload.qa_id);
+
+      function postQa() {
+        return fetch("/api/agent-qa-log", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          cache: "no-store",
+          body: JSON.stringify(body),
+        })
+          .then(function (r) {
+            return r
+              .json()
+              .catch(function () {
+                return {};
+              })
+              .then(function (j) {
+                return { ok: r.ok, status: r.status, j: j || {} };
+              });
+          })
+          .catch(function () {
+            return { ok: false, status: 0, j: {} };
+          });
+      }
+
+      postQa()
+        .then(function (pack) {
+          if (pack.ok) return null;
+          var code = String((pack.j && pack.j.code) || "");
+          // P1 兜底：预判失误 → 补传 scope=qa 后重打
+          if (
+            code !== "ATTACH_SCOPE_MISMATCH" ||
+            !payload.attachFile ||
+            agentQaScopeBlocked
+          ) {
+            return null;
+          }
+          return uploadAgentAttachment(payload.attachFile, {
+            scope: "qa",
+            side: "q",
+            name: payload.attachName || "",
+          }).then(function (qaPack) {
+            if (!qaPack.ok || !qaPack.j || !qaPack.j.attachment_id) {
+              if (
+                String((qaPack.j && qaPack.j.code) || "") ===
+                "QA_SCOPE_EPHEMERAL_REJECTED"
+              ) {
+                agentQaScopeBlocked = true;
+              }
+              return null;
+            }
+            body.qa_id = String(qaPack.j.qa_id || "");
+            body.attachments = [
+              {
+                attachment_id: String(qaPack.j.attachment_id),
+                scope: "qa",
+              },
+            ];
+            return postQa();
+          });
+        })
+        .catch(function () {});
     } catch (e) {}
   }
 
@@ -4222,8 +4306,6 @@
 
   function openChat() {
     ensureDom();
-    syncChatHistoryOwner();
-    renderThread();
     renderCopy();
     visible = true;
     opened = true;
