@@ -24,8 +24,9 @@ export async function onRequest(context) {
   if (!d1) return notConfigured();
 
   const ok = await rateLimit(env, "qr-poll:" + sid + ":" + clientBucketId(request), {
-    limit: 60,
+    limit: 90,
     windowMs: 60000,
+    mode: "memory",
   });
   if (!ok) return jsonResponse({ ...unknown, status: "pending" });
 
