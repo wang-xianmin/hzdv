@@ -48,6 +48,47 @@ function phoneOf(request, body) {
   );
 }
 
+/** 日志用手机号脱敏（不落完整手机号） */
+function maskPhone(phone) {
+  const s = String(phone || "");
+  if (!s) return "(none)";
+  if (s.length <= 4) return s.slice(0, 1) + "***";
+  return s.slice(0, 3) + "****" + s.slice(-4);
+}
+
+/**
+ * 保存前校验：缺 modelId / baseUrl 的行必须显式报错，禁止静默丢行。
+ * 口径与 saveLlmModels 里的 filter(m.modelId && m.baseUrl) 等价，但先用
+ * normalizeModel 预演一遍（「URL 误贴进密钥栏」这类可自动纠正的情况先纠正再判定）。
+ * 不改 KV key 名、绑定名，也不改写入 payload 的形状。
+ */
+function invalidRows(list) {
+  const bad = [];
+  (list || []).forEach((m) => {
+    const x = normalizeModel(m);
+    if (!x.modelId || !x.baseUrl) {
+      const missing = [];
+      if (!x.modelId) missing.push("Model ID");
+      if (!x.baseUrl) missing.push("Base URL");
+      bad.push({
+        id: x.id,
+        tier: x.tier,
+        label: x.label || x.modelId || "(未命名)",
+        missing: missing.join(" + "),
+      });
+    }
+  });
+  return bad;
+}
+
+function invalidRowsError(bad) {
+  return (
+    bad
+      .map((b) => "第" + b.tier + "梯队「" + b.label + "」缺少 " + b.missing)
+      .join("；") + "，本次未保存（请补全后再试）"
+  );
+}
+
 export async function onRequest(context) {
   const { request, env } = context;
   const kv = pickKvBinding(env);
@@ -62,6 +103,9 @@ export async function onRequest(context) {
       const { models, seeded, migrated, updatedAt } = await loadLlmModels(kv, env);
       if (admin) {
         await assertOpsAccess(env, phoneOf(request, null), request);
+        console.log(
+          "[llm-models] GET admin models=" + models.length + " updatedAt=" + updatedAt
+        );
         return jsonResponse({
           success: true,
           models,
@@ -82,7 +126,26 @@ export async function onRequest(context) {
       const body = await readJson(request);
       if (!body) return jsonResponse({ success: false, error: "Invalid JSON" }, 400);
       await assertOpsAccess(env, phoneOf(request, body), request);
-      const saved = await saveLlmModels(kv, body.models || []);
+      const models = body.models || [];
+      const bad = invalidRows(models);
+      if (bad.length) {
+        console.log("[llm-models] reject PUT invalid rows " + JSON.stringify(bad));
+        return jsonResponse(
+          {
+            success: false,
+            error: invalidRowsError(bad),
+            errorCode: "MODEL_ROW_INVALID",
+            rows: bad,
+          },
+          400
+        );
+      }
+      const saved = await saveLlmModels(kv, models);
+      console.log(
+        "[llm-models] PUT ok models=" + saved.models.length +
+          " updatedAt=" + saved.updatedAt +
+          " phone=" + maskPhone(phoneOf(request, body))
+      );
       return jsonResponse({ success: true, models: saved.models, updatedAt: saved.updatedAt });
     }
 
@@ -91,13 +154,28 @@ export async function onRequest(context) {
       if (!body) return jsonResponse({ success: false, error: "Invalid JSON" }, 400);
       await assertOpsAccess(env, phoneOf(request, body), request);
       const action = String(body.action || "").trim();
+      console.log(
+        "[llm-models] POST action=" + (action || "-") +
+          " id=" + String(body.id || (body.model && body.model.id) || "") +
+          " phone=" + maskPhone(phoneOf(request, body))
+      );
       const loaded = await loadLlmModels(kv, env);
       let list = loaded.models.slice();
 
       if (action === "add" || action === "create") {
         const m = normalizeModel(body.model || body);
-        if (!m.modelId || !m.baseUrl) {
-          return jsonResponse({ success: false, error: "modelId 与 baseUrl 必填" }, 400);
+        const badAdd = invalidRows([m]);
+        if (badAdd.length) {
+          console.log("[llm-models] reject add invalid " + JSON.stringify(badAdd));
+          return jsonResponse(
+            {
+              success: false,
+              error: invalidRowsError(badAdd),
+              errorCode: "MODEL_ROW_INVALID",
+              rows: badAdd,
+            },
+            400
+          );
         }
         const sameTier = list.filter((x) => x.tier === m.tier);
         m.order =
@@ -140,13 +218,37 @@ export async function onRequest(context) {
         return jsonResponse({ success: false, error: "Unknown action" }, 400);
       }
 
+      // 保存前显式校验：缺 modelId / baseUrl 的行必须报错，禁止静默丢行
+      const bad = invalidRows(list);
+      if (bad.length) {
+        console.log("[llm-models] reject " + action + " invalid rows " + JSON.stringify(bad));
+        return jsonResponse(
+          {
+            success: false,
+            error: invalidRowsError(bad),
+            errorCode: "MODEL_ROW_INVALID",
+            rows: bad,
+          },
+          400
+        );
+      }
       const saved = await saveLlmModels(kv, reindexTierOrders(list));
+      console.log(
+        "[llm-models] " + action + " ok models=" + saved.models.length +
+          " updatedAt=" + saved.updatedAt +
+          " phone=" + maskPhone(phoneOf(request, body))
+      );
       return jsonResponse({ success: true, models: saved.models, updatedAt: saved.updatedAt });
     }
 
     return jsonResponse({ success: false, error: "Method Not Allowed" }, 405);
   } catch (err) {
-    if (err && err.status) return opsAuthErrorResponse(err);
+    if (err && err.status) {
+      console.warn(
+        "[llm-models] denied status=" + err.status + " " + String((err && err.message) || err)
+      );
+      return opsAuthErrorResponse(err);
+    }
     console.error("llm-models:", err);
     return jsonResponse({ success: false, error: String((err && err.message) || err) }, 500);
   }

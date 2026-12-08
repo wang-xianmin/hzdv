@@ -15,6 +15,9 @@
   var listEl = null;
   var statusEl = null;
   var cache = [];
+  /** 保存中标记：key -> true（单飞锁：防重复提交 / 关闭弹层时提示） */
+  var inflight = {};
+  var lastSavedAt = 0;
 
   function t(zh, en) {
     if (global.currentLang === "en") return en;
@@ -36,6 +39,19 @@
     }
   }
 
+  /** 登录态问题：未登录 / 手机号被掩码（掩码号会被服务端当 6 位数字查库 → 404） */
+  function phoneProblem() {
+    var p = currentPhone();
+    if (!p) return t("请先登录后再操作", "Please log in first");
+    if (p.indexOf("*") >= 0 || p.indexOf("＊") >= 0) {
+      return t(
+        "登录手机号被掩码，无法定位账号，请重新登录",
+        "Logged-in phone is masked; please log in again"
+      );
+    }
+    return "";
+  }
+
   function ensureUi() {
     if (overlay) return overlay;
     overlay = document.createElement("div");
@@ -48,6 +64,9 @@
       '<h2 id="aiModelsTitle">模型库</h2>' +
       '<button type="button" class="ai-models-close" id="aiModelsClose" aria-label="关闭">&times;</button>' +
       "</div>" +
+      // 顶部错误条：置顶 sticky，滚动时也可见；与底部状态行分离，
+      // 不会被下一次 loadAdmin 的统计文案覆盖（内联样式，不改 ai-assist.css）
+      '<div class="ai-models-alert" id="aiModelsAlert" role="alert" style="position:sticky;top:0;z-index:3;margin:0 0 10px;padding:8px 10px;border:1px solid #fca5a5;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:13px;line-height:1.5;white-space:pre-wrap;display:none;"></div>' +
       '<p class="ai-models-hint" id="aiModelsHint"></p>' +
       '<div class="ai-models-actions">' +
       '<button type="button" class="ai-models-btn ai-models-btn--ghost" id="aiModelsReload">刷新</button>' +
@@ -79,20 +98,12 @@
       ) {
         return;
       }
-      setStatus(t("重置中…", "Resetting…"));
-      api("POST", { action: "reset_seed" })
-        .then(function (x) {
-          if (!x.ok || !x.data || !x.data.success) {
-            setStatus((x.data && x.data.error) || "reset failed", true);
-            return;
-          }
-          cache = x.data.models || [];
-          render();
-          setStatus(t("已重置为默认种子，可逐一点「试通」", "Reset done — ping each model"));
-        })
-        .catch(function (err) {
-          setStatus(String((err && err.message) || err), true);
-        });
+      runAction({
+        id: "__seed__",
+        body: { action: "reset_seed" },
+        busyText: t("重置中…", "Resetting…"),
+        text: t("已重置为默认种子 @", "Reset done @") + "{ts}" + t("，可逐一点「试通」", " — ping each model"),
+      });
     });
     return overlay;
   }
@@ -103,37 +114,147 @@
     statusEl.classList.toggle("is-error", !!isErr);
   }
 
+  /** 顶部错误条（可见且不被下次 load 覆盖） */
+  function showError(msg) {
+    if (!overlay) return;
+    var el = overlay.querySelector("#aiModelsAlert");
+    if (el) {
+      el.textContent = msg || "";
+      el.style.display = msg ? "block" : "none";
+    }
+    setStatus(msg, true);
+  }
+
+  function clearError() {
+    if (!overlay) return;
+    var el = overlay.querySelector("#aiModelsAlert");
+    if (el) {
+      el.textContent = "";
+      el.style.display = "none";
+    }
+  }
+
+  function errText(err) {
+    var s = String((err && err.message) || err || "");
+    return s || t("未知错误", "unknown error");
+  }
+
+  /** Response → {ok,status,data}；**永不 reject**：非 JSON / 空体都转成 {success:false,error} */
+  function readResponse(r) {
+    return r.text().then(function (txt) {
+      var data = null;
+      try {
+        data = txt ? JSON.parse(txt) : null;
+      } catch (e) {
+        data = null;
+      }
+      if (!data || typeof data !== "object") {
+        data = {
+          success: false,
+          error:
+            "HTTP " + r.status +
+            t(" 返回非 JSON：", " returned non-JSON: ") +
+            String(txt || "").replace(/\s+/g, " ").slice(0, 120),
+        };
+      }
+      return { ok: r.ok, status: r.status, data: data };
+    });
+  }
+
+  /** 把失败翻译成人能一眼看懂的原因（403/404/400/网络异常各给文案） */
+  function describeError(x) {
+    var d = (x && x.data) || {};
+    var status = x && x.status;
+    var msg = String(d.error || d.message || "");
+    if (status === 403) {
+      return (
+        t(
+          "HTTP 403 权限不足（账号权限位异常，已另开工单）",
+          "HTTP 403 Forbidden (account permission bits look wrong; tracked separately)"
+        ) + (msg ? "：" + msg : "")
+      );
+    }
+    if (status === 404 && /User not found/i.test(msg)) {
+      return (
+        t(
+          "HTTP 404 账号不存在或登录手机号不匹配（请重新登录）",
+          "HTTP 404 account not found (please log in again)"
+        ) + (msg ? "：" + msg : "")
+      );
+    }
+    if (status === 400) return withStatus(status, msg || t("参数不合法", "bad request"));
+    if (status === 0) {
+      if (/网络异常|Network error/i.test(msg)) return msg;
+      return (
+        t("网络异常：", "Network error: ") +
+        (msg || t("请求未送达服务器", "request never reached the server"))
+      );
+    }
+    return withStatus(status, msg || t("操作失败", "operation failed"));
+  }
+
+  /** 拼 HTTP 状态码；消息里已带状态码时不重复前缀 */
+  function withStatus(status, msg) {
+    var prefix = "HTTP " + (status || "?");
+    var s = String(msg || "");
+    return s.indexOf(prefix) === 0 ? s : prefix + " " + s;
+  }
+
+  /** 时间戳 → 本地时间字符串（避免 toISOString 的 UTC 与本地差 8 小时） */
+  function fmtTs(ms) {
+    var d = new Date(Number(ms));
+    if (!d || isNaN(d.getTime())) return "";
+    function p(n) {
+      return (n < 10 ? "0" : "") + n;
+    }
+    return (
+      d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) +
+      " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds())
+    );
+  }
+
+  /** fetch + readResponse + 兜底：任何网络/解析异常都变成 {ok:false,status:0,data:{error}} */
+  function fetchJson(url, init) {
+    return fetch(url, init || { cache: "no-store" })
+      .then(readResponse)
+      .catch(function (err) {
+        return {
+          ok: false,
+          status: 0,
+          data: {
+            success: false,
+            error: t("网络异常：", "Network error: ") + errText(err),
+          },
+        };
+      });
+  }
+
   function api(method, body) {
     var phone = currentPhone();
     var url = "/api/llm-models";
+    var init = { cache: "no-store" };
     if (method === "GET") {
       url += "?admin=1&phone=" + encodeURIComponent(phone);
-      return fetch(url, { cache: "no-store" }).then(function (r) {
-        return r.json().then(function (j) {
-          return { ok: r.ok, status: r.status, data: j };
-        });
-      });
+    } else {
+      var payload = JSON.stringify(Object.assign({ phone: phone }, body || {}));
+      init.method = method;
+      init.headers = { "Content-Type": "application/json" };
+      init.body = payload;
+      // keepalive：点完保存就关页/刷新时，请求不丢（浏览器上限 64KB，载荷远小于此）
+      if (payload.length <= 60000) init.keepalive = true;
     }
-    return fetch(url, {
-      method: method,
-      headers: { "Content-Type": "application/json" },
-      cache: "no-store",
-      body: JSON.stringify(Object.assign({ phone: phone }, body || {})),
-    }).then(function (r) {
-      return r.json().then(function (j) {
-        return { ok: r.ok, status: r.status, data: j };
-      });
-    });
+    return fetchJson(url, init);
   }
 
   function capsLabel(caps) {
     var c = caps || {};
     var bits = [];
+    if (c.text !== false) bits.push(t("文本", "Text"));
     if (c.vision) bits.push(t("视觉", "Vision"));
     if (c.video) bits.push(t("视频", "Video"));
     if (c.audio) bits.push(t("音频", "Audio"));
     if (c.ocr) bits.push("OCR");
-    if (!bits.length) bits.push(t("文本", "Text"));
+    if (!bits.length) bits.push(t("未勾选能力", "No capability"));
     return bits.join(" · ");
   }
 
@@ -154,8 +275,8 @@
     var hint = overlay.querySelector("#aiModelsHint");
     if (hint) {
       hint.textContent = t(
-        "三个梯队均可编辑排序，同梯队内越靠前越优先。密钥填环境变量名（如 ARK_API_KEY），不在此粘贴真实 Key。点「试通」验证连通。",
-        "All three tiers are editable; order within a tier decides priority. Use API key env var names only. Ping to verify."
+        "三个梯队均可编辑排序，同梯队内越靠前越优先。密钥填环境变量名（如 ARK_API_KEY），不在此粘贴真实 Key。点「试通」验证连通。能力区：「文本」= 是否支持纯文本对话（默认勾选），其余为额外模态；「启用」= 是否出现在用户的模型下拉里——两者互相独立。",
+        "All three tiers are editable; order within a tier decides priority. Use API key env var names only. Ping to verify. Capabilities: 'Text' = plain-text chat support (on by default), others are extra modalities; 'On' = whether it appears in the user model picker — independent."
       );
     }
     overlay.querySelector("#aiModelsTitle").textContent = t("模型库", "Models");
@@ -214,6 +335,9 @@
           t("密钥环境变量", "API key env") +
           '<input class="ai-models-input" data-f="apiKeyEnv" placeholder="SILICONFLOW_API_KEY" /></label>' +
           '<div class="ai-models-caps">' +
+          '<label><input type="checkbox" data-c="text" /> ' +
+          t("文本", "Text") +
+          "</label>" +
           '<label><input type="checkbox" data-c="vision" /> ' +
           t("视觉", "Vision") +
           "</label>" +
@@ -242,6 +366,7 @@
         card.querySelector('[data-f="modelId"]').value = m.modelId || "";
         card.querySelector('[data-f="baseUrl"]').value = m.baseUrl || "";
         card.querySelector('[data-f="apiKeyEnv"]').value = m.apiKeyEnv || "";
+        card.querySelector('[data-c="text"]').checked = !(m.caps && m.caps.text === false);
         card.querySelector('[data-c="vision"]').checked = !!(m.caps && m.caps.vision);
         card.querySelector('[data-c="video"]').checked = !!(m.caps && m.caps.video);
         card.querySelector('[data-c="audio"]').checked = !!(m.caps && m.caps.audio);
@@ -278,6 +403,16 @@
     });
   }
 
+  /** 加载失败时清掉旧画面：避免把上一次渲染的旧数据当成最新数据 */
+  function renderListError(msg) {
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    var p = document.createElement("p");
+    p.className = "ai-models-empty";
+    p.textContent = msg || "";
+    listEl.appendChild(p);
+  }
+
   function readCard(card) {
     var baseUrl = card.querySelector('[data-f="baseUrl"]').value.trim();
     var apiKeyEnv = card.querySelector('[data-f="apiKeyEnv"]').value.trim();
@@ -310,7 +445,8 @@
       apiKeyEnv: apiKeyEnv,
       enabled: card.querySelector('[data-c="enabled"]').checked,
       caps: {
-        text: true,
+        // 文本能力按卡片实际勾选回传（不再硬编码 true，避免把 caps.text=false 悄悄改回 true）
+        text: card.querySelector('[data-c="text"]').checked,
         vision: card.querySelector('[data-c="vision"]').checked,
         video: card.querySelector('[data-c="video"]').checked,
         audio: card.querySelector('[data-c="audio"]').checked,
@@ -323,9 +459,67 @@
     return Object.assign({ phone: currentPhone() }, extra || {});
   }
 
+  /** 保存进行中：禁用该卡片的所有按钮 */
+  function setCardBusy(card, busy) {
+    if (!card) return;
+    var btns = card.querySelectorAll("button");
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].disabled = !!busy;
+    }
+  }
+
+  /**
+   * 统一的「提交 → 判定 → 反馈」封装。
+   * 任何分支都有明确可见的结果：成功给「已保存 @<ISO>（服务器已确认）」，
+   * 失败给顶部错误条（含 HTTP 状态码与服务端 error），且失败时**不重绘**（保留用户正在编辑的输入）。
+   */
+  function runAction(opts) {
+    var o = opts || {};
+    var id = String(o.id || "");
+    var card = o.card || null;
+    if (id && inflight[id]) return Promise.resolve(null);
+    if (id) inflight[id] = true;
+    if (card) setCardBusy(card, true);
+    if (o.busyText) setStatus(o.busyText);
+    return api(o.method || "POST", o.body)
+      .then(function (x) {
+        if (!x.ok || !x.data || !x.data.success) {
+          showError(describeError(x));
+          return null;
+        }
+        clearError();
+        var d = x.data;
+        if (d.models) cache = d.models;
+        var tsText = d.updatedAt ? fmtTs(d.updatedAt) : "";
+        if (d.updatedAt) lastSavedAt = Number(d.updatedAt) || 0;
+        if (o.text) {
+          setStatus(String(o.text).replace("{ts}", tsText));
+        } else if (tsText) {
+          setStatus(
+            t("已保存 @", "Saved @") + tsText + t("（服务器已确认）", " (server confirmed)")
+          );
+        } else if (o.okText) {
+          setStatus(o.okText);
+        }
+        render();
+        notifyChanged();
+        return d;
+      })
+      .catch(function (err) {
+        showError(t("操作失败：", "Failed: ") + errText(err));
+        return null;
+      })
+      .then(function (d) {
+        if (id) delete inflight[id];
+        if (card) setCardBusy(card, false);
+        return d;
+      });
+  }
+
   function pingModel(id, card) {
-    if (!currentPhone()) {
-      setStatus(t("请先登录后再试通", "Please log in first"), true);
+    var problem = phoneProblem();
+    if (problem) {
+      showError(problem);
       return;
     }
     // 试通前先按卡片当前填写值保存，避免 KV 里还是旧 baseUrl
@@ -342,28 +536,29 @@
     api("POST", { action: "update", id: id, model: patch })
       .then(function (x) {
         if (!x.ok || !x.data || !x.data.success) {
-          setStatus((x.data && x.data.error) || "save failed", true);
+          showError(describeError(x));
           return null;
         }
         cache = x.data.models || cache;
-        return fetch("/api/llm-ping", {
+        return fetchJson("/api/llm-ping", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           cache: "no-store",
           body: JSON.stringify(pingPayload({ id: id })),
-        }).then(function (r) {
-          return r.json().then(function (j) {
-            return { http: r.status, j: j };
-          });
         });
       })
       .then(function (pack) {
         if (!pack) return;
-        showPingResult(pack.j);
+        if (!pack.ok || !pack.data) {
+          showError(describeError(pack));
+          return;
+        }
+        clearError();
+        showPingResult(pack.data);
         render();
       })
       .catch(function (err) {
-        setStatus(String((err && err.message) || err), true);
+        showError(t("试通失败：", "Ping failed: ") + errText(err));
       });
   }
 
@@ -391,8 +586,9 @@
   }
 
   function saveCard(card, id) {
-    if (!currentPhone()) {
-      setStatus(t("请先登录后再保存", "Please log in first"), true);
+    var problem = phoneProblem();
+    if (problem) {
+      showError(problem);
       return;
     }
     var patch = readCard(card);
@@ -404,100 +600,87 @@
       patch.tier = existing.tier;
       patch.order = existing.order;
     }
-    setStatus(t("保存中…", "Saving…"));
-    api("POST", { action: "update", id: id, model: patch }).then(function (x) {
-      if (!x.ok || !x.data || !x.data.success) {
-        setStatus((x.data && x.data.error) || "save failed", true);
-        return;
-      }
-      cache = x.data.models || [];
-      setStatus(t("已保存", "Saved"));
-      render();
-      notifyChanged();
+    runAction({
+      id: id,
+      card: card,
+      body: { action: "update", id: id, model: patch },
+      busyText: t("保存中…", "Saving…"),
     });
   }
 
   function addBlank(tier) {
-    if (!currentPhone()) {
-      setStatus(t("请先登录后再添加", "Please log in first"), true);
+    var problem = phoneProblem();
+    if (problem) {
+      showError(problem);
       return;
     }
-    setStatus(t("添加中…", "Adding…"));
-    api("POST", {
-      action: "add",
-      model: {
-        tier: tier,
-        label: tier === 1 ? "新前锋模型" : tier === 2 ? "新主力模型" : "新军师模型",
-        modelId: "model-id",
-        baseUrl: "https://api.example.com/v1",
-        apiKeyEnv: "",
-        caps: { text: true, vision: false, video: tier === 3, audio: false, ocr: false },
+    runAction({
+      id: "__add__" + tier,
+      body: {
+        action: "add",
+        model: {
+          tier: tier,
+          label: tier === 1 ? "新前锋模型" : tier === 2 ? "新主力模型" : "新军师模型",
+          modelId: "model-id",
+          baseUrl: "https://api.example.com/v1",
+          apiKeyEnv: "",
+          caps: { text: true, vision: false, video: tier === 3, audio: false, ocr: false },
+        },
       },
-    }).then(function (x) {
-      if (!x.ok || !x.data || !x.data.success) {
-        setStatus((x.data && x.data.error) || "add failed", true);
-        return;
-      }
-      cache = x.data.models || [];
-      setStatus(t("已添加，请改成真实配置后点保存", "Added — edit then Save"));
-      render();
-      notifyChanged();
+      busyText: t("添加中…", "Adding…"),
+      text: t("已添加 @", "Added @") + "{ts}" + t("，请改成真实配置后点保存", " — edit then Save"),
     });
   }
 
   function move(id, direction) {
-    if (!currentPhone()) {
-      setStatus(t("请先登录", "Please log in"), true);
+    var problem = phoneProblem();
+    if (problem) {
+      showError(problem);
       return;
     }
-    api("POST", { action: "move", id: id, direction: direction }).then(function (x) {
-      if (!x.ok || !x.data || !x.data.success) {
-        setStatus((x.data && x.data.error) || "move failed", true);
-        return;
-      }
-      cache = x.data.models || [];
-      render();
-      notifyChanged();
+    runAction({
+      id: id,
+      body: { action: "move", id: id, direction: direction },
+      busyText: t("调整顺序中…", "Reordering…"),
+      text: t("顺序已调整 @", "Order updated @") + "{ts}",
     });
   }
 
   function remove(id) {
-    if (!currentPhone()) {
-      setStatus(t("请先登录", "Please log in"), true);
+    var problem = phoneProblem();
+    if (problem) {
+      showError(problem);
       return;
     }
     if (!confirm(t("确定删除该模型？", "Delete this model?"))) return;
-    api("POST", { action: "delete", id: id }).then(function (x) {
-      if (!x.ok || !x.data || !x.data.success) {
-        setStatus((x.data && x.data.error) || "delete failed", true);
-        return;
-      }
-      cache = x.data.models || [];
-      setStatus(t("已删除", "Deleted"));
-      render();
-      notifyChanged();
+    runAction({
+      id: id,
+      body: { action: "delete", id: id },
+      busyText: t("删除中…", "Deleting…"),
+      text: t("已删除 @", "Deleted @") + "{ts}",
     });
   }
 
   function loadAdmin(force) {
     ensureUi();
-    if (!currentPhone()) {
-      setStatus(t("登录后可编辑；仍可查看只读列表", "Log in to edit"), true);
-    }
+    var problem = phoneProblem();
+    if (problem) setStatus(problem, true);
     setStatus(t("加载中…", "Loading…"));
     var phone = currentPhone();
     var url = phone
       ? "/api/llm-models?admin=1&phone=" + encodeURIComponent(phone)
       : "/api/llm-models";
-    return fetch(url, { cache: "no-store" })
-      .then(function (r) {
-        return r.json().then(function (j) {
-          return { ok: r.ok, data: j };
-        });
-      })
+    // 响应统一走 readResponse：非 JSON / 断网也走同一条错误出口（见 Debugger 注记 2）
+    return fetchJson(url)
       .then(function (x) {
         if (!x.ok || !x.data || !x.data.success) {
-          setStatus((x.data && x.data.error) || "load failed", true);
+          showError(describeError(x));
+          renderListError(
+            t(
+              "加载失败：以下不是最新数据，请点「刷新」重试。",
+              "Load failed — the list below is not up to date. Click Reload."
+            )
+          );
           return;
         }
         cache = x.data.models || [];
@@ -513,13 +696,22 @@
             (x.data.migrated
               ? t("（已把原内置第一梯队迁入模型库）", " (built-in tier 1 migrated)")
               : "") +
-            (x.data.seeded ? t("（已写入默认种子）", " (seeded)") : "")
+            (x.data.seeded ? t("（已写入默认种子）", " (seeded)") : "") +
+            (lastSavedAt
+              ? t("｜上次保存 @", " | last saved @") + fmtTs(lastSavedAt)
+              : "")
         );
         render();
         if (force) notifyChanged();
       })
       .catch(function (err) {
-        setStatus(String((err && err.message) || err), true);
+        showError(t("加载失败：", "Load failed: ") + errText(err));
+        renderListError(
+          t(
+            "加载失败：以下不是最新数据，请点「刷新」重试。",
+            "Load failed — the list below is not up to date. Click Reload."
+          )
+        );
       });
   }
 
@@ -543,6 +735,19 @@
 
   function close() {
     if (!overlay) return;
+    // 保存进行中：先确认，不静默吞掉正在提交的请求
+    if (Object.keys(inflight).length > 0) {
+      if (
+        !confirm(
+          t(
+            "有保存操作正在进行，确定关闭？",
+            "A save is in progress. Close anyway?"
+          )
+        )
+      ) {
+        return;
+      }
+    }
     overlay.hidden = true;
     document.body.classList.remove("ai-models-open");
   }
