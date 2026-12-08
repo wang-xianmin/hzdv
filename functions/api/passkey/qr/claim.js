@@ -35,11 +35,22 @@ export async function onRequest(context) {
     if (!claimed.ok) return fail(409);
     /** 拍板 D3：回带 metadata.type（九位掩码），桌面端通行密钥登录后九 FLAG 才正确 */
     let typeMask = 0;
+    /**
+     * 资料投影（拍板 D3=C1 最小口径）：名字/邮箱从**同一次** readKvUser 里取，
+     * 不额外读 KV；读失败/无 row.value ⇒ 空串（客户端按 username||phone||"已登录" 回落手机号）。
+     * 名字口径 value.name 与站点既有口径同源（check-user.js / wx-login-poll.js / verify.js）。
+     */
+    let storedUsername = "";
+    let storedEmail = "";
     try {
       const kv = pickKvBinding(env);
       if (kv && claimed.userKey) {
         const row = await readKvUser(kv, env, claimed.userKey);
         const meta = row && row.metadata ? row.metadata : {};
+        if (row && row.value) {
+          storedUsername = row.value.name != null ? String(row.value.name) : "";
+          storedEmail = row.value.email != null ? String(row.value.email) : "";
+        }
         const raw = String(
           meta.type != null && String(meta.type) !== ""
             ? meta.type
@@ -63,6 +74,8 @@ export async function onRequest(context) {
         userKey: claimed.userKey,
         userUuid: claimed.userUuid,
         type: typeMask,
+        stored_username: storedUsername,
+        stored_email: storedEmail,
       },
     });
   } catch (e) {

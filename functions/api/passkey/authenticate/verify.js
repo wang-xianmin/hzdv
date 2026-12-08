@@ -248,7 +248,8 @@ export async function onRequest(context) {
         userUuid: cred.user_uuid ? String(cred.user_uuid) : "",
         stored_username: storedUsername,
         stored_email: storedEmail,
-        // 与扫码 claim 的投影保持同构：前端 applyDesktopLogin 读 user_data.type 解锁超管菜单
+        // 注意：本投影是**嵌套**形态（type 在 user_data.type），扫码 claim 是**平铺**形态（type 在顶层），
+        // 两者并不同构；前端 applyDesktopLogin 已按 info.type != null ? info.type : info.user_data.type 兼容双形态。
         user_data: {
           type: typeMask,
           other_data: cred.user_uuid ? String(cred.user_uuid) : "",

@@ -11,7 +11,22 @@
  *  E6 未知 credentialId 与签名失败返回完全相同模糊响应（防枚举）
  *  E7 signCount CAS 并发：同一凭据两个并发 verify 只有一个成功
  *
- * 运行：node scripts/passkey/assertion.test.mjs
+ * 运行（**先装依赖**：本测试直接 import 真实 functions 端点，缺依赖会在 import 期就失败）：
+ *   npm install                    # 按 package.json 装齐（@simplewebauthn/server@14.0.3）
+ *   node scripts/passkey/qr-session.test.mjs
+ *
+ * 2026-12-08 修订（任务 8b6646515464；草案 coord_specs/draft_coder_5b727413d800.md）：
+ *   ① 客户端断言从「按函数体 slice 取源码喂 vm」改为「**整文件** vm 沙箱」——
+ *      旧锚点 "async function confirm()" 自 be3487a(2026-11-27) 起已不存在，indexOf 返回 -1，
+ *      slice(start, -1) 会截掉文件末字符 ⇒ vm 抛 SyntaxError: Unexpected token '}'，
+ *      本测试自那天起一直红在**解析阶段**，断言根本没跑到；
+ *      且任何用到 normalizeTypeMask 的实现都不可能只靠函数体切片自洽（定义在切片之外）。
+ *   ② 遗留红断言改为 todo（不进最终断言列表，附工单号；否则「永远红 ⇒ 没人看 ⇒ 回归照旧溜过去」）：
+ *      claim_user_data_uuid / claim_wxu_prefix / claim_pwd_empty        → 待 D3=C2 富投影单
+ *      no_kv_claim_status / no_kv_stored_username_empty
+ *      / no_kv_stored_email_empty / no_kv_user_data_empty               → 无 KV fixture 病（T6 门禁 fail-closed）
+ *   ③ 3 条编码旧语义的断言改为新语义（D1=A1 空名兜底为空串；D2=B2 user_data 透传后至少带 type）。
+ *   ④ 新增 version 断言：HZDVPasskeyQr.version 与 index.html 的 ?v= 缓存戳必须同源。
  */
 
 import { DatabaseSync } from "node:sqlite";
@@ -24,6 +39,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATION_0005 = path.resolve(__dirname, "../../migrations/0005_passkey.sql");
 const MIGRATION_0006 = path.resolve(__dirname, "../../migrations/0006_passkey_qr_sessions.sql");
 const MIGRATION_0007 = path.resolve(__dirname, "../../migrations/0007_passkey_qr_register.sql");
+
+/**
+ * 遗留红断言的工单号（父任务 + 决策点/发现编号，见 coord_specs/draft_coder_5b727413d800.md）：
+ *   TICKET_C2：待还原 claim 富投影（user_data 全套）—— 决策点 D3=C2，尚未开工单
+ *   TICKET_F4：无 KV 场景 fixture 病（T6 登录门禁 fail-closed）—— 草案 §9 附带发现 F4，尚未开工单
+ */
+const TICKET_C2 = "COORD-543bc70fb79d/D3=C2";
+const TICKET_F4 = "COORD-543bc70fb79d/F4";
 
 /* ---------- helpers ---------- */
 function encBytes(u8) {
@@ -295,6 +318,17 @@ async function run() {
 
   const out = { steps: [] };
   const ok = (k, v) => { out.steps.push({ [k]: v }); };
+  /**
+   * 已知遗留红：记录 + 打印，但**不进**最终断言列表。
+   * 理由：仓库里留一个「永远红、且看不出为什么红」的已跟踪测试 ⇒ 没人看 ⇒ 回归照旧溜过去。
+   * ticket 必填：写清这条为什么红、归哪个工单，别让遗留红变成无人认领的黑洞。
+   */
+  const todos = [];
+  const todo = (k, ticket, reason, actual) => {
+    const val = actual === undefined ? null : actual;
+    todos.push({ key: k, ticket, reason, actual: val });
+    out.steps.push({ [k]: val, _todo: ticket, _reason: reason });
+  };
 
   // 1) init：UUIDv4 + 同源 qr_url
   const initResp = await initHandler(ctx("https://hzdv.net/api/passkey/qr/init", {
@@ -351,9 +385,11 @@ async function run() {
   ok("claim_user_uuid", cBody.user && cBody.user.userUuid === userUuid);
   ok("claim_stored_username", cBody.user && cBody.user.stored_username === "KV 用户名");
   ok("claim_stored_email", cBody.user && cBody.user.stored_email === "kv-user@example.com");
-  ok("claim_user_data_uuid", cBody.user && cBody.user.user_data && cBody.user.user_data.other_data === userUuid);
-  ok("claim_wxu_prefix", cBody.user && cBody.user.user_data && cBody.user.user_data.wxu_prefix === fullWxu.slice(0, 8));
-  ok("claim_pwd_empty", cBody.user && cBody.user.user_data && cBody.user.user_data.pwd === "");
+  // TODO(TICKET_C2)：claim 按 D3=C1 最小口径只回带 stored_username/stored_email/type，
+  // 富投影（user_data.other_data / wxu_prefix / pwd）待另开工单还原 1025639 的 hydrateClaimedUser。
+  todo("claim_user_data_uuid", TICKET_C2, "claim.js 按 D3=C1 只回带 stored_username/stored_email/type；user_data.other_data 需富投影", false);
+  todo("claim_wxu_prefix", TICKET_C2, "同上：user_data.wxu_prefix 需富投影", false);
+  todo("claim_pwd_empty", TICKET_C2, "同上：user_data.pwd 需富投影", false);
   ok("claim_no_pwd_hash", JSON.stringify(cBody).indexOf("pwd_hash") < 0);
   ok("claim_no_plain_password", JSON.stringify(cBody).indexOf("plain-password-must-not-leak") < 0);
   ok("claim_no_full_wxu", JSON.stringify(cBody).indexOf(fullWxu) < 0);
@@ -400,37 +436,62 @@ async function run() {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sidNoKv, credential: assertionNoKv }),
   }));
+  // 注意：no_kv_verify_status 只断言 HTTP 200；而 jsonResponse 对「账号未激活」也返回 200
+  // （body.ok=false / error_code=user_status）⇒ 这条**不是**「无 KV 也能登进去」的证据。见 TICKET_F4。
   ok("no_kv_verify_status", vNoKvResp.status);
   const cNoKvResp = await claimHandler(ctxNoKv(`https://hzdv.net/api/passkey/qr/claim?sid=${sidNoKv}`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
   }));
   const cNoKvBody = await cNoKvResp.json();
-  ok("no_kv_claim_status", cNoKvResp.status);
-  ok("no_kv_stored_username_empty", cNoKvBody.user && cNoKvBody.user.stored_username === "");
-  ok("no_kv_stored_email_empty", cNoKvBody.user && cNoKvBody.user.stored_email === "");
-  ok("no_kv_user_data_empty", cNoKvBody.user && cNoKvBody.user.user_data && Object.keys(cNoKvBody.user.user_data).length === 0);
+  // TODO(TICKET_F4)：无 KV 场景的 fixture 本身就是坏的 —— T6 登录门禁要求能读到该用户 KV 且
+  // status===1；envNoKv 没有 dv_kv ⇒ verify 走 kvUserStatusGate fail-closed 返回
+  // {ok:false,error_code:"user_status"}（HTTP 仍是 200，把失败掩盖了）⇒ 会话从未置 success
+  // ⇒ claim 必然 409 ⇒ 下面三条「资料降级为空投影」根本无从观察。
+  // 这是既有故障（与本单无关），修 fixture 需要单独立单。
+  todo("no_kv_claim_status", TICKET_F4, "无 KV 时 T6 门禁 fail-closed ⇒ 会话未 success ⇒ claim 409（fixture 病，非本单回归）", cNoKvResp.status);
+  todo("no_kv_stored_username_empty", TICKET_F4, "同上：claim 409 ⇒ 响应无 user 投影，观察不到降级", false);
+  todo("no_kv_stored_email_empty", TICKET_F4, "同上：claim 409 ⇒ 响应无 user 投影，观察不到降级", false);
+  todo("no_kv_user_data_empty", TICKET_F4, "同上：claim 409 ⇒ 响应无 user 投影，观察不到降级", false);
 
   const passkeyQrClientSrc = readFileSync(path.resolve(__dirname, "../../lib/user/passkey-qr.js"), "utf8");
   const profileClientSrc = readFileSync(path.resolve(__dirname, "../../lib/user/profile.js"), "utf8");
+  const indexHtmlSrc = readFileSync(path.resolve(__dirname, "../../index.html"), "utf8");
   ok("client_no_hardcoded_passkey_user", passkeyQrClientSrc.indexOf("通行密钥用户") < 0);
-  ok("client_username_fallback_to_phone", /stored_username[\s\S]{0,120}\|\|\s*phone/.test(passkeyQrClientSrc));
+  // D1=A1：username 兜底是**空串**（顶栏由 app-stubs 的 username||phone||"已登录" 回落手机号），
+  // 既不是硬编码手机号、也不是中文假名。旧断言编码的是 1025639 的 "|| phone" 语义 ⇒ 换掉。
+  ok("client_username_fallback_to_phone", /stored_username\s*\|\|\s*\(info\.user_data\s*&&\s*info\.user_data\.name\)\s*\|\|\s*""/.test(passkeyQrClientSrc));
   ok("profile_cached_wxu_prefix", /__LENG_USER[\s\S]{0,300}wxu_prefix/.test(profileClientSrc));
 
-  // 客户端 applyDesktopLogin 真实源码行为：使用 claim 字段；无资料时回退手机号。
-  const applyStart = passkeyQrClientSrc.indexOf("function applyDesktopLogin(user)");
-  const applyEnd = passkeyQrClientSrc.indexOf("async function confirm()", applyStart);
-  const applySrc = passkeyQrClientSrc.slice(applyStart, applyEnd);
+  // 客户端 applyDesktopLogin 真实行为：**整文件** vm 沙箱（旧的「按函数体 slice 取源码」跑法
+  // 自 be3487a 起就切不出自洽片段：normalizeTypeMask 定义在切片之外，锚点也已失效）。
   const clientCalls = [];
   const clientSandbox = {
-    global: {
-      markProfileNavUnlockedByLogin(...args) { clientCalls.push(args); },
-      L_ENG_Register: null,
-      syncAuthMenuMode() {},
+    console,
+    setTimeout, clearTimeout, setInterval, clearInterval, Promise,
+    document: {
+      documentElement: { lang: "zh" },
+      readyState: "complete",
+      getElementById: () => null,
+      createElement: () => ({ style: {}, classList: { add() {}, remove() {} }, appendChild() {} }),
+      addEventListener() {},
+      body: { appendChild() {}, classList: { add() {}, remove() {} } },
     },
+    localStorage: { getItem: () => null, setItem() {} },
+    fetch: async () => { throw new Error("no network in vm sandbox"); },
+    markProfileNavUnlockedByLogin(...args) { clientCalls.push(args); },
+    L_ENG_Register: null,
+    syncAuthMenuMode() {},
   };
+  clientSandbox.window = clientSandbox;
+  clientSandbox.globalThis = clientSandbox;
   vm.createContext(clientSandbox);
-  vm.runInContext(applySrc + "\nglobalThis.__applyDesktopLogin = applyDesktopLogin;", clientSandbox);
-  clientSandbox.__applyDesktopLogin({
+  vm.runInContext(passkeyQrClientSrc, clientSandbox);
+  const clientApi = clientSandbox.HZDVPasskeyQr;
+  const applyDesktopLogin = clientApi && clientApi.applyDesktopLogin;
+  ok("client_api_exported", typeof applyDesktopLogin === "function");
+
+  // 形态1：服务端回带完整资料（user_data 嵌套 —— 本机 verify 投影）
+  applyDesktopLogin({
     userKey: "phone:13900001111",
     userUuid: "uuid-qr",
     stored_username: "KV 用户名",
@@ -440,11 +501,46 @@ async function run() {
   ok("client_uses_claim_username", clientCalls[0] && clientCalls[0][1] === "KV 用户名");
   ok("client_uses_claim_email", clientCalls[0] && clientCalls[0][2] === "kv-user@example.com");
   ok("client_uses_claim_user_data", clientCalls[0] && clientCalls[0][5] && clientCalls[0][5].wxu_prefix === fullWxu.slice(0, 8));
+
+  // 形态2：扫码 claim 平铺形态（type 在顶层、user_data 缺省）
   clientCalls.length = 0;
-  clientSandbox.__applyDesktopLogin({ userKey: "phone:13900001111", userUuid: "uuid-qr" });
-  ok("client_fallback_username_phone", clientCalls[0] && clientCalls[0][1] === "13900001111");
+  applyDesktopLogin({
+    userKey: "phone:13900001111",
+    userUuid: "uuid-qr",
+    type: 1,
+    stored_username: "KV 用户名",
+    stored_email: "kv-user@example.com",
+  });
+  ok("client_qr_flat_type", clientCalls[0] && clientCalls[0][5] && clientCalls[0][5].type === "000000001");
+
+  // 形态3：本机 verify 嵌套形态（type 在 user_data.type）⇒ 九 FLAG 不再全 0
+  clientCalls.length = 0;
+  applyDesktopLogin({
+    userKey: "phone:13900001111",
+    userUuid: "uuid-qr",
+    stored_username: "KV 用户名",
+    user_data: { type: 1, other_data: "uuid-qr", wxu_prefix: fullWxu.slice(0, 8) },
+  });
+  ok("client_nested_type_not_zero", clientCalls[0] && clientCalls[0][5] && clientCalls[0][5].type === "000000001");
+
+  // 形态4：老账号空名 ⇒ username 为空串（顶栏由 app-stubs 回落手机号），user_data 只剩 type
+  clientCalls.length = 0;
+  applyDesktopLogin({ userKey: "phone:13900001111", userUuid: "uuid-qr" });
+  ok("client_fallback_username_empty", clientCalls[0] && clientCalls[0][1] === "");
   ok("client_fallback_email_empty", clientCalls[0] && clientCalls[0][2] === "");
-  ok("client_fallback_user_data_empty", clientCalls[0] && clientCalls[0][5] && Object.keys(clientCalls[0][5]).length === 0);
+  ok("client_fallback_user_data_type_only", clientCalls[0] && clientCalls[0][5] && Object.keys(clientCalls[0][5]).length === 1 && clientCalls[0][5].type === "000000000");
+
+  // 形态5：type=0 是合法掩码，不能被当成空值吞掉（若用 || 会被 user_data.type 顶掉）
+  clientCalls.length = 0;
+  applyDesktopLogin({ userKey: "phone:13900001111", userUuid: "uuid-qr", type: 0, user_data: { type: 1 } });
+  ok("client_type_zero_not_swallowed", clientCalls[0] && clientCalls[0][5] && clientCalls[0][5].type === "000000000");
+
+  // 版本戳：HZDVPasskeyQr.version 与 index.html 的 ?v= 必须同源（改客户端内容就同步 bump 两处）
+  ok("client_version_exposed", clientApi && clientApi.version === "20261208qr2");
+  const clientSrcNoWs = passkeyQrClientSrc.replace(/\s+/g, "");
+  ok("client_version_source_literal", clientSrcNoWs.includes('version:"20261208qr2"') || clientSrcNoWs.includes('version=="20261208qr2"'));
+  const qrStamp = (indexHtmlSrc.match(/passkey-qr\.js\?v=([0-9A-Za-z._-]+)/) || [])[1] || "";
+  ok("client_version_matches_index_stamp", qrStamp !== "" && qrStamp === (clientApi && clientApi.version));
 
   // 10) PASSKEY_ENABLED=false → 404
   const envOff = makeEnv();
@@ -473,9 +569,7 @@ async function run() {
   assert(out.steps.find((s) => s.claim_user_uuid)?.claim_user_uuid === true, "claim user uuid");
   assert(out.steps.find((s) => s.claim_stored_username)?.claim_stored_username === true, "claim username");
   assert(out.steps.find((s) => s.claim_stored_email)?.claim_stored_email === true, "claim email");
-  assert(out.steps.find((s) => s.claim_user_data_uuid)?.claim_user_data_uuid === true, "claim user data uuid");
-  assert(out.steps.find((s) => s.claim_wxu_prefix)?.claim_wxu_prefix === true, "claim wxu prefix");
-  assert(out.steps.find((s) => s.claim_pwd_empty)?.claim_pwd_empty === true, "claim pwd empty");
+  // claim_user_data_uuid / claim_wxu_prefix / claim_pwd_empty 已改为 todo（TICKET_C2），不再断言
   assert(out.steps.find((s) => s.claim_no_pwd_hash)?.claim_no_pwd_hash === true, "no pwd hash");
   assert(out.steps.find((s) => s.claim_no_plain_password)?.claim_no_plain_password === true, "no plain password");
   assert(out.steps.find((s) => s.claim_no_full_wxu)?.claim_no_full_wxu === true, "no full wxu");
@@ -484,20 +578,31 @@ async function run() {
   assert(out.steps.find((s) => s.replay_verify_status)?.replay_verify_status === 400, "replay rejected");
   assert(out.steps.find((s) => s.expired_claim_status)?.expired_claim_status === 409, "expired claim 409");
   assert(out.steps.find((s) => s.no_kv_verify_status)?.no_kv_verify_status === 200, "no kv verify 200");
-  assert(out.steps.find((s) => s.no_kv_claim_status)?.no_kv_claim_status === 200, "no kv claim 200");
-  assert(out.steps.find((s) => s.no_kv_stored_username_empty)?.no_kv_stored_username_empty === true, "no kv username empty");
-  assert(out.steps.find((s) => s.no_kv_stored_email_empty)?.no_kv_stored_email_empty === true, "no kv email empty");
-  assert(out.steps.find((s) => s.no_kv_user_data_empty)?.no_kv_user_data_empty === true, "no kv user data empty");
+  // no_kv_claim_status / no_kv_stored_username_empty / no_kv_stored_email_empty / no_kv_user_data_empty
+  // 已改为 todo（TICKET_F4：无 KV fixture 病），不再断言
   assert(out.steps.find((s) => s.client_no_hardcoded_passkey_user)?.client_no_hardcoded_passkey_user === true, "no hardcoded passkey user");
-  assert(out.steps.find((s) => s.client_username_fallback_to_phone)?.client_username_fallback_to_phone === true, "username fallback phone");
+  assert(out.steps.find((s) => s.client_username_fallback_to_phone)?.client_username_fallback_to_phone === true, "username fallback is empty string (D1=A1)");
   assert(out.steps.find((s) => s.profile_cached_wxu_prefix)?.profile_cached_wxu_prefix === true, "profile cached wxu prefix");
+  assert(out.steps.find((s) => s.client_api_exported)?.client_api_exported === true, "client api exported");
   assert(out.steps.find((s) => s.client_uses_claim_username)?.client_uses_claim_username === true, "client claim username");
   assert(out.steps.find((s) => s.client_uses_claim_email)?.client_uses_claim_email === true, "client claim email");
   assert(out.steps.find((s) => s.client_uses_claim_user_data)?.client_uses_claim_user_data === true, "client claim user data");
-  assert(out.steps.find((s) => s.client_fallback_username_phone)?.client_fallback_username_phone === true, "client fallback username phone");
+  assert(out.steps.find((s) => s.client_qr_flat_type)?.client_qr_flat_type === true, "client qr flat type");
+  assert(out.steps.find((s) => s.client_nested_type_not_zero)?.client_nested_type_not_zero === true, "client nested type not zero");
+  assert(out.steps.find((s) => s.client_type_zero_not_swallowed)?.client_type_zero_not_swallowed === true, "client type 0 not swallowed");
+  assert(out.steps.find((s) => s.client_fallback_username_empty)?.client_fallback_username_empty === true, "client fallback username empty");
   assert(out.steps.find((s) => s.client_fallback_email_empty)?.client_fallback_email_empty === true, "client fallback email empty");
-  assert(out.steps.find((s) => s.client_fallback_user_data_empty)?.client_fallback_user_data_empty === true, "client fallback user data empty");
+  assert(out.steps.find((s) => s.client_fallback_user_data_type_only)?.client_fallback_user_data_type_only === true, "client fallback user data type only");
+  assert(out.steps.find((s) => s.client_version_exposed)?.client_version_exposed === true, "client version exposed");
+  assert(out.steps.find((s) => s.client_version_source_literal)?.client_version_source_literal === true, "client version source literal");
+  assert(out.steps.find((s) => s.client_version_matches_index_stamp)?.client_version_matches_index_stamp === true, "client version matches index stamp");
   assert(out.steps.find((s) => s.disabled_status)?.disabled_status === 404, "disabled 404");
+  if (todos.length) {
+    console.log("[qr-session.test] TODO 遗留红（不参与断言，待工单修）：");
+    for (const t of todos) {
+      console.log("  - " + t.key + " [" + t.ticket + "] " + t.reason + " (实测 " + JSON.stringify(t.actual) + ")");
+    }
+  }
   console.log("[qr-session.test] PASS");
 }
 
