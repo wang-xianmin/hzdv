@@ -375,6 +375,7 @@ export async function chatCompletionsStream({
     let buffer = "";
     let full = "";
     let done = false;
+    let errorFrame = null;
 
     while (!done) {
       const chunk = await reader.read();
@@ -398,6 +399,24 @@ export async function chatCompletionsStream({
         } catch (e) {
           continue;
         }
+        // 错误帧：VPS llm-proxy 把上游 ≥400 改写成单条 SSE 错误帧（HTTP 仍是 200）：
+        //   data: {"error":{"message":"<上游 body 原文 ≤800 字>","status":<上游状态码>}}
+        // 不识别它 ⇒ 上游 429 / insufficient_quota 等文案全被静默吞成 "empty stream"。
+        // 护栏：仅当还没吐出任何内容（full 为空）时才回填；已流出的 partial 一律保住。
+        if (obj && obj.error && !String(full).trim()) {
+          const ef = obj.error;
+          const msg =
+            typeof ef === "string"
+              ? ef
+              : (ef && (ef.message || ef.msg || ef.code || ef.detail)) || "";
+          const st = Number(ef && ef.status) || res.status;
+          errorFrame = {
+            status: st,
+            message: String(msg).slice(0, 800),
+          };
+          done = true;
+          break;
+        }
         const delta =
           obj &&
           obj.choices &&
@@ -409,6 +428,17 @@ export async function chatCompletionsStream({
         full += piece;
         if (typeof onDelta === "function") onDelta(full, piece);
       }
+    }
+
+    if (errorFrame) {
+      return {
+        ok: false,
+        status: errorFrame.status,
+        text: "",
+        latencyMs: Date.now() - started,
+        error: errorFrame.message || "HTTP " + errorFrame.status,
+        viaProxy,
+      };
     }
 
     return {

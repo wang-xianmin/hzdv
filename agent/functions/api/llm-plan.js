@@ -20,6 +20,13 @@ import {
 } from "../lib/host.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
 import {
+  readTier2Preference,
+  rotateTier2Queue,
+  noteQuotaFailure,
+  isQuotaError,
+  collectTier2Identities,
+} from "../lib/tier2-preference.js";
+import {
   chatCompletions,
   extractAssistantText,
   resolveApiKey,
@@ -198,8 +205,8 @@ export async function onRequest(context) {
 
   const { models } = await loadLlmModels(kv, env);
   // 规划用 tier2，失败再用 tier1（短输出）
-  const cands = registryCandidates(env, models, [2, 1]);
-  if (!cands.length) {
+  const candsOriginal = registryCandidates(env, models, [2, 1]);
+  if (!candsOriginal.length) {
     const steps = fallbackSteps(message, hasWebCtx, uiLang);
     notes.push(
       uiLang === "en"
@@ -207,6 +214,15 @@ export async function onRequest(context) {
         : "规划兜底（无可用模型）：" + steps.length + " 步"
     );
     return jsonResponse({ success: true, phase: "plan", steps, notes, fallback: true });
+  }
+  // 第 2 梯队「当前首选」指针（额度耗尽跳过）：只旋转 tier2 段（裸模型行形状由 lib 兼容）
+  const quotaState = { noted: false, enabled: true };
+  let cands = candsOriginal;
+  if (collectTier2Identities(candsOriginal).length > 1) {
+    const tier2Pref = await readTier2Preference(kv);
+    if (tier2Pref && tier2Pref.modelId) {
+      cands = rotateTier2Queue(candsOriginal, tier2Pref.modelId);
+    }
   }
 
   const target = cands[0];
@@ -295,6 +311,10 @@ export async function onRequest(context) {
     );
   }
   if (!result.ok) {
+    // 额度类失败 ⇒ 拨动 tier2 指针（llm-plan 只调一次模型，指针作用是「换一个首选」）
+    if (isQuotaError(result)) {
+      await noteQuotaFailure(env, kv, target, candsOriginal, quotaState);
+    }
     notes.push(
       uiLang === "en"
         ? "Planner LLM error: " + (result.error || "error")

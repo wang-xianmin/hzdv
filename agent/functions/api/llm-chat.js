@@ -45,6 +45,13 @@ import {
 } from "../lib/agent-persist.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
 import {
+  readTier2Preference,
+  rotateTier2Queue,
+  noteQuotaFailure,
+  isQuotaError,
+  collectTier2Identities,
+} from "../lib/tier2-preference.js";
+import {
   chatCompletions,
   chatCompletionsStream,
   extractAssistantText,
@@ -1107,6 +1114,10 @@ async function streamAutoGenerate(env, ctx) {
         return;
       }
       if (result.ok && !result.error) attempt.error = "上游返回空内容";
+      // 额度类失败 ⇒ 拨动 tier2 指针（每请求 ≤1 put；只动 tier2 段）
+      if (isQuotaError(result)) {
+        await noteQuotaFailure(env, ctx.kv, target, ctx.queueOriginal || queue, ctx.quotaState);
+      }
       notes.push(failNote(attempt, ctx.uiLang));
       api.send("note", { text: failNote(attempt, ctx.uiLang) });
       lastFail = { result, target, via };
@@ -1828,6 +1839,19 @@ export async function handleLlmChat(env, body, reqOpts) {
   if (pinnedT1) {
     queue = prependPinnedT1(queue, pinnedT1, "pin→t1");
   }
+  // 第 2 梯队「当前首选」指针（额度耗尽跳过）：
+  //   - 只在组装后的队列上旋转 tier2 连续段（tier1 / tier3 / pinnedT1 一律不动）
+  //   - preferVision=true 忽略指针（图片场景；vision 件在 tier2 尾部，混排会破坏 vision 优先）
+  //   - 指针读放在组装之后按需进行：队列里没有可旋转的 tier2 段就不读 KV
+  //   - quotaState 是请求级状态 ⇒ 每请求 ≤1 put（同步 / 流式两条循环共用）
+  const queueOriginal = queue;
+  const quotaState = { noted: false, enabled: !preferVision };
+  if (!preferVision && collectTier2Identities(queue).length > 1) {
+    const tier2Pref = await readTier2Preference(kv);
+    if (tier2Pref && tier2Pref.modelId) {
+      queue = rotateTier2Queue(queue, tier2Pref.modelId);
+    }
+  }
   if (!queue.length) {
     notes.push(
       uiLang === "en"
@@ -1987,6 +2011,9 @@ export async function handleLlmChat(env, body, reqOpts) {
     }
     return streamAutoGenerate(env, {
       queue: queue.slice(0, maxAttempts),
+      queueOriginal,
+      quotaState,
+      kv,
       message,
       replyLang,
       ocr,
@@ -2096,6 +2123,10 @@ export async function handleLlmChat(env, body, reqOpts) {
       );
     }
     if (result.ok && !result.error) attempt.error = "上游返回空内容";
+    // 额度类失败 ⇒ 拨动 tier2 指针（每请求 ≤1 put；后继按原序列算）
+    if (isQuotaError(result)) {
+      await noteQuotaFailure(env, kv, target, queueOriginal, quotaState);
+    }
     notes.push(failNote(attempt, uiLang));
     lastFail = { result, target, via };
   }
