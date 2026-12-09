@@ -11,6 +11,17 @@ import { rateLimit, clientBucketId } from "../../../lib/passkey-rate.js";
 import { claimQrSession, isQrSessionId } from "../../../lib/passkey-qr.js";
 import { readKvUser } from "../../../lib/kv-secure.js";
 import { pickKvBinding } from "../../../lib/kv-binding.js";
+import { roleOf } from "../../../lib/auth-roles.js";
+import { issueSiteAuthToken, buildClearMfaCookie } from "../../../lib/auth-token.js";
+
+/**
+ * claimed.userKey 形如 'phone:<digits>' ⇒ 取出纯手机号（与 authenticate/verify.js 同口径）。
+ * 取不到就返回空串 ⇒ 不签发令牌（宁可少发，不发错人）。
+ */
+function phoneFromClaimedUserKey(userKey) {
+  const match = /^(?:phone:)?(\d{6,20})$/.exec(String(userKey || ""));
+  return match ? match[1] : "";
+}
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -42,6 +53,12 @@ export async function onRequest(context) {
      */
     let storedUsername = "";
     let storedEmail = "";
+    /**
+     * 站点令牌 hz_auth + 半程凭证清理（best-effort，失败不影响 passkey 会话本身）。
+     * 扫码登录是**单通道**：不签 hz_auth 的话，登录后站点接口（个人资料/用户管理/agent ocr·asr）
+     * 会因缺 hz_auth 而 401（与本机 authenticate/verify.js L206-232 同款链）。
+     */
+    const cookies = [];
     try {
       const kv = pickKvBinding(env);
       if (kv && claimed.userKey) {
@@ -63,11 +80,29 @@ export async function onRequest(context) {
         } else {
           typeMask = parseInt(raw, 10) || 0;
         }
+        /**
+         * 签发站点令牌：
+         * - tv 必须与 KV 行里的 tv 逐字一致（requireAuth L230 的比对口径），
+         *   这里只是**镜像** row.value.tv，不改任何 tv 规则；
+         * - 超管必须带 mfa=true（issueSiteAuthToken 内部 mfa = !!isSuper；
+         *   requireAuth L231 对超管强制要求）⇒ isSuper 判定与 requireAuth 同源（roleOf）；
+         * - best-effort：签发失败不影响 passkey 会话本身（异常由下面的 catch 吞掉）。
+         */
+        const phone = phoneFromClaimedUserKey(claimed.userKey);
+        if (row && row.value && phone) {
+          const issued = await issueSiteAuthToken(env, phone, {
+            tv: Number((row.value || {}).tv || 0),
+            isSuper: !!roleOf(row).isSuper,
+          });
+          cookies.push(issued.cookie);
+          // 半程凭证 600s 内不被消费：单通道登录成功后清掉，避免旧半程被跨会话复用
+          cookies.push(buildClearMfaCookie());
+        }
       }
     } catch (e) {
-      console.warn("[passkey/qr/claim] type lookup failed:", e);
+      console.warn("[passkey/qr/claim] profile/site-token lookup failed:", e);
     }
-    return jsonResponse({
+    const resp = jsonResponse({
       ok: true,
       sessionToken: claimed.sessionToken,
       user: {
@@ -78,6 +113,10 @@ export async function onRequest(context) {
         stored_email: storedEmail,
       },
     });
+    // 必须逐个 append：Headers/Response 结构体里传数组会被拼成一条逗号连起来的 Set-Cookie，
+    // 浏览器只会当作单个 cookie 解析，导致后一个 cookie 丢失（对齐 authenticate/verify.js L268-270）。
+    for (const c of cookies) resp.headers.append("Set-Cookie", c);
+    return resp;
   } catch (e) {
     console.error("[passkey/qr/claim]", e);
     return fail(503);

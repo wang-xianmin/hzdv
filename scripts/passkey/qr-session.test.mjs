@@ -150,6 +150,33 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/**
+ * 解析 hz_auth 令牌明文 payload（v1.<payloadB64>.<sig>）。
+ * 只为断言「payload 里有没有 m 字段 / tv 是多少」——不参与任何鉴权判定。
+ */
+function decodeTokenPayload(token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return null;
+  try {
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(b64 + "====".slice(0, (4 - (b64.length % 4)) % 4));
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return null;
+  }
+}
+
+/** 从 Set-Cookie 头里取某个 cookie 的值（带属性的一整条） */
+function findSetCookie(cookies, prefix) {
+  return (cookies || []).find((c) => String(c).startsWith(prefix)) || "";
+}
+/** 从 Set-Cookie 头里取某个 cookie 的值部分 */
+function setCookieValue(setCookie, name) {
+  const hit = String(setCookie || "").match(new RegExp(`^${name}=([^;]*)`));
+  return hit ? hit[1] : "";
+}
+
 /* ---------- D1-compatible adapter ---------- */
 class Stmt {
   constructor(db, sql) {
@@ -285,6 +312,7 @@ async function run() {
   const { insertCredential } = await import(path.resolve(__dirname, "../../functions/lib/passkey-d1.js"));
   const { writeKvUser } = await import(path.resolve(__dirname, "../../functions/lib/kv-secure.js"));
   const { resolveIdentity } = await import(path.resolve(__dirname, "../../functions/lib/passkey-auth.js"));
+  const { requireAuth } = await import(path.resolve(__dirname, "../../functions/lib/auth-token.js"));
   const { onRequest: initHandler } = await import(path.resolve(__dirname, "../../functions/api/passkey/qr/init.js"));
   const { onRequest: pollHandler } = await import(path.resolve(__dirname, "../../functions/api/passkey/qr/poll.js"));
   const { onRequest: claimHandler } = await import(path.resolve(__dirname, "../../functions/api/passkey/qr/claim.js"));
@@ -393,10 +421,161 @@ async function run() {
   ok("claim_no_pwd_hash", JSON.stringify(cBody).indexOf("pwd_hash") < 0);
   ok("claim_no_plain_password", JSON.stringify(cBody).indexOf("plain-password-must-not-leak") < 0);
   ok("claim_no_full_wxu", JSON.stringify(cBody).indexOf(fullWxu) < 0);
+
+  // 5b) claim 必须签发站点令牌 hz_auth + 清除半程凭证 hz_mfa（回归：be3487a 重写 claim.js
+  //     时静默删掉了整条签发链 ⇒ 扫码登录永远拿不到 HttpOnly hz_auth ⇒ 站点接口全 401）。
+  //     逐条 append ⇒ 两条独立 Set-Cookie（结构体传数组会被逗号拼成一条 ⇒ 浏览器只认第一条）。
+  const cCookies = cResp.headers.getSetCookie() || [];
+  ok("claim_set_cookie_count", cCookies.length === 2);
+  const cAuthCookie = findSetCookie(cCookies, "hz_auth=");
+  const cClearMfaCookie = findSetCookie(cCookies, "hz_mfa=;");
+  ok("claim_set_cookie_hz_auth", !!cAuthCookie && cAuthCookie.indexOf("Path=/") > 0 && cAuthCookie.indexOf("HttpOnly") > 0);
+  ok("claim_set_cookie_clear_mfa", !!cClearMfaCookie && cClearMfaCookie.indexOf("Max-Age=0") > 0);
+  const cAuthToken = setCookieValue(cAuthCookie, "hz_auth");
+  const cAuthPayload = decodeTokenPayload(cAuthToken);
+  ok("claim_token_payload_parsed", !!cAuthPayload);
+  ok("claim_token_payload_phone", !!cAuthPayload && cAuthPayload.p === "13900001111");
+  // 最强断言：把签出来的 hz_auth 真的喂给 requireAuth ⇒ 必须被认（证明「令牌可用」，
+  // 而不只是「响应里多了个 Set-Cookie 头」）。
+  const cAuthed = await requireAuth({
+    request: new Request("https://hzdv.net/api/auth-whoami", {
+      headers: { Cookie: `hz_auth=${cAuthToken}` },
+    }),
+    env,
+  });
+  ok("claim_hz_auth_accepted_by_require_auth", !!cAuthed && cAuthed.phone === "13900001111");
+  // 明文不外泄：令牌只走 HttpOnly Cookie，绝不进 body。
+  ok("claim_body_no_token_plaintext", JSON.stringify(cBody).indexOf("hz_auth") < 0
+    && JSON.stringify(cBody).indexOf("v1.") < 0
+    && (cAuthToken === "" || JSON.stringify(cBody).indexOf(cAuthToken) < 0));
+  // 普通用户（非超管）令牌 payload 里**不应**有 m 字段（超管才带 m=1）。
+  ok("claim_normal_user_token_no_mfa_flag", !!cAuthPayload && cAuthPayload.m === undefined);
+
   const c2 = await claimHandler(ctx(`https://hzdv.net/api/passkey/qr/claim?sid=${sid}`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
   }));
   ok("second_claim_status", c2.status);
+  ok("second_claim_no_cookie", (c2.headers.getSetCookie() || []).length === 0);
+
+  // 5c) 超管：metadata.type 的 bit0 ⇒ roleOf(row).isSuper ⇒ 令牌必须带 m=1。
+  //     （requireAuth 对超管强制要求 mfa，否则「登录成功但接口 401」。）
+  //     注意 fixture 的超管位在 **metadata.type**（roleOf 读 metadata，不读 row.value）。
+  const superUserKey = "phone:13900002222";
+  const superUserUuid = "uuid-qr-super";
+  await writeKvUser(kv, env, superUserKey, {
+    uuid: superUserUuid,
+    name: "超管用户",
+    email: "super@example.com",
+    tv: 0,
+  }, { status: 1, type: "1" });
+  const superKp = await generateEs256KeyPair();
+  const superCredId = b64url(newBytes(32));
+  await insertCredential(d1, {
+    userKey: superUserKey, userUuid: superUserUuid, credentialId: superCredId,
+    publicKeyCose: b64url(coseEc2PublicKey(superKp.x, superKp.y)), algorithm: -7,
+    signCount: 0, transports: ["internal", "hybrid"], aaguid: "00000000-0000-0000-0000-000000000000",
+    backupEligible: 0, backedUp: 0, userVerified: 0, attestationFormat: "none",
+    rpId: "hzdv.net", origin: "https://hzdv.net", label: "QR-SUPER",
+  });
+  const superInitResp = await initHandler(ctx("https://hzdv.net/api/passkey/qr/init", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  }));
+  const superSid = (await superInitResp.json()).session_id;
+  const superChBody = await (await challengeHandler(ctx(`https://hzdv.net/api/passkey/qr/challenge?sid=${superSid}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  }))).json();
+  const superAssertion = await buildAssertion(superChBody.publicKey.challenge, 0, {
+    signKey: superKp.privateKey, credentialId: superCredId, origin: "https://hzdv.net",
+  });
+  const superVResp = await verifyHandler(ctx("https://hzdv.net/api/passkey/qr/verify", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: superSid, credential: superAssertion }),
+  }));
+  ok("super_verify_status", superVResp.status);
+  const superCResp = await claimHandler(ctx(`https://hzdv.net/api/passkey/qr/claim?sid=${superSid}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  }));
+  const superCBody = await superCResp.json();
+  const superCookies = superCResp.headers.getSetCookie() || [];
+  ok("super_claim_status", superCResp.status);
+  ok("super_claim_set_cookie_count", superCookies.length === 2);
+  const superAuthCookie = findSetCookie(superCookies, "hz_auth=");
+  const superToken = setCookieValue(superAuthCookie, "hz_auth");
+  const superPayload = decodeTokenPayload(superToken);
+  ok("super_token_payload_parsed", !!superPayload);
+  ok("super_token_payload_mfa_flag", !!superPayload && superPayload.m === 1);
+  const superAuthed = await requireAuth({
+    request: new Request("https://hzdv.net/api/auth-whoami", {
+      headers: { Cookie: `hz_auth=${superToken}` },
+    }),
+    env,
+  });
+  ok("super_hz_auth_accepted_by_require_auth", !!superAuthed && superAuthed.phone === "13900002222");
+
+  // 5d) KV 读失败 ⇒ claim 主体不受影响（仍 200 + sessionToken + user），但 **0 条 Set-Cookie**。
+  //     best-effort 语义：签发失败不许把扫码登录本身打死（D4=D1）。
+  //     用**独立**用户 + 独立凭据（不碰主用户的 signCount，免得扰动既有 no-KV 流程）。
+  const failUserKey = "phone:13900003333";
+  await writeKvUser(kv, env, failUserKey, {
+    uuid: "uuid-qr-kvfail",
+    name: "KV 读失败用户",
+    email: "kvfail@example.com",
+    tv: 0,
+  }, { status: 1, type: "2" });
+  const failKp = await generateEs256KeyPair();
+  const failCredId = b64url(newBytes(32));
+  await insertCredential(d1, {
+    userKey: failUserKey, userUuid: "uuid-qr-kvfail", credentialId: failCredId,
+    publicKeyCose: b64url(coseEc2PublicKey(failKp.x, failKp.y)), algorithm: -7,
+    signCount: 0, transports: ["internal"], aaguid: "00000000-0000-0000-0000-000000000000",
+    backupEligible: 0, backedUp: 0, userVerified: 0, attestationFormat: "none",
+    rpId: "hzdv.net", origin: "https://hzdv.net", label: "QR-KVFAIL",
+  });
+  const failInitBody = await (await initHandler(ctx("https://hzdv.net/api/passkey/qr/init", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  }))).json();
+  const failSid = failInitBody.session_id;
+  const failChBody = await (await challengeHandler(ctx(`https://hzdv.net/api/passkey/qr/challenge?sid=${failSid}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  }))).json();
+  const failAssertion = await buildAssertion(failChBody.publicKey.challenge, 0, {
+    signKey: failKp.privateKey, credentialId: failCredId, origin: "https://hzdv.net",
+  });
+  // verify 必须能读到 KV（否则过不了 T6 登录门禁）⇒ 用好 env；只有 claim 那一步换成坏 KV。
+  const failVResp = await verifyHandler(ctx("https://hzdv.net/api/passkey/qr/verify", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: failSid, credential: failAssertion }),
+  }));
+  ok("kv_fail_verify_status", failVResp.status);
+  const failKv = new MockKv();
+  failKv.getWithMetadata = async () => { throw new Error("injected kv read failure"); };
+  const envFailKv = makeEnv(failKv);
+  envFailKv.hzdvd1 = d1;
+  const ctxFailKv = (url, init) => ({ request: new Request(url, init), env: envFailKv, params: {} });
+  const warnLines = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => { warnLines.push(args.map((a) => (a && a.message) ? a.message : String(a)).join(" ")); };
+  let failCResp;
+  try {
+    failCResp = await claimHandler(ctxFailKv(`https://hzdv.net/api/passkey/qr/claim?sid=${failSid}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    }));
+  } finally {
+    console.warn = origWarn;
+  }
+  const failCBody = await failCResp.json();
+  ok("kv_fail_claim_status", failCResp.status);
+  ok("kv_fail_claim_has_token", !!failCBody.sessionToken);
+  ok("kv_fail_claim_has_user", !!failCBody.user && !!failCBody.user.userKey);
+  ok("kv_fail_claim_no_cookie", (failCResp.headers.getSetCookie() || []).length === 0);
+  ok("kv_fail_claim_warned", warnLines.some((l) => l.indexOf("[passkey/qr/claim]") >= 0));
+
+  // 5e) 未知 sid ⇒ 409 且 0 条 Set-Cookie（一次性语义不变）
+  const unknownCResp = await claimHandler(ctx("https://hzdv.net/api/passkey/qr/claim?sid=00000000-0000-4000-8000-000000000000", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  }));
+  ok("unknown_sid_claim_status", unknownCResp.status);
+  ok("unknown_sid_claim_no_cookie", (unknownCResp.headers.getSetCookie() || []).length === 0);
 
   // 6) token 是真会话：resolveIdentity 能认
   const ident = await resolveIdentity(env, d1, new Request("https://hzdv.net/api/passkey/authenticate/options", {
@@ -574,6 +753,30 @@ async function run() {
   assert(out.steps.find((s) => s.claim_no_plain_password)?.claim_no_plain_password === true, "no plain password");
   assert(out.steps.find((s) => s.claim_no_full_wxu)?.claim_no_full_wxu === true, "no full wxu");
   assert(out.steps.find((s) => s.second_claim_status)?.second_claim_status === 409, "second claim 409");
+  assert(out.steps.find((s) => s.second_claim_no_cookie)?.second_claim_no_cookie === true, "second claim 0 cookie");
+  // --- 站点令牌签发链（回归：be3487a 重写 claim.js 时静默删掉整条链 ⇒ 扫码登录永远拿不到 hz_auth）---
+  assert(out.steps.find((s) => s.claim_set_cookie_count)?.claim_set_cookie_count === true, "claim 下发恰好 2 条 Set-Cookie");
+  assert(out.steps.find((s) => s.claim_set_cookie_hz_auth)?.claim_set_cookie_hz_auth === true, "claim 下发 hz_auth（Path=/ + HttpOnly）");
+  assert(out.steps.find((s) => s.claim_set_cookie_clear_mfa)?.claim_set_cookie_clear_mfa === true, "claim 下发清 hz_mfa（Max-Age=0）");
+  assert(out.steps.find((s) => s.claim_token_payload_parsed)?.claim_token_payload_parsed === true, "claim 令牌 payload 可解");
+  assert(out.steps.find((s) => s.claim_token_payload_phone)?.claim_token_payload_phone === true, "claim 令牌手机号正确");
+  assert(out.steps.find((s) => s.claim_hz_auth_accepted_by_require_auth)?.claim_hz_auth_accepted_by_require_auth === true, "claim 的 hz_auth 真被 requireAuth 接受");
+  assert(out.steps.find((s) => s.claim_body_no_token_plaintext)?.claim_body_no_token_plaintext === true, "claim body 无令牌明文");
+  assert(out.steps.find((s) => s.claim_normal_user_token_no_mfa_flag)?.claim_normal_user_token_no_mfa_flag === true, "普通用户令牌无 m 标志");
+  assert(out.steps.find((s) => s.super_verify_status)?.super_verify_status === 200, "super verify 200");
+  assert(out.steps.find((s) => s.super_claim_status)?.super_claim_status === 200, "super claim 200");
+  assert(out.steps.find((s) => s.super_claim_set_cookie_count)?.super_claim_set_cookie_count === true, "super claim 2 条 Set-Cookie");
+  assert(out.steps.find((s) => s.super_token_payload_parsed)?.super_token_payload_parsed === true, "super 令牌 payload 可解");
+  assert(out.steps.find((s) => s.super_token_payload_mfa_flag)?.super_token_payload_mfa_flag === true, "超管令牌 m=1");
+  assert(out.steps.find((s) => s.super_hz_auth_accepted_by_require_auth)?.super_hz_auth_accepted_by_require_auth === true, "超管 hz_auth 真被 requireAuth 接受");
+  assert(out.steps.find((s) => s.kv_fail_verify_status)?.kv_fail_verify_status === 200, "kv-fail verify 200");
+  assert(out.steps.find((s) => s.kv_fail_claim_status)?.kv_fail_claim_status === 200, "KV 读失败 claim 仍 200");
+  assert(out.steps.find((s) => s.kv_fail_claim_has_token)?.kv_fail_claim_has_token === true, "KV 读失败仍有 sessionToken");
+  assert(out.steps.find((s) => s.kv_fail_claim_has_user)?.kv_fail_claim_has_user === true, "KV 读失败仍有 user 投影");
+  assert(out.steps.find((s) => s.kv_fail_claim_no_cookie)?.kv_fail_claim_no_cookie === true, "KV 读失败 0 条 Set-Cookie");
+  assert(out.steps.find((s) => s.kv_fail_claim_warned)?.kv_fail_claim_warned === true, "KV 读失败有 warn");
+  assert(out.steps.find((s) => s.unknown_sid_claim_status)?.unknown_sid_claim_status === 409, "未知 sid claim 409");
+  assert(out.steps.find((s) => s.unknown_sid_claim_no_cookie)?.unknown_sid_claim_no_cookie === true, "未知 sid 0 条 Set-Cookie");
   assert(out.steps.find((s) => s.token_is_real_session)?.token_is_real_session === true, "real session");
   assert(out.steps.find((s) => s.replay_verify_status)?.replay_verify_status === 400, "replay rejected");
   assert(out.steps.find((s) => s.expired_claim_status)?.expired_claim_status === 409, "expired claim 409");
