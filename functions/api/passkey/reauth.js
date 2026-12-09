@@ -27,6 +27,10 @@ import {
   normalizeEmail,
 } from "../../lib/passkey-auth.js";
 import {
+  canonicalUserKey,
+  notConfiguredResponse,
+} from "../../lib/passkey-userkey.js";
+import {
   jsonResponse,
   methodNotAllowed,
   disabled,
@@ -147,11 +151,32 @@ export async function onRequest(context) {
       userKey = granted.userKey || key;
     }
 
-    const ticket = await issueReauthTicket(env, d1, {
-      userKey,
-      userUuid,
-      mfaLevel: 1,
-    });
+    /**
+     * 写入侧归一：reauth 票据对应的 auth_sessions.user_key 一律存 canonical（uk:{HMAC}）。
+     * 缺 HMAC_SECRET ⇒ fail-closed（500 + server_not_configured），绝不回落写明文。
+     */
+    let storedUserKey;
+    try {
+      storedUserKey = await canonicalUserKey(env, userKey);
+    } catch (e) {
+      return notConfiguredResponse(env, "passkey/reauth", e);
+    }
+
+    let ticket;
+    try {
+      ticket = await issueReauthTicket(env, d1, {
+        userKey: storedUserKey,
+        userUuid,
+        mfaLevel: 1,
+      });
+    } catch (e) {
+      // HMAC_SECRET 缺失是**配置**问题 ⇒ 走 server_not_configured（可诊断），不混进通用 500。
+      const msg = String((e && e.message) || "");
+      if (msg.indexOf("HMAC_SECRET") >= 0) {
+        return notConfiguredResponse(env, "passkey/reauth", e);
+      }
+      throw e;
+    }
 
     const isSecure = new URL(request.url).protocol === "https:";
     const cookieName = isSecure ? "__Host-pk_reauth" : "pk_reauth";

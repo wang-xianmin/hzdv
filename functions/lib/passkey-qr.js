@@ -22,10 +22,17 @@ export function isQrSessionId(value) {
   );
 }
 
-/** user_key('phone:<digits>') → 掩码（139****1111），用于桌面确认提示。 */
-export function maskUserKey(userKey) {
-  const digits = String(userKey || "").replace(/^phone:/, "");
-  if (digits.length <= 7) return digits ? digits.slice(0, 1) + "****" : "";
+/**
+ * logical 形态的 user_key（'phone:<digits>'）→ 掩码（139****1111），用于桌面确认提示。
+ *
+ * **只接逻辑键**：盲化后的 storage 形态（uk:{HMAC}）一律返回空串 ——
+ * 绝不把 hash 片段掩码后下发（信息泄漏 + 桌面显示劣化）。
+ * 调用方须先用 passkey-userkey.js 的 logicalUserKey() 还原 logical 形态。
+ */
+export function maskUserKey(logicalUserKey) {
+  const digits = String(logicalUserKey == null ? "" : logicalUserKey).replace(/^phone:/, "");
+  if (!/^\d{6,20}$/.test(digits)) return "";
+  if (digits.length <= 7) return digits.slice(0, 1) + "****";
   return digits.slice(0, 3) + "****" + digits.slice(-4);
 }
 

@@ -9,19 +9,14 @@ import { pickD1 } from "../../../lib/passkey-d1.js";
 import { jsonResponse, methodNotAllowed, disabled, notConfigured, fail } from "../../../lib/passkey-resp.js";
 import { rateLimit, clientBucketId } from "../../../lib/passkey-rate.js";
 import { claimQrSession, isQrSessionId } from "../../../lib/passkey-qr.js";
-import { readKvUser } from "../../../lib/kv-secure.js";
+import { readKvUserByStorageKey } from "../../../lib/kv-secure.js";
 import { pickKvBinding } from "../../../lib/kv-binding.js";
 import { roleOf } from "../../../lib/auth-roles.js";
 import { issueSiteAuthToken, buildClearMfaCookie } from "../../../lib/auth-token.js";
-
-/**
- * claimed.userKey 形如 'phone:<digits>' ⇒ 取出纯手机号（与 authenticate/verify.js 同口径）。
- * 取不到就返回空串 ⇒ 不签发令牌（宁可少发，不发错人）。
- */
-function phoneFromClaimedUserKey(userKey) {
-  const match = /^(?:phone:)?(\d{6,20})$/.exec(String(userKey || ""));
-  return match ? match[1] : "";
-}
+import {
+  logicalKeyFromRow,
+  phoneFromLogicalKey,
+} from "../../../lib/passkey-userkey.js";
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -54,20 +49,30 @@ export async function onRequest(context) {
     let storedUsername = "";
     let storedEmail = "";
     /**
+     * body 出口的 userKey：**永远**投影 logical 形态（phone:<digits>）。
+     * 盲化后 claimed.userKey 可能是 storage 形态（uk:{HMAC}）⇒ 绝不过透（客户端
+     * applyDesktopLogin 会把它当手机号剥前缀 ⇒ 顶栏显示乱码 hash）。
+     * 取不到 ⇒ 空串（客户端已有「已登录」兜底）。
+     */
+    let logicalKey = "";
+    /**
      * 站点令牌 hz_auth + 半程凭证清理（best-effort，失败不影响 passkey 会话本身）。
      * 扫码登录是**单通道**：不签 hz_auth 的话，登录后站点接口（个人资料/用户管理/agent ocr·asr）
-     * 会因缺 hz_auth 而 401（与本机 authenticate/verify.js L206-232 同款链）。
+     * 会因缺 hz_auth 而 401（与本机 authenticate/verify.js 同款链）。
      */
     const cookies = [];
     try {
       const kv = pickKvBinding(env);
       if (kv && claimed.userKey) {
-        const row = await readKvUser(kv, env, claimed.userKey);
+        // 双格式自适应：storage 形态（uk:）与 legacy 形态（phone:）都能读。
+        const row = await readKvUserByStorageKey(kv, env, claimed.userKey);
         const meta = row && row.metadata ? row.metadata : {};
         if (row && row.value) {
           storedUsername = row.value.name != null ? String(row.value.name) : "";
           storedEmail = row.value.email != null ? String(row.value.email) : "";
         }
+        // logical 形态来自 KV 行内的 logicalKey（盲化前是明文，盲化后仍能还原）。
+        logicalKey = logicalKeyFromRow(row);
         const raw = String(
           meta.type != null && String(meta.type) !== ""
             ? meta.type
@@ -88,7 +93,7 @@ export async function onRequest(context) {
          *   requireAuth L231 对超管强制要求）⇒ isSuper 判定与 requireAuth 同源（roleOf）；
          * - best-effort：签发失败不影响 passkey 会话本身（异常由下面的 catch 吞掉）。
          */
-        const phone = phoneFromClaimedUserKey(claimed.userKey);
+        const phone = phoneFromLogicalKey(logicalKey);
         if (row && row.value && phone) {
           const issued = await issueSiteAuthToken(env, phone, {
             tv: Number((row.value || {}).tv || 0),
@@ -106,7 +111,7 @@ export async function onRequest(context) {
       ok: true,
       sessionToken: claimed.sessionToken,
       user: {
-        userKey: claimed.userKey,
+        userKey: logicalKey,
         userUuid: claimed.userUuid,
         type: typeMask,
         stored_username: storedUsername,

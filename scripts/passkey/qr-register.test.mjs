@@ -86,6 +86,13 @@ async function run() {
   const userKey = "phone:13900001111";
   const userUuid = "uuid-register";
   const sessionToken = "desktop-session-token";
+  /**
+   * uk: HMAC 盲化（任务 0232fe9da899）：扫码注册会话与新写入的凭据行都落
+   * **storage 形态**（uk:{HMAC}）⇒ 期望值不再是明文 phone:。
+   * 派生只认 kv-secure 的 phoneToStorageKey（禁本地复刻 HMAC）。
+   */
+  const { phoneToStorageKey } = await import(path.join(ROOT, "functions/lib/kv-secure.js"));
+  const storageKey = await phoneToStorageKey(env, userKey);
   db.prepare("INSERT INTO auth_sessions (token_hash,user_key,user_uuid,auth_method,mfa_level,created_at,last_seen_at,expires_at) VALUES (?,?,?,'session',1,?,?,?)")
     .run(await hashHex(sessionToken), userKey, userUuid, Date.now(), Date.now(), Date.now() + 60000);
   const ctx = (url, init = {}) => ({ request: new Request(url, { ...init, headers: { Cookie: `hzdv_session=${sessionToken}`, ...(init.headers || {}) } }), env, params: {} });
@@ -101,7 +108,7 @@ async function run() {
   if (!String(initBody.qr_url).startsWith("https://hzdv.net/passkey/register-scan?sid=")) throw new Error("wrong qr_url");
   const sid = initBody.session_id;
   const row = db.prepare("SELECT flow,user_key,user_uuid FROM passkey_qr_sessions WHERE session_id=?").get(sid);
-  if (row.flow !== "register" || row.user_key !== userKey || row.user_uuid !== userUuid) throw new Error("session identity mismatch");
+  if (row.flow !== "register" || row.user_key !== storageKey || row.user_uuid !== userUuid) throw new Error("session identity mismatch");
 
   const optionsResp = await options(ctx(`https://hzdv.net/api/passkey/qr/register/options?sid=${sid}`, { method: "POST" }));
   const optionsBody = await optionsResp.json();
@@ -122,7 +129,7 @@ async function run() {
   const verifyBody = await verifyResp.json();
   if (verifyResp.status !== 200 || !verifyBody.ok) throw new Error(`verify failed ${verifyResp.status}`);
   const cred = db.prepare("SELECT user_key,user_uuid FROM passkey_credentials WHERE credential_id=?").get(b64url(credId));
-  if (!cred || cred.user_key !== userKey || cred.user_uuid !== userUuid) throw new Error("credential not bound to session user");
+  if (!cred || cred.user_key !== storageKey || cred.user_uuid !== userUuid) throw new Error("credential not bound to session user");
   const completed = db.prepare("SELECT status,flow FROM passkey_qr_sessions WHERE session_id=?").get(sid);
   if (completed.status !== "success" || completed.flow !== "register") throw new Error("session not completed");
 

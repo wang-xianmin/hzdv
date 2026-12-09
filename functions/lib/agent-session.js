@@ -25,6 +25,7 @@ import { verifyAuthToken } from "./auth-token.js";
 import { loadOpsUser } from "./ops-auth.js";
 import { sha256Hex } from "./passkey-crypto.js";
 import { findActiveAuthGrant } from "./passkey-d1.js";
+import { phoneFromUserKey } from "./passkey-userkey.js";
 
 /** 新格式会话键前缀（草案写死） */
 export const SESSION_KEY_PREFIX = "hzdv:session:";
@@ -76,8 +77,17 @@ export function agentSessionErrorResponse(err) {
   });
 }
 
+/**
+ * 手机号归一：剥掉非数字字符，并加**长度守卫**（6–20 位）。
+ *
+ * 长度守卫是雷 C 的修复点：盲化后的 user_key（uk:<64 hex>）若被 digit-stripping
+ * 取手机号，会被剥成 40 位数字串且 truthy ⇒ 下游 assertPhoneKey 抛 ⇒ agent OCR/ASR 500。
+ * 越界一律返回 ""（fail-closed，不得把任意长数字串当手机号）。
+ */
 function normalizePhone(phone) {
-  return String(phone == null ? "" : phone).replace(/\D/g, "");
+  const digits = String(phone == null ? "" : phone).replace(/\D/g, "");
+  if (digits.length < 6 || digits.length > 20) return "";
+  return digits;
 }
 
 function parseCookieMap(header) {
@@ -271,7 +281,11 @@ export async function resolveSessionPhone(env, request) {
         const tokenHash = await sha256Hex(tok);
         const row = await findActiveAuthGrant(d1, tokenHash, ["session"]);
         if (row && row.user_key) {
-          const phone = normalizePhone(String(row.user_key).replace(/^phone:/, ""));
+          /* P4（雷 C 修复点）：user_key 可能是盲化后的 uk: 形态 ⇒ **禁止** digit-stripping
+             取手机号（uk:9f8e… 会被剥成 40 位数字串并被当成合法手机号 ⇒ assertPhoneKey throw
+             ⇒ agent OCR/ASR 500）。legacy phone: 形态零成本直取；uk: 形态走一次 KV 读
+             反向映射取回 logicalKey，并带 /^\d{6,20}$/ 长度守卫。 */
+          const phone = await phoneFromUserKey(env, pickKvBinding(env), String(row.user_key));
           if (phone) {
             return {
               phone,
@@ -322,15 +336,19 @@ export async function requireAgentSession(env, request, body) {
     throw sessionError(403, REASON_ACCOUNT_DISABLED, status === 3 ? "账号已注销" : "账号已封禁");
   }
 
-  const canonical = normalizePhone(user.phone || session.phone);
+  // user.phone 派生自 session.phone（同样的数字），normalizePhone 的长度守卫不会误伤；
+  // 兜底回 session.phone，保证 canonical 永不为空串。
+  const canonical = normalizePhone(user.phone || session.phone) || session.phone;
   if (canonical && canonical !== session.phone) {
     throw sessionError(403, REASON_PHONE_SESSION_MISMATCH, "请求手机号与会话不一致");
   }
 
-  // 请求体手机号仅做一致性比对，不作身份
+  // 请求体手机号仅做一致性比对，不作身份。
+  // 这里刻意用裸 digit-stripping（不走带长度守卫的 normalizePhone）：
+  // 「长度越界」应当被当成**不一致**（403），而不是被守卫吞成空串后放行。
   const asked = body && (body.phone != null ? body.phone : "");
   if (asked != null && String(asked).trim() !== "") {
-    const askedDigits = normalizePhone(asked);
+    const askedDigits = String(asked).replace(/\D/g, "");
     if (askedDigits && askedDigits !== canonical) {
       throw sessionError(403, REASON_PHONE_SESSION_MISMATCH, "请求手机号与会话不一致");
     }

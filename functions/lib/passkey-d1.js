@@ -2,9 +2,16 @@
  * Passkey 的 D1 权威存储访问层。
  * 只用 D1（pickD1Binding）。KV 不承载 passkey 权威状态。
  * challenge 只存 SHA-256；token 只存 SHA-256；credential_id/public_key 明文。
+ *
+ * user_key 的形态契约（uk: HMAC 盲化）：
+ *   - **写入点**：调用方必须传 canonical（= uk:{HMAC}）。本层**不做形态派生**
+ *     （没有 env），形态归一只在有 env 的调用方做一次 ⇒ 同一 ceremony 内天然同值传递。
+ *   - **查询点**：入参是形态候选数组（uk: / phone: 两形），本层过滤空串后拼 IN (?, ?)。
+ *     空数组 ⇒ 短路（`IN ()` 是 SQL 语法错误）。既有索引 user_key 是前导列 ⇒ 仍走索引 seek。
  */
 
 import { pickD1Binding } from "./cloudflare-bindings.js";
+import { queryUserKeys } from "./passkey-userkey.js";
 
 export function pickD1(env) {
   const d1 = pickD1Binding(env);
@@ -13,6 +20,23 @@ export function pickD1(env) {
 
 function notNull(v) {
   return v == null ? null : v;
+}
+
+/**
+ * user_key 的形态候选（uk: 与 phone: 两形）。
+ * 显式过滤空串（空串会匹配 `user_key = ''` 的行）。
+ * 空数组 ⇒ 调用方必须短路（`IN ()` 是 SQL 语法错误）。
+ *
+ * 注：本层**不做形态派生**（没有 env），候选集由有 env 的调用方用
+ * passkey-userkey.js 的 userKeyForms() 组装。
+ */
+function userKeyList(userKeys) {
+  return queryUserKeys(userKeys);
+}
+
+/** `IN (?, ?)` 的占位符串（长度 1 时退化为 `IN (?)`，SQLite 兼容）。 */
+function userKeyPlaceholders(keys) {
+  return keys.map(() => "?").join(", ");
 }
 
 /* ------------------------------------------------------------------ */
@@ -67,13 +91,18 @@ export async function consumeAuthGrant(d1, tokenHash) {
   return changes > 0;
 }
 
-/** revoke_at 软撤销（长期 session 用）。 */
-export async function revokeAuthGrant(d1, userKey) {
+/**
+ * revoke_at 软撤销（长期 session 用）。
+ * @param {string[]|string} userKeys user_key 形态候选（uk: / phone: 两形）
+ */
+export async function revokeAuthGrant(d1, userKeys) {
+  const keys = userKeyList(userKeys);
+  if (!keys.length) return 0;
   const res = await d1
     .prepare(
-      `UPDATE auth_sessions SET revoked_at = ? WHERE user_key = ? AND revoked_at IS NULL`
+      `UPDATE auth_sessions SET revoked_at = ? WHERE user_key IN (${userKeyPlaceholders(keys)}) AND revoked_at IS NULL`
     )
-    .bind(Date.now(), userKey)
+    .bind(Date.now(), ...keys)
     .run();
   const changes = res && res.meta ? Number(res.meta.changes) || 0 : 0;
   return changes;
@@ -284,17 +313,23 @@ export async function consumeAndInsertCredential(d1, ceremonyId, cred) {
   };
 }
 
-export async function findUserActiveCredentials(d1, userKey) {
+/**
+ * 列出某用户的 active 凭据。
+ * @param {string[]|string} userKeys user_key 形态候选（uk: / phone: 两形）
+ */
+export async function findUserActiveCredentials(d1, userKeys) {
+  const keys = userKeyList(userKeys);
+  if (!keys.length) return [];
   const res = await d1
     .prepare(
       `SELECT credential_id, label, public_key_cose, algorithm, sign_count, transports,
               aaguid, backup_eligible, backed_up, user_verified, attestation_format,
               credential_device_type, rp_id, origin, created_at, last_used_at
        FROM passkey_credentials
-       WHERE user_key = ? AND status = 'active'
+       WHERE user_key IN (${userKeyPlaceholders(keys)}) AND status = 'active'
        ORDER BY id ASC`
     )
-    .bind(userKey)
+    .bind(...keys)
     .all();
   return (res && res.results) || [];
 }
@@ -313,24 +348,36 @@ export async function findActiveCredentialById(d1, credentialId) {
   return notNull(res);
 }
 
-export async function countActiveCredentials(d1, userKey) {
+/**
+ * 统计某用户的 active 凭据数。
+ * @param {string[]|string} userKeys user_key 形态候选（uk: / phone: 两形）
+ */
+export async function countActiveCredentials(d1, userKeys) {
+  const keys = userKeyList(userKeys);
+  if (!keys.length) return 0;
   const row = await d1
     .prepare(
       `SELECT COUNT(*) AS c FROM passkey_credentials
-       WHERE user_key = ? AND status = 'active'`
+       WHERE user_key IN (${userKeyPlaceholders(keys)}) AND status = 'active'`
     )
-    .bind(userKey)
+    .bind(...keys)
     .first();
   return row ? Number(row.c) || 0 : 0;
 }
 
-export async function revokeCredential(d1, userKey, credentialId) {
+/**
+ * 软撤销一把凭据（保留审计）。
+ * @param {string[]|string} userKeys user_key 形态候选（uk: / phone: 两形）
+ */
+export async function revokeCredential(d1, userKeys, credentialId) {
+  const keys = userKeyList(userKeys);
+  if (!keys.length) return false;
   const res = await d1
     .prepare(
       `UPDATE passkey_credentials SET status = 'revoked', revoked_at = ?
-       WHERE credential_id = ? AND user_key = ? AND status = 'active'`
+       WHERE credential_id = ? AND user_key IN (${userKeyPlaceholders(keys)}) AND status = 'active'`
     )
-    .bind(Date.now(), credentialId, userKey)
+    .bind(Date.now(), credentialId, ...keys)
     .run();
   const changes = res && res.meta ? Number(res.meta.changes) || 0 : 0;
   return changes > 0;

@@ -39,6 +39,10 @@ import {
   parseAuthDataFlags,
   extractAuthDataFromAttestationObject,
 } from "../../../lib/passkey-crypto.js";
+import {
+  canonicalUserKey,
+  notConfiguredResponse,
+} from "../../../lib/passkey-userkey.js";
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -72,7 +76,9 @@ export async function onRequest(context) {
     const row = await getChallenge(d1, ceremonyId);
     if (!row) return reject("no_challenge", 404);
     if (Date.now() > Number(row.expires_at)) return reject("expired");
-    if (String(row.user_key) !== identity.userKey) return reject("user_mismatch");
+    // 归属守卫：**双形包含判定**（uk: 与 phone: 两种形态都算本人）。
+    // 严格等值会在盲化后误杀：challenge 存 uk:、identity 是 legacy（或反之）都会失配。
+    if (identity.userKeyForms.indexOf(String(row.user_key)) < 0) return reject("user_mismatch");
 
     // --- clientDataJSON 校验 ---
     let clientData;
@@ -170,8 +176,17 @@ export async function onRequest(context) {
       ? credential.response.transports.filter((t) => typeof t === "string")
       : [];
 
+    // 写入侧归一：passkey_credentials.user_key 一律存 canonical（uk:{HMAC}）。
+    // 缺 HMAC_SECRET ⇒ fail-closed（500 + server_not_configured），绝不回落写明文。
+    let storedUserKey;
+    try {
+      storedUserKey = await canonicalUserKey(env, identity.userKey);
+    } catch (e) {
+      return notConfiguredResponse(env, "passkey/register/verify", e);
+    }
+
     const result = await consumeAndInsertCredential(d1, ceremonyId, {
-      userKey: identity.userKey,
+      userKey: storedUserKey,
       userUuid: identity.userUuid || "",
       credentialId,
       publicKeyCose: base64UrlFromBytes(publicKeyBytes),

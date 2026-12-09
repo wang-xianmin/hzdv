@@ -42,9 +42,15 @@ import {
 } from "../../../lib/passkey-crypto.js";
 import { rateLimit, clientBucketId } from "../../../lib/passkey-rate.js";
 import { pickKvBinding } from "../../../lib/kv-binding.js";
-import { kvUserStatusGate, readKvUser } from "../../../lib/kv-secure.js";
+import { kvUserStatusGate, readKvUserByStorageKey } from "../../../lib/kv-secure.js";
 import { roleOf } from "../../../lib/auth-roles.js";
 import { issueSiteAuthToken, buildClearMfaCookie } from "../../../lib/auth-token.js";
+import {
+  canonicalUserKey,
+  logicalKeyFromRow,
+  phoneFromLogicalKey,
+  notConfiguredResponse,
+} from "../../../lib/passkey-userkey.js";
 
 /** 未知 credentialId 与签名失败共用的同一模糊响应（防枚举）。 */
 function authFail(status, env, stage) {
@@ -163,7 +169,11 @@ export async function onRequest(context) {
     let gateRow = null;
     if (kv) {
       try {
-        gateRow = await readKvUser(kv, env, String(cred.user_key));
+        // 双格式自适应：storage 形态（uk:）与 legacy 形态（phone:）都能读。
+        // 用 readKvUser 会踩雷：readKvUser 第一行 assertPhoneKey 对 uk: 串**同步 throw**
+        // （发生在双读兜底之前）⇒ 被下面的 catch 吞掉 ⇒ gateRow=null ⇒ 门禁永远 fail-closed
+        // ⇒ 本机通行密钥登录全断（一律「账号未激活」）。
+        gateRow = await readKvUserByStorageKey(kv, env, String(cred.user_key));
       } catch (e) {
         console.error("[authn/verify] gate readKvUser failed:", e && e.message);
       }
@@ -185,6 +195,15 @@ export async function onRequest(context) {
     const sessionTokenHash = await sha256Hex(sessionToken);
     const ttlMs = sessionTtlMs(env);
 
+    // 写入侧归一：auth_sessions.user_key 一律存 canonical（uk:{HMAC}）。
+    // 缺 HMAC_SECRET ⇒ fail-closed（500 + server_not_configured），绝不回落写明文。
+    let storedUserKey;
+    try {
+      storedUserKey = await canonicalUserKey(env, String(cred.user_key));
+    } catch (e) {
+      return notConfiguredResponse(env, "passkey/authenticate/verify", e);
+    }
+
     const result = await loginAtomic(d1, {
       ceremonyId,
       credentialId,
@@ -192,7 +211,7 @@ export async function onRequest(context) {
       newSignCount: newCounter,
       backedUp: flags.bs,
       userVerified: flags.uv,
-      userKey: String(cred.user_key),
+      userKey: storedUserKey,
       userUuid: cred.user_uuid ? String(cred.user_uuid) : "",
       sessionTokenHash,
       sessionTtlMs: ttlMs,
@@ -212,27 +231,32 @@ export async function onRequest(context) {
     let storedUsername = "";
     let storedEmail = "";
     let typeMeta = {};
+    /**
+     * body 出口的 userKey：**永远**投影 logical 形态（phone:<digits>）。
+     * 盲化后 cred.user_key 可能是 storage 形态（uk:{HMAC}）⇒ 绝不过透
+     * （客户端 applyDesktopLogin 会把它当手机号剥前缀 ⇒ 顶栏显示乱码 hash）。
+     * 取不到 ⇒ 空串（客户端已有「已登录」兜底）。
+     */
+    let logicalKey = "";
     try {
       const kv = pickKvBinding(env);
-      const userKey = String(cred.user_key);
-      const phoneMatch = /^phone:(\d{6,20})$/.exec(userKey);
-      const phone = phoneMatch ? phoneMatch[1] : "";
-      if (kv && phone) {
-        const row = await readKvUser(kv, env, "phone:" + phone);
-        if (row && row.value) {
-          const role = roleOf(row);
-          typeMask = role.typeMask;
-          typeMeta = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
-          storedUsername = row.value.name != null ? String(row.value.name) : "";
-          storedEmail = row.value.email != null ? String(row.value.email) : "";
-          const issued = await issueSiteAuthToken(env, phone, {
-            tv: Number(row.value.tv || 0),
-            isSuper: !!role.isSuper,
-          });
-          cookies.push(issued.cookie);
-          // 半程凭证 600s 内不被消费：单通道登录成功后清掉，避免旧半程被跨会话复用
-          cookies.push(buildClearMfaCookie());
-        }
+      // 复用门禁那一次 KV 读（同一用户、同一记录），不额外读 KV。
+      const row = gateRow || (kv ? await readKvUserByStorageKey(kv, env, String(cred.user_key)) : null);
+      logicalKey = logicalKeyFromRow(row);
+      const phone = phoneFromLogicalKey(logicalKey);
+      if (row && row.value && phone) {
+        const role = roleOf(row);
+        typeMask = role.typeMask;
+        typeMeta = row.metadata && typeof row.metadata === "object" ? row.metadata : {};
+        storedUsername = row.value.name != null ? String(row.value.name) : "";
+        storedEmail = row.value.email != null ? String(row.value.email) : "";
+        const issued = await issueSiteAuthToken(env, phone, {
+          tv: Number(row.value.tv || 0),
+          isSuper: !!role.isSuper,
+        });
+        cookies.push(issued.cookie);
+        // 半程凭证 600s 内不被消费：单通道登录成功后清掉，避免旧半程被跨会话复用
+        cookies.push(buildClearMfaCookie());
       }
     } catch (authErr) {
       console.error("[authn/verify] issue site auth token failed:", authErr.message);
@@ -244,7 +268,7 @@ export async function onRequest(context) {
       sessionToken, // 明文只此一次返回
       expiresAt: result.expiresAt,
       user: {
-        userKey: String(cred.user_key),
+        userKey: logicalKey,
         userUuid: cred.user_uuid ? String(cred.user_uuid) : "",
         stored_username: storedUsername,
         stored_email: storedEmail,

@@ -26,6 +26,13 @@ import {
   consumeAuthGrant,
 } from "./passkey-d1.js";
 import { hmacEnabled } from "./kv-secure.js";
+import { pickKvBinding } from "./kv-binding.js";
+import {
+  canonicalUserKey,
+  userKeyForms,
+  logicalOf,
+  storageOf,
+} from "./passkey-userkey.js";
 import { requireAuth } from "./auth-token.js";
 
 export const REAUTH_PREFIX = "pkrt.";
@@ -47,9 +54,13 @@ function parseCookieHeader(header) {
 
 /**
  * 签发 reauth 票据。票据体签名 + D1 记录 nonce（一次性）。
+ *
+ * userKey 归一：写入 auth_sessions 前一律 canonical（= uk:{HMAC}）。
+ * 缺 HMAC_SECRET ⇒ canonicalUserKey 抛（fail-closed，禁回落写明文）。
  */
 export async function issueReauthTicket(env, d1, { userKey, userUuid, mfaLevel = 1 }) {
   if (!hmacEnabled(env)) throw new Error("HMAC_SECRET missing for reauth");
+  const storedUserKey = await canonicalUserKey(env, userKey);
   const iat = Date.now();
   const exp = iat + reauthTtlMs(env);
   const nonce = randomBase64Url(16);
@@ -63,7 +74,7 @@ export async function issueReauthTicket(env, d1, { userKey, userUuid, mfaLevel =
 
   await insertAuthGrant(d1, {
     tokenHash,
-    userKey,
+    userKey: storedUserKey,
     userUuid: userUuid || "",
     authMethod: "reauth",
     mfaLevel,
@@ -128,13 +139,18 @@ export async function consumeReauthTicket(env, d1, token) {
   return consumeAuthGrant(d1, tokenHash);
 }
 
-/** 签发长期会话。返回明文 token（只给返回给浏览器），DB 存 SHA-256。 */
-export async function createAuthSession(d1, { userKey, userUuid, mfaLevel = 1, ttlMs = 7 * 86400000 }) {
+/**
+ * 签发长期会话。返回明文 token（只给返回给浏览器），DB 存 SHA-256。
+ *
+ * userKey 归一：写入 auth_sessions 前一律 canonical（= uk:{HMAC}）。
+ */
+export async function createAuthSession(env, d1, { userKey, userUuid, mfaLevel = 1, ttlMs = 7 * 86400000 }) {
+  const storedUserKey = await canonicalUserKey(env, userKey);
   const token = randomBase64Url(32);
   const tokenHash = await sha256Hex(token);
   const { expiresAt } = await insertAuthGrant(d1, {
     tokenHash,
-    userKey,
+    userKey: storedUserKey,
     userUuid: userUuid || "",
     authMethod: "session",
     mfaLevel,
@@ -185,6 +201,37 @@ async function resolveSiteTokenIdentity(env, request) {
 }
 
 /**
+ * 身份形态归一（uk: HMAC 盲化的核心口径，D2=A）。
+ *
+ * resolveIdentity 的四个来源给出的 userKey 形态**天然不一致**：
+ *   - verifyAuthSession / verifyReauthTicket / verifyEmailReauthCode ⇒ row.user_key 原样
+ *     （storage 形态 uk:… 或 legacy 形态 phone:…）
+ *   - resolveSiteTokenIdentity ⇒ "phone:" + auth.phone（legacy，明文出生地）
+ * 今天不炸只因**所有源今天恰好都是 phone:**；盲化后必须归一。
+ *
+ * 归一后 identity 多带两个字段（下游只读，不破坏既有调用方）：
+ *   - userKeyForms: 所有可能落在 D1 里的等价形态（uk: / phone: 两形，去空串去重）
+ *     ⇒ 查询点拼 IN (?, ?)、严格等值守卫改包含判定，都直接拿它
+ *   - logicalKey:   phone:<digits> ⇒ 对外 body 出口 / 掩码 / userHandle fallback
+ *
+ * @param {any} env
+ * @param {Object|null} identity
+ */
+async function normalizeIdentityUserKey(env, identity) {
+  if (!identity) return identity;
+  const kv = pickKvBinding(env);
+  const forms = await userKeyForms(env, kv, identity.userKey);
+  const storage = storageOf(forms);
+  const logical = logicalOf(forms);
+  identity.userKeyForms = forms;
+  identity.logicalKey = logical;
+  // canonical = 优先 storage；storage 派生不出来（缺 HMAC_SECRET）时回落 legacy。
+  // 注意：**回落只发生在读取侧**；写入侧另有 canonicalUserKey() 的 fail-closed。
+  identity.userKey = storage || logical || String(identity.userKey || "");
+  return identity;
+}
+
+/**
  * 从请求解析身份。优先级：Cookie → Authorization → body 字段。
  * 支持重票据（pkrt.）与会话 token；都没有时兜底桥接站点 auth-token。
  * 返回 identity 或 null。
@@ -222,10 +269,10 @@ export async function resolveIdentity(env, d1, request, body, options) {
     try {
       if (tok.indexOf(REAUTH_PREFIX) === 0) {
         const id = await verifyReauthTicket(env, d1, tok);
-        if (id) return id;
+        if (id) return await normalizeIdentityUserKey(env, id);
       } else {
         const id = await verifyAuthSession(d1, tok);
-        if (id) return id;
+        if (id) return await normalizeIdentityUserKey(env, id);
       }
     } catch (err) {
       // 单个候选抛错（坏 Cookie / 损坏票据 / D1 抖动 / 票据签发失败）不能整段失败：
@@ -238,7 +285,9 @@ export async function resolveIdentity(env, d1, request, body, options) {
   // 因此对敏感操作（撤销）可显式关闭。
   const opts = options || {};
   if (opts.allowSiteToken === false) return null;
-  return await resolveSiteTokenIdentity(env, request);
+  const site = await resolveSiteTokenIdentity(env, request);
+  if (!site) return null;
+  return await normalizeIdentityUserKey(env, site);
 }
 
 /* ------------------------------------------------------------------ */
@@ -270,13 +319,14 @@ async function emailCodeTokenHash(email, code) {
  * 发出方需通过邮件发送给用户。结果（code）只存 SHA-256。
  */
 export async function issueEmailReauthCode(env, d1, { userKey, userUuid, email, ttlMs = 300000 }) {
+  const storedUserKey = await canonicalUserKey(env, userKey);
   const code = String(Math.floor(100000 + Math.random() * 900000));
   const emailNorm = normalizeEmail(email);
   // 重新签发前清理旧码（同一邮箱只保留一个有效码）
   await consumeAuthGrant(d1, await emailCodeTokenHash(emailNorm, code));
   await insertAuthGrant(d1, {
     tokenHash: await emailCodeTokenHash(emailNorm, code),
-    userKey,
+    userKey: storedUserKey,
     userUuid: userUuid || "",
     authMethod: "email_code",
     mfaLevel: 1,

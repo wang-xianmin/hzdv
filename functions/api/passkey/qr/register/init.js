@@ -22,6 +22,10 @@ import {
   qrTtlMs,
   cleanupExpiredQrSessions,
 } from "../../../../lib/passkey-qr.js";
+import {
+  canonicalUserKey,
+  notConfiguredResponse,
+} from "../../../../lib/passkey-userkey.js";
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -52,13 +56,23 @@ export async function onRequest(context) {
   if (!identity.userKey) return unauthorized();
 
   const sessionId = crypto.randomUUID();
+  /**
+   * 写入侧归一：passkey_qr_sessions.user_key 一律存 canonical（uk:{HMAC}）。
+   * 缺 HMAC_SECRET ⇒ fail-closed（500 + server_not_configured），绝不回落写明文。
+   */
+  let storedUserKey;
+  try {
+    storedUserKey = await canonicalUserKey(env, identity.userKey);
+  } catch (e) {
+    return notConfiguredResponse(env, "passkey/qr/register/init", e);
+  }
   try {
     await cleanupExpiredQrSessions(d1);
     const row = await insertQrRegisterSession(d1, {
       sessionId,
       rpId: rpId(env),
       origin,
-      userKey: identity.userKey,
+      userKey: storedUserKey,
       userUuid: identity.userUuid || "",
       ttlMs: qrTtlMs(env),
     });

@@ -12,6 +12,11 @@ import { jsonResponse, methodNotAllowed, disabled, notConfigured, fail } from ".
 import { rateLimit } from "../../../../lib/passkey-rate.js";
 import { findQrRegisterSession, isQrSessionId } from "../../../../lib/passkey-qr.js";
 import { randomBase64Url, sha256Hex } from "../../../../lib/passkey-crypto.js";
+import { pickKvBinding } from "../../../../lib/kv-binding.js";
+import {
+  userKeyForms,
+  logicalOf,
+} from "../../../../lib/passkey-userkey.js";
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -41,14 +46,22 @@ export async function onRequest(context) {
     const userUuid = String(row.user_uuid || "");
     if (!userKey) return fail(403);
 
-    const existing = await findUserActiveCredentials(d1, userKey);
+    /**
+     * 形态归一：会话里的 user_key 可能是 storage 形态（uk:）或 legacy 形态（phone:）。
+     * 查询用**双形**（两形都要查）；userHandle 用 logical 形态（稳定句柄，不随盲化漂移）。
+     */
+    const kv = pickKvBinding(env);
+    const forms = await userKeyForms(env, kv, userKey);
+    const existing = await findUserActiveCredentials(d1, forms);
     const excludeCredentials = existing
       .filter((c) => c && c.credential_id)
       .map((c) => ({ type: "public-key", id: c.credential_id }));
 
     const challenge = randomBase64Url(32);
     const challengeHash = await sha256Hex(challenge);
-    const userHandle = new TextEncoder().encode(userUuid ? userUuid : "u:" + userKey);
+    const userHandle = new TextEncoder().encode(
+      userUuid ? userUuid : "u:" + (logicalOf(forms) || userKey)
+    );
 
     const opts = await generateRegistrationOptions({
       rpName: rpName(env),

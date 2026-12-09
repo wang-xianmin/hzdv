@@ -27,7 +27,8 @@ export async function onRequest(context) {
   if (!identity) return unauthorized();
 
   try {
-    const rows = await findUserActiveCredentials(d1, identity.userKey);
+    // 查询用**双形**（uk: 与 phone:）⇒ 存量 legacy 凭据行照样能列出。
+    const rows = await findUserActiveCredentials(d1, identity.userKeyForms);
     const credentials = rows.map((c) => ({
       id: c.credential_id,
       name: c.label || "",

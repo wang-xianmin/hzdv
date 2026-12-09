@@ -26,6 +26,11 @@ import { randomBase64Url, sha256Hex } from "../../../lib/passkey-crypto.js";
 import { rateLimit, clientBucketId } from "../../../lib/passkey-rate.js";
 import { pickKvBinding } from "../../../lib/kv-binding.js";
 import { kvUserStatusGate, readKvUser } from "../../../lib/kv-secure.js";
+import {
+  canonicalUserKey,
+  userKeyForms,
+  notConfiguredResponse,
+} from "../../../lib/passkey-userkey.js";
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -97,15 +102,25 @@ export async function onRequest(context) {
       }
     }
 
+    /**
+     * 形态归一（uk: HMAC 盲化）：
+     *   - 查询用**双形**（uk: 与 phone:）⇒ 存量 legacy 凭据行照样能被查到；
+     *   - challenge 存 **canonical**（uk:）⇒ 写入侧唯一形态。
+     * 缺 HMAC_SECRET ⇒ 写点 fail-closed（500 + server_not_configured），绝不回落写明文。
+     */
+    const forms = await userKeyForms(env, kv, key);
     try {
-      const rows = await findUserActiveCredentials(d1, key);
+      const rows = await findUserActiveCredentials(d1, forms);
       allowCredentials = rows
         .filter((r) => r && r.credential_id)
         .map((r) => ({ type: "public-key", id: r.credential_id }));
-      userKeyForStore = key;
     } catch (e) {
       allowCredentials = [];
-      userKeyForStore = null;
+    }
+    try {
+      userKeyForStore = await canonicalUserKey(env, key);
+    } catch (e) {
+      return notConfiguredResponse(env, "passkey/authenticate/options", e);
     }
   }
 

@@ -145,7 +145,7 @@ async function run() {
   const env = makeEnv(kv);
   env.hzdvd1 = d1; // 内存 D1 绑定（会话/reauth 票据都落这里）
 
-  const { writeKvUser } = await import(path.resolve(ROOT, "functions/lib/kv-secure.js"));
+  const { writeKvUser, phoneToStorageKey } = await import(path.resolve(ROOT, "functions/lib/kv-secure.js"));
   const { issueAuthToken } = await import(path.resolve(ROOT, "functions/lib/auth-token.js"));
   const {
     resolveIdentity,
@@ -156,6 +156,13 @@ async function run() {
   const phone = "13800138000";
   const userKey = "phone:" + phone;
   const userUuid = "8e9b6c7f-1234-4567-89ab-0cdef0123456";
+  /**
+   * uk: HMAC 盲化（任务 0232fe9da899）：resolveIdentity 的四个来源统一归一，
+   * 归一后 identity.userKey = **canonical**（= uk:{HMAC}），logical 形态另放在
+   * identity.logicalKey，查询用的两形放在 identity.userKeyForms。
+   * 派生只认 kv-secure 的 phoneToStorageKey（禁本地复刻 HMAC）。
+   */
+  const storageKey = await phoneToStorageKey(env, userKey);
 
   await writeKvUser(kv, env, userKey, { uuid: userUuid, name: "tester", tv: 0 }, { status: 1 });
 
@@ -166,14 +173,19 @@ async function run() {
   // 1) auth-token 桥接（hz_auth Cookie）
   const { token: authToken } = await issueAuthToken(env, phone, { tv: 0 });
   const bridged = await resolveIdentity(env, d1, withCookie("hz_auth", authToken), {});
-  check("auth-token 桥接出 userKey", bridged && bridged.userKey === userKey, bridged);
+  check("auth-token 桥接出 userKey（canonical=uk:）", bridged && bridged.userKey === storageKey, bridged);
+  check("auth-token 桥接出 logicalKey（phone:）", bridged && bridged.logicalKey === userKey, bridged);
+  check("auth-token 桥接出双形 userKeyForms",
+    bridged && Array.isArray(bridged.userKeyForms) &&
+    bridged.userKeyForms.indexOf(userKey) >= 0 && bridged.userKeyForms.indexOf(storageKey) >= 0, bridged);
   check("auth-token 桥接出 userUuid", bridged && bridged.userUuid === userUuid, bridged);
   check("auth-token 桥接 kind=auth_token", bridged && bridged.kind === "auth_token", bridged);
 
   // 2) Bearer 形式的 auth-token 也能桥接
   const bearerReq = new Request(url, { headers: { authorization: "Bearer " + authToken } });
   const bridgedBearer = await resolveIdentity(env, d1, bearerReq, {});
-  check("Bearer auth-token 桥接成功", bridgedBearer && bridgedBearer.userKey === userKey, bridgedBearer);
+  check("Bearer auth-token 桥接成功", bridgedBearer && bridgedBearer.userKey === storageKey, bridgedBearer);
+  check("Bearer auth-token 桥接出 logicalKey", bridgedBearer && bridgedBearer.logicalKey === userKey, bridgedBearer);
 
   // 3) 敏感操作可显式关闭桥接
   const noBridge = await resolveIdentity(env, d1, withCookie("hz_auth", authToken), {}, { allowSiteToken: false });
@@ -194,7 +206,8 @@ async function run() {
   check("reauth 票据优先", reauthFirst && reauthFirst.kind === "reauth", reauthFirst);
 
   // 6) passkey 会话优先于 auth-token
-  const { token: sessionToken } = await createAuthSession(d1, { userKey, userUuid, mfaLevel: 1 });
+  // createAuthSession 写入侧一律 canonical（uk:）⇒ 需要 env 才能派生
+  const { token: sessionToken } = await createAuthSession(env, d1, { userKey, userUuid, mfaLevel: 1 });
   const sessionFirst = await resolveIdentity(
     env,
     d1,
@@ -221,7 +234,8 @@ async function run() {
       });
       const afterBad = await resolveIdentity(env, d1, req, {});
       check("坏 session 候选抛错 → 仍用站点 auth-token 兜底", afterBad && afterBad.kind === "auth_token", afterBad);
-      check("坏 session 候选抛错 → userKey 正确", afterBad && afterBad.userKey === userKey, afterBad);
+      check("坏 session 候选抛错 → userKey 正确", afterBad && afterBad.userKey === storageKey, afterBad);
+      check("坏 session 候选抛错 → logicalKey 正确", afterBad && afterBad.logicalKey === userKey, afterBad);
     } finally {
       THROW_ON_TOKEN_HASH = null;
     }

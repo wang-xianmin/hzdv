@@ -51,8 +51,10 @@ export async function onRequest(context) {
 
   try {
     const row = await findActiveCredentialById(d1, credentialId);
-    if (!row || String(row.user_key) !== identity.userKey) return fail(404);
-    const ok = await revokeCredential(d1, identity.userKey, credentialId);
+    // 归属守卫：**双形包含判定**（uk: 与 phone: 两种形态都算本人）。
+    // 严格等值会在盲化后误杀：凭据行存 uk:、identity 是 legacy（或反之）都会失配 ⇒ 404。
+    if (!row || identity.userKeyForms.indexOf(String(row.user_key)) < 0) return fail(404);
+    const ok = await revokeCredential(d1, identity.userKeyForms, credentialId);
     if (!ok) return fail(409);
     return jsonResponse({ ok: true });
   } catch (e) {

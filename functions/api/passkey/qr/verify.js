@@ -12,7 +12,11 @@ import { pickD1, findActiveCredentialById } from "../../../lib/passkey-d1.js";
 import { jsonResponse, methodNotAllowed, disabled, notConfigured, fail } from "../../../lib/passkey-resp.js";
 import { rateLimit } from "../../../lib/passkey-rate.js";
 import { pickKvBinding } from "../../../lib/kv-binding.js";
-import { kvUserStatusGate, readKvUser } from "../../../lib/kv-secure.js";
+import { kvUserStatusGate, readKvUserByStorageKey } from "../../../lib/kv-secure.js";
+import {
+  canonicalUserKey,
+  notConfiguredResponse,
+} from "../../../lib/passkey-userkey.js";
 import {
   findQrSession,
   completeQrSession,
@@ -134,7 +138,10 @@ export async function onRequest(context) {
     let gateRow = null;
     if (kv) {
       try {
-        gateRow = await readKvUser(kv, env, String(cred.user_key));
+        // 双格式自适应：storage 形态（uk:）与 legacy 形态（phone:）都能读。
+        // 用 readKvUser 会踩雷：readKvUser 第一行 assertPhoneKey 对 uk: 串**同步 throw**
+        // （发生在双读兜底之前）⇒ 被下面的 catch 吞掉 ⇒ gateRow=null ⇒ 门禁永远 fail-closed。
+        gateRow = await readKvUserByStorageKey(kv, env, String(cred.user_key));
       } catch (ge) {
         console.error("[passkey/qr/verify] gate readKvUser failed:", ge && ge.message);
       }
@@ -152,6 +159,15 @@ export async function onRequest(context) {
     }
 
     // --- 签发会话（明文一次性交接给桌面；hash 落 auth_sessions）---
+    // 写入侧归一：passkey_qr_sessions.user_key 与 auth_sessions.user_key 一律存
+    // canonical（uk:{HMAC}）。缺 HMAC_SECRET ⇒ fail-closed（500 + server_not_configured），
+    // 绝不回落写明文。
+    let storedUserKey;
+    try {
+      storedUserKey = await canonicalUserKey(env, String(cred.user_key));
+    } catch (e) {
+      return notConfiguredResponse(env, "passkey/qr/verify", e);
+    }
     const sessionToken = randomBase64Url(32);
     const sessionTokenHash = await sha256Hex(sessionToken);
     const result = await completeQrSession(d1, {
@@ -161,7 +177,7 @@ export async function onRequest(context) {
       newSignCount: newCounter,
       backedUp: flags.bs,
       userVerified: flags.uv,
-      userKey: String(cred.user_key),
+      userKey: storedUserKey,
       userUuid: cred.user_uuid ? String(cred.user_uuid) : "",
       sessionToken,
       sessionTokenHash,
