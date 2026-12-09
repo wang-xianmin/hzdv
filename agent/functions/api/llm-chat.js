@@ -835,6 +835,8 @@ function packChatResult(result, model, via, langInfo, extras) {
         (result && result.ok ? "上游返回空内容" : "调用失败"),
     model: modelMeta(model, via, langInfo),
     upstream: ok ? undefined : result && result.data,
+    // 新增可选字段（失败时才出现；成功时 undefined ⇒ 序列化被丢弃 ⇒ 旧客户端零感知）
+    upstreamError: ok ? undefined : result && result.upstreamError,
     ...(extras || {}),
   };
 }

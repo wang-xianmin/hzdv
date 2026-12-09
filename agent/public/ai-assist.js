@@ -2661,6 +2661,31 @@
             ? t("上游返回空内容或无法解析", "Empty or unreadable upstream reply")
             : t("请求失败（无详细错误）", "Request failed (no detail)");
         }
+        // 上游错误（host · HTTP status · kind · body 摘要）：
+        //   - 不受 wall 门槛约束（额度类 429 不是墙钟失败，也必须看得到）
+        //   - 仍受 wantPipelineTrace() 开关约束（D6=A）
+        //   - kind 只允许白名单值（防上游把任意串塞进 kind 造成注入）
+        //   - body 为空串时（timeout/network）不追加任何 body 片段，不伪造上游文本
+        var ue = j.upstreamError;
+        if (ue && wantPipelineTrace()) {
+          var ueKind = String(ue.kind || "");
+          var ueKindAllowed =
+            ueKind === "http" ||
+            ueKind === "business" ||
+            ueKind === "network" ||
+            ueKind === "timeout" ||
+            ueKind === "stream_frame";
+          var ueBody = ue.body ? String(ue.body).slice(0, 200) : "";
+          var ueText =
+            t("上游", "upstream") +
+            " " +
+            (ue.host || "?") +
+            " · HTTP " +
+            (Number(ue.status) || 0) +
+            (ueKindAllowed && ueKind ? " · " + ueKind : "") +
+            (ueBody ? " · " + ueBody : "");
+          note = (note ? note + "\n" : "") + t("上游错误：", "Upstream error: ") + ueText;
+        }
         var wall = isWallClockFail(pack) || !!j.wallClockFail;
         var userText = wall
           ? wallClockUserHint()
@@ -3364,7 +3389,7 @@
                 phone: reqBody.phone,
                 message: step.query || reqBody.message,
                 lang: reqBody.lang,
-                intent: intentObj || { tier: 2, web: true },
+                intent: intentObj, // 透传 null，禁止伪造 tier/web
                 forceWeb: true,
                 systemSettings: reqBody.systemSettings,
               }).then(function (webPack) {
@@ -3412,7 +3437,7 @@
                   lang: reqBody.lang,
                   ocr: reqBody.ocr,
                   systemSettings: reqBody.systemSettings,
-                  intent: intentObj || { tier: 1, web: !!webCtx },
+                  intent: intentObj, // 透传 null，禁止伪造 tier/web
                   webProvided: true,
                   webCtx: webCtx || "",
                   catalogItems: ctx.catalogItems || [],

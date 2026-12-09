@@ -27,6 +27,49 @@ export function normalizeOpenAiCompatBase(baseUrl) {
   return u;
 }
 
+/** upstreamError.kind 白名单（防上游把任意串塞进 kind 造成注入） */
+const UPSTREAM_ERROR_KINDS = [
+  "http",
+  "business",
+  "network",
+  "timeout",
+  "stream_frame",
+];
+
+/**
+ * 上游主机名：
+ *   - 代理链路（viaProxy）⇒ 取真实云端 upstreamBaseUrl 的 host（如 openrouter.ai）
+ *     （否则会把「云端额度耗尽」误标成 llm.hzdv.net，恰好毁掉可观测性目标）
+ *   - 直连链路 ⇒ 取实际请求 URL 的 host（如 intent.hzdv.net / llm.hzdv.net）
+ * URL 解析失败 ⇒ ""（不抛、不阻断）
+ */
+function upstreamErrorHost(url, viaProxy, upstreamBaseUrl) {
+  try {
+    if (viaProxy && upstreamBaseUrl) {
+      return new URL(normalizeBaseUrl(upstreamBaseUrl)).host || "";
+    }
+    return new URL(String(url || "")).host || "";
+  } catch (e) {
+    return "";
+  }
+}
+
+/**
+ * 构造 upstreamError（新增可选字段，只在失败分支出现）。
+ * M3 红线：body 的语义是「上游返回的原始体摘要」⇒ 超时/网络异常一律 ""，
+ * 禁止把本地文案（如「请求超时」）写进 body（上游从未返回过该串 ⇒ 制造新的溯源误导）。
+ * body 截断 ≤200 字符；只截响应体，绝不含请求头 / API Key。
+ */
+function buildUpstreamError({ host, status, body, kind } = {}) {
+  const k = String(kind);
+  return {
+    host: String(host || ""),
+    status: Number(status) || 0,
+    body: String(body == null ? "" : body).slice(0, 200),
+    kind: UPSTREAM_ERROR_KINDS.indexOf(k) >= 0 ? k : "http",
+  };
+}
+
 /**
  * 若配置了 LLM_PROXY_SERVICE_URL + LLM_PROXY_API_KEY，
  * 云端生成经 VPS 长超时转发（意图分类器仍直连 INTENT_*）。
@@ -199,6 +242,12 @@ export async function chatCompletions({
         data,
         latencyMs,
         error: err,
+        upstreamError: buildUpstreamError({
+          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+          status: res.status,
+          body: text.slice(0, 200),
+          kind: "http",
+        }),
       };
     }
     if (looksLikeBusinessError(data)) {
@@ -208,13 +257,32 @@ export async function chatCompletions({
         data,
         latencyMs,
         error: extractUpstreamError(data, res.status) || "上游业务错误",
+        upstreamError: buildUpstreamError({
+          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+          status: res.status,
+          body: JSON.stringify(data == null ? {} : data).slice(0, 200),
+          kind: "business",
+        }),
       };
     }
     return { ok: true, status: res.status, data, latencyMs };
   } catch (e) {
     const latencyMs = Date.now() - started;
-    const msg = e && e.name === "AbortError" ? "请求超时" : String((e && e.message) || e);
-    return { ok: false, status: 0, data: null, latencyMs, error: msg };
+    const isAbort = !!(e && e.name === "AbortError");
+    const msg = isAbort ? "请求超时" : String((e && e.message) || e);
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      latencyMs,
+      error: msg,
+      upstreamError: buildUpstreamError({
+        host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+        status: 0,
+        body: "",
+        kind: isAbort ? "timeout" : "network",
+      }),
+    };
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -343,6 +411,12 @@ export async function chatCompletionsStream({
         latencyMs: Date.now() - started,
         error: extractUpstreamError(data, res.status) || "HTTP " + res.status,
         viaProxy,
+        upstreamError: buildUpstreamError({
+          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+          status: res.status,
+          body: text.slice(0, 200),
+          kind: "http",
+        }),
       };
     }
 
@@ -442,6 +516,12 @@ export async function chatCompletionsStream({
         latencyMs: Date.now() - started,
         error: errorFrame.message || "HTTP " + errorFrame.status,
         viaProxy,
+        upstreamError: buildUpstreamError({
+          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+          status: errorFrame.status,
+          body: String(errorFrame.message || "").slice(0, 200),
+          kind: "stream_frame",
+        }),
       };
     }
 
@@ -454,8 +534,8 @@ export async function chatCompletionsStream({
       viaProxy,
     };
   } catch (e) {
-    const msg =
-      e && e.name === "AbortError" ? "请求超时" : String((e && e.message) || e);
+    const isAbort = !!(e && e.name === "AbortError");
+    const msg = isAbort ? "请求超时" : String((e && e.message) || e);
     return {
       ok: false,
       status: 0,
@@ -463,6 +543,12 @@ export async function chatCompletionsStream({
       latencyMs: Date.now() - started,
       error: msg,
       viaProxy,
+      upstreamError: buildUpstreamError({
+        host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+        status: 0,
+        body: "",
+        kind: isAbort ? "timeout" : "network",
+      }),
     };
   } finally {
     if (timer) clearTimeout(timer);

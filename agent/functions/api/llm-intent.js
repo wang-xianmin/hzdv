@@ -138,6 +138,20 @@ export async function onRequest(context) {
             "ms" +
             (intent.raw ? " · 原文「" + intent.raw + "」" : "")
       );
+      // 成功分支专属：下一步提示只在意图成功时出现（判据唯一：intent.tier）
+      notes.push(
+        intent.catalog
+          ? uiLang === "en"
+            ? "Step 1 intent done → next: site catalog / showcase"
+            : "① 意图完成 → 下一步：站内目录 / 主展区"
+          : intent.web
+            ? uiLang === "en"
+              ? "Step 1/3 intent done → next: web search"
+              : "① 意图完成 → 下一步：联网检索"
+            : uiLang === "en"
+              ? "Step 1/2 intent done → next: generate"
+              : "① 意图完成 → 下一步：生成回答"
+      );
     } else {
       notes.push(
         uiLang === "en"
@@ -156,20 +170,12 @@ export async function onRequest(context) {
             (intent.latencyMs || 0) +
             "ms"
       );
+      notes.push(
+        uiLang === "en"
+          ? "Intent unavailable → default route (classifier not used)"
+          : "① 意图不可用 → 走默认路径（未走分类器）"
+      );
     }
-    notes.push(
-      intent.catalog
-        ? uiLang === "en"
-          ? "Step 1 intent done → next: site catalog / showcase"
-          : "① 意图完成 → 下一步：站内目录 / 主展区"
-        : intent.web
-          ? uiLang === "en"
-            ? "Step 1/3 intent done → next: web search"
-            : "① 意图完成 → 下一步：联网检索"
-          : uiLang === "en"
-            ? "Step 1/2 intent done → next: generate"
-            : "① 意图完成 → 下一步：生成回答"
-    );
 
     return jsonResponse({
       success: true,
