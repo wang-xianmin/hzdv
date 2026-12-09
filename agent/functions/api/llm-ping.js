@@ -9,6 +9,7 @@
 
 import { assertOpsAccess, opsAuthErrorResponse } from "../lib/host.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
+import { effortBody } from "../lib/llm-effort.js";
 import { pickKvBinding, kvBindingHint } from "../lib/host.js";
 import {
   chatCompletions,
@@ -164,6 +165,9 @@ export async function onRequest(context) {
     temperature: 0,
     max_tokens: 64,
     timeoutMs: proxy ? 90000 : 45000,
+    // 行级 reasoning.effort：试通与正式调用同形（否则 UI 验证不了 effort 是否生效）
+    // builtin 路径的 target 无 effort ⇒ null ⇒ 请求体不出现 reasoning 键
+    extraBody: effortBody(target),
   });
 
   const reply = extractAssistantText(result.data);

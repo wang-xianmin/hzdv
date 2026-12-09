@@ -4,7 +4,10 @@
  * - order: 同梯队内越小越优先
  * - caps: text / vision / video / ocr
  * - apiKeyEnv: Pages 环境变量名（不存真实密钥）
+ * - effort: reasoning.effort（none/low/high/max，空 = 不传；见 lib/llm-effort.js）
  */
+
+import { normalizeEffort } from "./llm-effort.js";
 
 export const LLM_MODELS_KV_KEY = "hzdv:llm_models_v1";
 
@@ -207,6 +210,9 @@ export function normalizeModel(raw) {
     enabled: raw && raw.enabled === false ? false : true,
     caps: normalizeCaps(raw && raw.caps),
     notes: String((raw && raw.notes) || "").trim(),
+    // reasoning.effort：吃整行（raw.effort）；白名单外归 "" = 不传。
+    // 放末尾 ⇒ 既有十项的键序不变（KV payload diff 最小）。
+    effort: normalizeEffort(raw),
   };
 }
 

@@ -19,6 +19,7 @@ import {
   kvBindingHint,
 } from "../lib/host.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
+import { effortBody } from "../lib/llm-effort.js";
 import {
   readTier2Preference,
   rotateTier2Queue,
@@ -265,6 +266,8 @@ export async function onRequest(context) {
     temperature: 0.1,
     max_tokens: 280,
     timeoutMs: proxy ? 45000 : 20000,
+    // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
+    extraBody: effortBody(target),
   });
 
   const raw = extractAssistantText(result.data) || "";

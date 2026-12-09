@@ -334,6 +334,19 @@
           '<label class="ai-models-field">' +
           t("密钥环境变量", "API key env") +
           '<input class="ai-models-input" data-f="apiKeyEnv" placeholder="SILICONFLOW_API_KEY" /></label>' +
+          '<label class="ai-models-field">' +
+          t("推理档位（空 = 不传）", "Reasoning effort (empty = off)") +
+          '<select class="ai-models-input" data-f="effort">' +
+          '<option value="">' +
+          t("不传（用上游默认）", "Off (upstream default)") +
+          "</option>" +
+          '<option value="none">' +
+          t("none（关推理）", "none (no reasoning)") +
+          "</option>" +
+          '<option value="low">low</option>' +
+          '<option value="high">high</option>' +
+          '<option value="max">max</option>' +
+          "</select></label>" +
           '<div class="ai-models-caps">' +
           '<label><input type="checkbox" data-c="text" /> ' +
           t("文本", "Text") +
@@ -366,6 +379,7 @@
         card.querySelector('[data-f="modelId"]').value = m.modelId || "";
         card.querySelector('[data-f="baseUrl"]').value = m.baseUrl || "";
         card.querySelector('[data-f="apiKeyEnv"]').value = m.apiKeyEnv || "";
+        card.querySelector('[data-f="effort"]').value = m.effort || "";
         card.querySelector('[data-c="text"]').checked = !(m.caps && m.caps.text === false);
         card.querySelector('[data-c="vision"]').checked = !!(m.caps && m.caps.vision);
         card.querySelector('[data-c="video"]').checked = !!(m.caps && m.caps.video);
@@ -444,6 +458,8 @@
       baseUrl: baseUrl,
       apiKeyEnv: apiKeyEnv,
       enabled: card.querySelector('[data-c="enabled"]').checked,
+      // 总是带 effort 键：merge 语义下既能保留现值，也能显式清空（选回「不传」）
+      effort: card.querySelector('[data-f="effort"]').value,
       caps: {
         // 文本能力按卡片实际勾选回传（不再硬编码 true，避免把 caps.text=false 悄悄改回 true）
         text: card.querySelector('[data-c="text"]').checked,

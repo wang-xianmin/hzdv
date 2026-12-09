@@ -44,6 +44,7 @@ import {
   persistResult,
 } from "../lib/agent-persist.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
+import { effortBody } from "../lib/llm-effort.js";
 import {
   readTier2Preference,
   rotateTier2Queue,
@@ -585,6 +586,8 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
     temperature: hasWeb || hasCatalog ? 0.1 : 0.3,
     max_tokens: maxTokens,
     timeoutMs,
+    // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
+    extraBody: effortBody(target),
   });
   const reply = extractAssistantText(result.data) || "";
   if (result.ok && !String(reply).trim()) {
@@ -698,6 +701,8 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
     timeoutMs,
     onDelta,
     signal: opts && opts.signal,
+    // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
+    extraBody: effortBody(target),
   });
   const reply = String((result && result.text) || "").trim();
   if (result.ok && !reply) {

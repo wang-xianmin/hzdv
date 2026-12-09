@@ -262,6 +262,8 @@ export async function chatCompletionsStream({
   temperature = 0.2,
   max_tokens = 512,
   timeoutMs = 180000,
+  // 与 chatCompletions L106 对称：调用方注入的非协议字段（如 reasoning.effort）
+  extraBody = null,
   onDelta = null,
   signal = null,
   upstreamBaseUrl = null,
@@ -320,6 +322,8 @@ export async function chatCompletionsStream({
         temperature,
         max_tokens,
         stream: true,
+        // 展开放最后 ⇒ 语义与 chatCompletions L165 一致（extraBody 可覆盖既有键）
+        ...(extraBody || {}),
       }),
       signal: ctrl ? ctrl.signal : signal || undefined,
     });
