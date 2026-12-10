@@ -265,6 +265,30 @@ export async function chatCompletions({
         }),
       };
     }
+    // 上游 HTTP 200 但 body 带 error（OpenRouter 等把 provider 侧 JS 崩溃泄漏进响应体）：
+    //   {"error":{"message":"list is not iterable"}}
+    // looksLikeBusinessError（L129-136）只认 data.code ⇒ 无 code 字段时整条业务错分支落空，
+    //   直接落到下面的 { ok:true } ⇒ 空内容 + 无 upstreamError
+    //   ⇒ 客户端 classifyWallClock 拿不到结构化信息 ⇒ M1 裸 502 兜底判墙钟 ⇒ 用户恒看「一次生成超时」。
+    // 判据（两者缺一不可）：
+    //   ① data.error 存在 ⇒ 上游确实在报错
+    //   ② extractAssistantText(data) 为空 ⇒ 本次响应确实没有可用的助手内容
+    //      （② 即防误伤闸：上游同时回 error 字段与正常 choices 时，仍走成功分支）
+    if (data && data.error && !extractAssistantText(data)) {
+      return {
+        ok: false,
+        status: res.status,
+        data,
+        latencyMs,
+        error: extractUpstreamError(data, res.status) || "上游业务错误",
+        upstreamError: buildUpstreamError({
+          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+          status: res.status,
+          body: JSON.stringify(data == null ? {} : data).slice(0, 200),
+          kind: "business",
+        }),
+      };
+    }
     return { ok: true, status: res.status, data, latencyMs };
   } catch (e) {
     const latencyMs = Date.now() - started;
