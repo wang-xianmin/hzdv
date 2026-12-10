@@ -822,6 +822,20 @@ async function resolveWebContext(env, message, replyLang, opts) {
   };
 }
 
+/**
+ * 真实上游 host（与 openai-compat.js 的 upstreamErrorHost 同源）：
+ *   代理链路 upstreamBaseUrl = target.baseUrl；直连链路 baseUrl = target.baseUrl
+ *   => 两种链路的真实上游都是 target.baseUrl 的 host
+ * URL 解析失败 => ""（不抛、不阻断）
+ */
+function upstreamHostOf(target) {
+  try {
+    return new URL(String((target && target.baseUrl) || "")).host || "";
+  } catch (e) {
+    return "";
+  }
+}
+
 function packChatResult(result, model, via, langInfo, extras) {
   const ok = !!(result && result.ok && String(result.reply || "").trim());
   return {
@@ -2039,7 +2053,7 @@ export async function handleLlmChat(env, body, reqOpts) {
     });
   }
 
-  function hardTimeoutResult(ms) {
+  function hardTimeoutResult(ms, upstreamHost) {
     return new Promise(function (resolve) {
       setTimeout(function () {
         resolve({
@@ -2052,6 +2066,14 @@ export async function handleLlmChat(env, body, reqOpts) {
               ? "Hard timeout " + ms + "ms (avoid CF HTML 502)"
               : "生成硬超时 " + ms + "ms（避免 CF HTML 502）",
           reply: "",
+          // 合成路径（本地硬超时 => 上游未返回任何响应体）：
+          //   kind=timeout / status=0 / body=""（M3 红线：禁把本地文案写进 body）
+          upstreamError: {
+            host: String(upstreamHost || ""),
+            status: 0,
+            body: "",
+            kind: "timeout",
+          },
         });
       }, ms);
     });
@@ -2083,7 +2105,10 @@ export async function handleLlmChat(env, body, reqOpts) {
             callOpts
           );
     const result = phased
-      ? await Promise.race([modelPromise, hardTimeoutResult(hardMs)])
+      ? await Promise.race([
+          modelPromise,
+          hardTimeoutResult(hardMs, upstreamHostOf(target)),
+        ])
       : await modelPromise;
     notes.push(
       uiLang === "en"

@@ -323,6 +323,19 @@ export async function onRequest(context) {
         ? "Planner LLM error: " + (result.error || "error")
         : "规划模型错误：" + (result.error || "错误")
     );
+    // 结构化上游错误（与 llm-chat 同一形状）：host · HTTP status · kind · body
+    //   body 已是上游响应体摘要（<=200）；timeout/network 时上游未返回 => body 为空串
+    const ue = result.upstreamError;
+    if (ue) {
+      notes.push(
+        (uiLang === "en" ? "Upstream error: " : "上游错误：") +
+          (ue.host || "?") +
+          " · HTTP " +
+          (ue.status || 0) +
+          (ue.kind ? " · " + ue.kind : "") +
+          (ue.body ? " · " + String(ue.body).slice(0, 200) : "")
+      );
+    }
   }
 
   return jsonResponse({
@@ -333,6 +346,10 @@ export async function onRequest(context) {
     fallback,
     raw: raw ? String(raw).slice(0, 600) : "",
     latencyMs: result.latencyMs || 0,
+    // 新增可选键：规划阶段的上游状态 / 结构化错误
+    //   （upstreamError 成功时为 undefined => JSON 丢弃 => 旧客户端零感知）
+    upstreamStatus: result.status || 0,
+    upstreamError: result.ok ? undefined : result.upstreamError,
     model: {
       id: target.id || null,
       label: target.label,

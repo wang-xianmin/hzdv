@@ -688,7 +688,7 @@ console.log("T12 戳纪律");
     "20261008mem1",
     "T12: ai-assist.js 已变更 ⇒ 戳必须 bump（不得仍是 20261008mem1）"
   );
-  assert.equal(m[1], "20261209rc1", "T12: 戳必须为 20261209rc1");
+  assert.equal(m[1], "20261210rc2", "T12: 戳必须为 20261210rc2");
 }
 console.log("  ✅ T12");
 

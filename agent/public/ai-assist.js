@@ -2557,16 +2557,9 @@
           };
         }
         if (j && typeof j === "object") {
-          var err = String(j.error || "");
-          if (
-            !j.wallClockFail &&
-            (/Cloudflare|HTML 502|剩余时间不够|Stopped before Cloudflare|gateway timeout|硬超时|Hard timeout/i.test(
-              err
-            ) ||
-              status === 502 ||
-              status === 504 ||
-              status === 524)
-          ) {
+          // D5-A：裸 502 不再单独定性（/api/llm-chat 对任何生成失败都返回 502）
+          //   => 额度 429 / 上游 500 / 业务错不再被误标成「一次生成超时」
+          if (!j.wallClockFail && classifyWallClock(j, status)) {
             j.wallClockFail = true;
           }
         }
@@ -2574,18 +2567,54 @@
       });
     }
 
+    /**
+     * D5-A 墙钟判定（单一判据源；parseLlmResponse 与 isWallClockFail 共用）
+     *
+     * 优先级：
+     *   1) 显式 j.wallClockFail === true（服务端已定性，最高优先）
+     *   2) 错误文本墙钟模式（Cloudflare / HTML 502 / 硬超时 / gateway timeout …）
+     *   3) 结构化 upstreamError.kind ∈ {timeout, network}
+     *   4) M1 兜底：无任何结构化信息时，HTTP 502/504/524 仍判墙钟
+     *      （CF HTML 502 => 函数未执行 => 包里没有任何字段可依据）
+     *
+     * 关键修正：裸 HTTP 502 不再单独定性——
+     *   /api/llm-chat 对**任何**生成失败都返回 502 => 裸 502 会把额度 429 /
+     *   上游 500 / 业务错（如 list is not iterable）一律误标成墙钟 => 用户恒看「一次生成超时」。
+     */
+    function classifyWallClock(j, status) {
+      j = j || {};
+      if (j.wallClockFail) return true;
+      var err = String(j.error || "");
+      if (
+        /Cloudflare|HTML 502|剩余时间不够|Stopped before Cloudflare|gateway timeout|硬超时|Hard timeout/i.test(
+          err
+        )
+      ) {
+        return true;
+      }
+      var ue = j.upstreamError;
+      var ueKind = ue && typeof ue === "object" ? String(ue.kind || "") : "";
+      if (ueKind) return ueKind === "timeout" || ueKind === "network";
+      // 4) 无结构化信息 => 裸 502/504/524 兜底（M1）
+      var st = Number(status || 0);
+      return st === 502 || st === 504 || st === 524;
+    }
+
+    /** 是否带结构化上游信息（用于 M2：兜底强制赋值改条件化） */
+    function hasUpstreamStruct(j) {
+      var ue = j && j.upstreamError;
+      if (!ue || typeof ue !== "object") return false;
+      if (String(ue.kind || "")) return true;
+      if (String(ue.host || "")) return true;
+      return Number(ue.status) > 0;
+    }
+
     /** 是否触发失败恢复编排（502 / 软超时）；每轮对话最多自动恢复一次 */
     function isWallClockFail(pack) {
       if (!pack) return false;
       var j = pack.j || {};
       if (pack.ok && j.success && j.reply) return false;
-      if (j.wallClockFail) return true;
-      var st = pack.status || 0;
-      if (st === 502 || st === 504 || st === 524) return true;
-      var err = String(j.error || "");
-      return /Cloudflare|HTML 502|剩余时间不够|Stopped before Cloudflare|gateway timeout|硬超时|Hard timeout/i.test(
-        err
-      );
+      return classifyWallClock(j, pack.status);
     }
 
     /** 墙钟失败时给用户的可读提示（技术细节仍可进跟踪） */
@@ -3324,6 +3353,9 @@
                 j: {
                   success: false,
                   wallClockFail: true,
+                  // 透传规划阶段的上游错误（修好补丁 b 后才有值）
+                  upstreamStatus: pj && pj.upstreamStatus,
+                  upstreamError: pj && pj.upstreamError,
                   error:
                     (pj && pj.error) ||
                     failReason ||
@@ -3475,7 +3507,12 @@
                 if (!cj.wallClockFail && isWallClockFail(chatPack)) {
                   cj.wallClockFail = true;
                 }
-                if (!cj.wallClockFail) {
+                // M2：兜底强制赋值改条件化——
+                //   仅当「拿不到任何结构化上游信息」时才兜底判墙钟
+                //   （CF HTML 502 等：函数未执行 => 包里没有任何字段可依据）；
+                //   有 upstreamError 且 kind ∉ {timeout,network}（额度 429 / 上游 500 / 业务错）
+                //   => 不再伪装成「一次生成超时」，保留真实错误文案。
+                if (!cj.wallClockFail && !hasUpstreamStruct(cj)) {
                   cj.wallClockFail = true;
                   cj.error =
                     (cj.error || "") +
