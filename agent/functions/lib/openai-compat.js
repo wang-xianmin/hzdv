@@ -135,6 +135,149 @@ function looksLikeBusinessError(data) {
   return true;
 }
 
+/** 仅 message.content / choices[].text，不含 reasoning 字段 */
+function extractAssistantTextContentOnly(data) {
+  try {
+    const c = data && data.choices && data.choices[0] && data.choices[0].message;
+    if (!c) {
+      const t0 = data && data.choices && data.choices[0] && data.choices[0].text;
+      return t0 != null ? String(t0) : "";
+    }
+    if (typeof c.content === "string") return c.content;
+    if (Array.isArray(c.content)) {
+      return c.content
+        .map((p) => {
+          if (typeof p === "string") return p;
+          if (!p) return "";
+          if (typeof p.text === "string") return p.text;
+          if (typeof p.content === "string") return p.content;
+          return "";
+        })
+        .join("");
+    }
+    return c.content != null ? String(c.content) : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+/** particle 类：仅有 reasoning、无可见正文 */
+export function detectReasoningOnly(data) {
+  try {
+    const c = data && data.choices && data.choices[0] && data.choices[0].message;
+    if (!c || typeof c !== "object") return false;
+    if (String(extractAssistantTextContentOnly(data) || "").trim()) return false;
+    if (typeof c.reasoning_content === "string" && c.reasoning_content.trim()) {
+      return true;
+    }
+    if (typeof c.reasoning === "string" && c.reasoning.trim()) return true;
+    if (c.reasoning && typeof c.reasoning === "object") {
+      const s = stringifyErr(c.reasoning);
+      if (String(s || "").trim()) return true;
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** HTTP 200 + error / code 业务错且无正文（非流 + 流结束整包共用） */
+export function businessErrorFromHttp200Body(data) {
+  if (!data || typeof data !== "object") return null;
+  if (looksLikeBusinessError(data)) {
+    return {
+      error: extractUpstreamError(data, 200) || "上游业务错误",
+      body: JSON.stringify(data == null ? {} : data).slice(0, 200),
+    };
+  }
+  if (data.error && !extractAssistantTextContentOnly(data)) {
+    return {
+      error: extractUpstreamError(data, 200) || "上游业务错误",
+      body: JSON.stringify(data == null ? {} : data).slice(0, 200),
+    };
+  }
+  return null;
+}
+
+export function finalizeEmptyStreamOutcome(opts) {
+  const full = opts.full;
+  const sawReasoning = opts.sawReasoning;
+  const resStatus = opts.resStatus;
+  const buffer = opts.buffer;
+  const started = opts.started;
+  const url = opts.url;
+  const viaProxy = opts.viaProxy;
+  const upstreamBaseUrl = opts.upstreamBaseUrl;
+  const trimmed = String(full || "").trim();
+  if (trimmed) {
+    return {
+      ok: true,
+      status: resStatus,
+      text: trimmed,
+      latencyMs: Date.now() - started,
+      viaProxy,
+    };
+  }
+  if (sawReasoning) {
+    return {
+      ok: false,
+      status: resStatus,
+      text: "",
+      latencyMs: Date.now() - started,
+      error: "reasoning_only",
+      reasoningOnly: true,
+      skippableReason: "reasoning_only",
+      viaProxy,
+      upstreamError: buildUpstreamError({
+        host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+        status: resStatus,
+        body: "",
+        kind: "business",
+      }),
+    };
+  }
+  let data = null;
+  try {
+    const buf = String(buffer || "").trim();
+    if (buf) {
+      const lines = buf.split("\n").filter((l) => l.startsWith("data:"));
+      const lastLine = lines.length ? lines[lines.length - 1] : "";
+      if (lastLine) {
+        const payload = lastLine.slice(5).trim();
+        if (payload && payload !== "[DONE]") data = JSON.parse(payload);
+      }
+    }
+  } catch (e) {
+    data = null;
+  }
+  const be = data ? businessErrorFromHttp200Body(data) : null;
+  if (be) {
+    return {
+      ok: false,
+      status: resStatus,
+      text: "",
+      latencyMs: Date.now() - started,
+      error: be.error,
+      viaProxy,
+      upstreamError: buildUpstreamError({
+        host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+        status: resStatus,
+        body: be.body,
+        kind: "business",
+      }),
+    };
+  }
+  return {
+    ok: false,
+    status: resStatus,
+    text: "",
+    latencyMs: Date.now() - started,
+    error: "empty stream",
+    viaProxy,
+  };
+}
+
+
 /**
  * @returns {Promise<{ ok: boolean, status: number, data: any, latencyMs: number, error?: string }>}
  */
@@ -289,6 +432,23 @@ export async function chatCompletions({
         }),
       };
     }
+    if (detectReasoningOnly(data)) {
+      return {
+        ok: false,
+        status: res.status,
+        data,
+        latencyMs,
+        error: "reasoning_only",
+        reasoningOnly: true,
+        skippableReason: "reasoning_only",
+        upstreamError: buildUpstreamError({
+          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+          status: res.status,
+          body: "",
+          kind: "business",
+        }),
+      };
+    }
     return { ok: true, status: res.status, data, latencyMs };
   } catch (e) {
     const latencyMs = Date.now() - started;
@@ -331,9 +491,6 @@ export function extractAssistantText(data) {
           return "";
         })
         .join("");
-    }
-    if (c.content == null && typeof c.reasoning_content === "string") {
-      return c.reasoning_content;
     }
     return c.content != null ? String(c.content) : "";
   } catch (e) {
@@ -460,6 +617,41 @@ export async function chatCompletionsStream({
           viaProxy,
         };
       }
+      const be = businessErrorFromHttp200Body(data);
+      if (be) {
+        return {
+          ok: false,
+          status: res.status,
+          text: "",
+          latencyMs: Date.now() - started,
+          error: be.error,
+          viaProxy,
+          upstreamError: buildUpstreamError({
+            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+            status: res.status,
+            body: be.body,
+            kind: "business",
+          }),
+        };
+      }
+      if (detectReasoningOnly(data)) {
+        return {
+          ok: false,
+          status: res.status,
+          text: "",
+          latencyMs: Date.now() - started,
+          error: "reasoning_only",
+          reasoningOnly: true,
+          skippableReason: "reasoning_only",
+          viaProxy,
+          upstreamError: buildUpstreamError({
+            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+            status: res.status,
+            body: "",
+            kind: "business",
+          }),
+        };
+      }
       const full = extractAssistantText(data).trim();
       if (onDelta && full) onDelta(full, full);
       return {
@@ -476,6 +668,7 @@ export async function chatCompletionsStream({
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
     let full = "";
+    let sawReasoning = false;
     let done = false;
     let errorFrame = null;
 
@@ -525,6 +718,13 @@ export async function chatCompletionsStream({
           obj.choices[0] &&
           obj.choices[0].delta &&
           obj.choices[0].delta.content;
+        const rd =
+          obj &&
+          obj.choices &&
+          obj.choices[0] &&
+          obj.choices[0].delta &&
+          (obj.choices[0].delta.reasoning_content || obj.choices[0].delta.reasoning);
+        if (rd && String(rd).trim()) sawReasoning = true;
         if (delta == null || delta === "") continue;
         const piece = String(delta);
         full += piece;
@@ -549,14 +749,16 @@ export async function chatCompletionsStream({
       };
     }
 
-    return {
-      ok: !!String(full).trim(),
-      status: res.status,
-      text: String(full).trim(),
-      latencyMs: Date.now() - started,
-      error: String(full).trim() ? undefined : "empty stream",
+    return finalizeEmptyStreamOutcome({
+      full,
+      sawReasoning,
+      resStatus: res.status,
+      buffer,
+      started,
+      url,
       viaProxy,
-    };
+      upstreamBaseUrl,
+    });
   } catch (e) {
     const isAbort = !!(e && e.name === "AbortError");
     const msg = isAbort ? "请求超时" : String((e && e.message) || e);

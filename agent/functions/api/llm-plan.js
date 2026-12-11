@@ -25,8 +25,17 @@ import {
   rotateTier2Queue,
   noteQuotaFailure,
   isQuotaError,
+  isModelUnavailable,
+  noteUnavailableFailure,
   collectTier2Identities,
 } from "../lib/tier2-preference.js";
+import {
+  isPlanRetryUnavailableEnabled,
+  isRecoverUseAutoEnabled,
+  failureClassFromResult,
+  appendUpstreamNote,
+  warnUpstream,
+} from "../lib/llm-failure.js";
 import {
   chatCompletions,
   extractAssistantText,
@@ -226,8 +235,8 @@ export async function onRequest(context) {
     }
   }
 
-  const target = cands[0];
-  const apiKey = resolveApiKey(env, target.apiKeyEnv);
+  let target = cands[0];
+  const apiKey0 = resolveApiKey(env, target.apiKeyEnv);
   const systemSettings = body.systemSettings || body.system_settings || {};
   const country = clientCountryFromRequest(request);
   const routeDecision = resolveRouteDecision(systemSettings, env, { country });
@@ -236,13 +245,13 @@ export async function onRequest(context) {
 
   const sys =
     uiLang === "en"
-      ? "You are a recovery planner. A prior LLM generate timed out. Split the user task into at most 4 short steps. Output JSON only: {\"steps\":[{\"op\":\"websearch\",\"query\":\"...\"},{\"op\":\"generate\",\"focus\":\"...\"}]}. op must be websearch or generate. CRITICAL: if web material is already available (Has web material already: yes), you MUST NOT include any websearch step — only generate. No markdown, no explanation."
-      : "你是失败恢复规划器。先前一次 LLM 生成因超时失败。请把用户任务拆成最多 4 个短步骤。只输出 JSON：{\"steps\":[{\"op\":\"websearch\",\"query\":\"...\"},{\"op\":\"generate\",\"focus\":\"...\"}]}。op 只能是 websearch 或 generate。硬性规则：若已有联网材料（「是否已有联网材料：是」），禁止再输出任何 websearch，只能 generate。不要 markdown，不要解释。";
+      ? "You are a recovery planner. A prior LLM generate failed (see fail reason below; not necessarily timeout). Split the user task into at most 4 short steps. Output JSON only: {\"steps\":[{\"op\":\"websearch\",\"query\":\"...\"},{\"op\":\"generate\",\"focus\":\"...\"}]}. op must be websearch or generate. CRITICAL: if web material is already available (Has web material already: yes), you MUST NOT include any websearch step — only generate. No markdown, no explanation."
+      : "你是失败恢复规划器。先前一次 LLM 生成失败（见下方失败原因，不一定是超时）。请把用户任务拆成最多 4 个短步骤。只输出 JSON：{\"steps\":[{\"op\":\"websearch\",\"query\":\"...\"},{\"op\":\"generate\",\"focus\":\"...\"}]}。op 只能是 websearch 或 generate。硬性规则：若已有联网材料（「是否已有联网材料：是」），禁止再输出任何 websearch，只能 generate。不要 markdown，不要解释。";
 
   const user =
     (uiLang === "en"
       ? "Fail reason: " +
-        (failReason || "gateway/timeout") +
+        (failReason || "gateway/unknown") +
         "\nHas web material already: " +
         (hasWebCtx ? "yes — DO NOT plan websearch" : "no") +
         "\nUser request:\n"
@@ -253,24 +262,77 @@ export async function onRequest(context) {
         "\n用户问题：\n") +
     message.slice(0, 1200);
 
-  const result = await chatCompletions({
-    baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
-    apiKey: proxy ? proxy.apiKey : apiKey,
-    upstreamBaseUrl: proxy ? target.baseUrl : null,
-    upstreamApiKey: proxy ? apiKey : null,
-    model: target.modelId,
-    messages: [
-      { role: "system", content: sys },
-      { role: "user", content: user },
-    ],
-    temperature: 0.1,
-    max_tokens: 280,
-    timeoutMs: proxy ? 45000 : 20000,
-    // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
-    extraBody: effortBody(target),
-  });
+  const planUnavail = { noted: false, enabled: true };
+  const planSkipped = new Set();
+  let result = null;
+  let raw = "";
+  const planMax = isPlanRetryUnavailableEnabled(env)
+    ? Math.min(2, cands.length)
+    : 1;
+  const planTimeoutMs = proxy ? 28000 : 12000;
+  notes.push(
+    uiLang === "en"
+      ? "Plan retry budget: max " +
+        planMax +
+        " call(s), " +
+        planTimeoutMs +
+        "ms each (cap " +
+        planMax * planTimeoutMs +
+        "ms)"
+      : "规划重试预算：最多 " +
+        planMax +
+        " 次，单次 " +
+        planTimeoutMs +
+        "ms（总上限 " +
+        planMax * planTimeoutMs +
+        "ms）"
+  );
+  for (let pi = 0; pi < planMax; pi++) {
+    const cand = cands[pi];
+    if (!cand) break;
+    const mid = String(cand.modelId || "").trim();
+    if (mid && planSkipped.has(mid)) continue;
+    target = cand;
+    const apiKey = resolveApiKey(env, target.apiKeyEnv);
+    result = await chatCompletions({
+      baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
+      apiKey: proxy ? proxy.apiKey : apiKey,
+      upstreamBaseUrl: proxy ? target.baseUrl : null,
+      upstreamApiKey: proxy ? apiKey : null,
+      model: target.modelId,
+      messages: [
+        { role: "system", content: sys },
+        { role: "user", content: user },
+      ],
+      temperature: 0.1,
+      max_tokens: 280,
+      timeoutMs: planTimeoutMs,
+      extraBody: effortBody(target),
+    });
+    raw = extractAssistantText(result.data) || "";
+    if (result.ok && raw.trim()) break;
+    if (isQuotaError(result)) {
+      await noteQuotaFailure(env, kv, target, candsOriginal, quotaState);
+    } else if (
+      isPlanRetryUnavailableEnabled(env) &&
+      isModelUnavailable(result)
+    ) {
+      await noteUnavailableFailure(env, kv, target, candsOriginal, planUnavail);
+      if (mid) planSkipped.add(mid);
+      notes.push(
+        uiLang === "en"
+          ? "Planner: model unavailable (404) → try next"
+          : "规划：模型不可用(404) → 换下一候选"
+      );
+      continue;
+    }
+    break;
+  }
+  if (!result) {
+    result = { ok: false, status: 0, error: "plan_no_result", data: null };
+  }
 
-  const raw = extractAssistantText(result.data) || "";
+
   let parsed = normalizeSteps(extractJsonObject(raw), hasWebCtx);
   let steps = parsed.steps;
   let fallback = false;
@@ -313,11 +375,18 @@ export async function onRequest(context) {
       uiLang === "en" ? "Plan via VPS llm-proxy" : "规划经 VPS llm-proxy"
     );
   }
+  notes.push(
+    uiLang === "en"
+      ? "Plan upstream HTTP " + (Number(result.status) || 0) + (result.ok ? "" : " (failed)")
+      : "规划上游 HTTP " + (Number(result.status) || 0) + (result.ok ? "" : "（失败）")
+  );
+  if (!result.ok) appendUpstreamNote(notes, result, uiLang);
+
+  const uePlan = result.upstreamError;
+  if (uePlan && uePlan.kind) {
+    warnUpstream(uePlan.kind, result.status, target.modelId, uePlan.body, body.phone);
+  }
   if (!result.ok) {
-    // 额度类失败 ⇒ 拨动 tier2 指针（llm-plan 只调一次模型，指针作用是「换一个首选」）
-    if (isQuotaError(result)) {
-      await noteQuotaFailure(env, kv, target, candsOriginal, quotaState);
-    }
     notes.push(
       uiLang === "en"
         ? "Planner LLM error: " + (result.error || "error")
@@ -350,6 +419,8 @@ export async function onRequest(context) {
     //   （upstreamError 成功时为 undefined => JSON 丢弃 => 旧客户端零感知）
     upstreamStatus: result.status || 0,
     upstreamError: result.ok ? undefined : result.upstreamError,
+    failureClass: failureClassFromResult(result) || (result.ok ? "ok" : "upstream_http"),
+    recoverUseAuto: isRecoverUseAutoEnabled(env, systemSettings),
     model: {
       id: target.id || null,
       label: target.label,

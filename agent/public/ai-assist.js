@@ -2557,11 +2557,10 @@
           };
         }
         if (j && typeof j === "object") {
-          // D5-A：裸 502 不再单独定性（/api/llm-chat 对任何生成失败都返回 502）
-          //   => 额度 429 / 上游 500 / 业务错不再被误标成「一次生成超时」
           if (!j.wallClockFail && classifyWallClock(j, status)) {
             j.wallClockFail = true;
           }
+          if (j.failureClass === "wall_clock") j.wallClockFail = true;
         }
         return { ok: r.ok, status: status, j: j || {} };
       });
@@ -2584,6 +2583,8 @@
     function classifyWallClock(j, status) {
       j = j || {};
       if (j.wallClockFail) return true;
+      var fc = String(j.failureClass || "");
+      if (fc && fc !== "wall_clock") return false;
       var err = String(j.error || "");
       if (
         /Cloudflare|HTML 502|剩余时间不够|Stopped before Cloudflare|gateway timeout|硬超时|Hard timeout/i.test(
@@ -2594,8 +2595,11 @@
       }
       var ue = j.upstreamError;
       var ueKind = ue && typeof ue === "object" ? String(ue.kind || "") : "";
+      if (ueKind === "http" || ueKind === "business" || ueKind === "stream_frame") {
+        return false;
+      }
       if (ueKind) return ueKind === "timeout" || ueKind === "network";
-      // 4) 无结构化信息 => 裸 502/504/524 兜底（M1）
+      if (hasUpstreamStruct(j)) return false;
       var st = Number(status || 0);
       return st === 502 || st === 504 || st === 524;
     }
@@ -2705,7 +2709,9 @@
             ueKind === "timeout" ||
             ueKind === "stream_frame";
           var ueBody = ue.body ? String(ue.body).slice(0, 200) : "";
+          var fc = j.failureClass ? String(j.failureClass) : "";
           var ueText =
+            (fc ? "【" + fc + "】 " : "") +
             t("上游", "upstream") +
             " " +
             (ue.host || "?") +
@@ -3292,11 +3298,18 @@
       var failReason = ctx.failReason || "";
       var failStatus = ctx.failStatus || 0;
 
+      var recoverWall =
+        ctx.failClass === "wall_clock" || /timeout|超时/i.test(failReason);
       setThinkingBusy(4, {
-        verbose: t(
-          "检测到超时，正在尝试自动拆步；若仍失败，请把问题拆成更小的几问…",
-          "Timeout detected — trying auto split; if it still fails, please ask smaller questions…"
-        ),
+        verbose: recoverWall
+          ? t(
+              "检测到超时，正在尝试自动拆步；若仍失败，请把问题拆成更小的几问…",
+              "Timeout detected — trying auto split; if it still fails, please ask smaller questions…"
+            )
+          : t(
+              "调用失败，正在尝试自动拆步…",
+              "Generate failed — trying auto split…"
+            ),
         badge: pipeTag + " · 恢复",
       });
 
@@ -3340,6 +3353,14 @@
               "⟳ Recovery orchestration (once per turn)"
             )
           );
+          if (want && want !== "auto") {
+            allNotes.push(
+              t(
+                "恢复：原选 " + want + " 不可用，生成改用 auto",
+                "Recovery: pinned " + want + " unavailable — generate uses auto"
+              )
+            );
+          }
           if (wantPipelineTrace()) {
             messages[thinkingIdx].modelNote = formatPipelineNote({
               notes: allNotes,
@@ -3461,11 +3482,30 @@
                   t("【本步焦点】", "[Step focus] ") +
                   step.focus;
               }
+              var recoverAuto =
+                pj.recoverUseAuto !== false &&
+                !(
+                  reqBody.systemSettings &&
+                  (reqBody.systemSettings.llmRecoverUseAuto === false ||
+                    reqBody.systemSettings.llmRecoverUseAuto === 0)
+                );
+              var recoveryModelId = recoverAuto ? "auto" : want;
+              if (!recoverAuto && want && want !== "auto") {
+                allNotes.push(
+                  t(
+                    "恢复：LLM_RECOVER_USE_AUTO 已关，生成沿用原选 " + want,
+                    "Recovery: LLM_RECOVER_USE_AUTO off — generate stays on " +
+                      want
+                  )
+                );
+              }
               return postLlmChatStream(
                 {
                   phone: reqBody.phone,
                   message: chatMsg,
-                  modelId: want,
+                  modelId: recoveryModelId,
+                  recoveryGenerate: true,
+                  fallbackModelId: want,
                   lang: reqBody.lang,
                   ocr: reqBody.ocr,
                   systemSettings: reqBody.systemSettings,
@@ -3474,7 +3514,7 @@
                   webCtx: webCtx || "",
                   catalogItems: ctx.catalogItems || [],
                   history: reqBody.history,
-                  // R8：恢复重试沿用同一会话 / 同一条消息（幂等，不新建用户行）
+                  // R8：恢复重试沿用同一会话 / 同一条 message（幂等，不新建用户行）
                   conversation_id: reqBody.conversation_id,
                   message_id: reqBody.message_id,
                   attachments: reqBody.attachments,

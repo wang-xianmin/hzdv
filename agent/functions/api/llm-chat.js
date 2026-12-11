@@ -53,9 +53,23 @@ import {
   collectTier2Identities,
 } from "../lib/tier2-preference.js";
 import {
+  failureClassFromResult,
+  buildGenerateAttempt,
+  shouldContinueAfterGenerateFailure,
+  filterQueueBySkipped,
+  afterGenerateAttemptSideEffects,
+  appendUpstreamNote,
+  warnUpstream,
+  pinnedModelFailNote,
+  reasoningOnlyUserError,
+  isChatFallbackUnavailableEnabled,
+  isRecoverUseAutoEnabled,
+} from "../lib/llm-failure.js";
+import {
   chatCompletions,
   chatCompletionsStream,
   extractAssistantText,
+  detectReasoningOnly,
   resolveApiKey,
 } from "../lib/openai-compat.js";
 import { detectTextLang, normalizeUiLang } from "../lib/tier1.js";
@@ -589,8 +603,30 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
     // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
     extraBody: effortBody(target),
   });
+  if (result.reasoningOnly || result.skippableReason === "reasoning_only") {
+    return {
+      ...result,
+      ok: false,
+      reply: "",
+      error: reasoningOnlyUserError((opts && opts.uiLang) || "zh"),
+      usedVision: wantVision,
+      viaProxy: !!proxy,
+    };
+  }
   const reply = extractAssistantText(result.data) || "";
   if (result.ok && !String(reply).trim()) {
+    if (detectReasoningOnly(result.data)) {
+      return {
+        ...result,
+        ok: false,
+        reply: "",
+        error: reasoningOnlyUserError((opts && opts.uiLang) || "zh"),
+        reasoningOnly: true,
+        skippableReason: "reasoning_only",
+        usedVision: wantVision,
+        viaProxy: !!proxy,
+      };
+    }
     const keyHint = target.apiKeyEnv || "(未配置 apiKeyEnv)";
     const host = String(target.baseUrl || "").replace(/^https?:\/\//, "").split("/")[0] || "(无 baseUrl)";
     return {
@@ -704,6 +740,16 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
     // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
     extraBody: effortBody(target),
   });
+  if (result && (result.reasoningOnly || result.skippableReason === "reasoning_only")) {
+    return {
+      ...result,
+      ok: false,
+      reply: "",
+      error: reasoningOnlyUserError((opts && opts.uiLang) || "zh"),
+      usedVision: wantVision,
+      viaProxy: !!proxy,
+    };
+  }
   const reply = String((result && result.text) || "").trim();
   if (result.ok && !reply) {
     return {
@@ -836,6 +882,116 @@ function upstreamHostOf(target) {
   }
 }
 
+function targetMatchesPinnedT1(target, pinnedT1) {
+  if (!pinnedT1 || !target) return false;
+  const a = String(pinnedT1.id || "").trim();
+  const b = String(target.id || "").trim();
+  if (a && b && a === b) return true;
+  const am = String(pinnedT1.modelId || "").trim();
+  const bm = String(target.modelId || "").trim();
+  return !!(am && bm && am === bm);
+}
+
+function manualTier2FallbackQueue(env, models, wantId, skippedModelIds) {
+  const hit = (models || []).find((m) => m && m.id === wantId);
+  if (!hit || Number(hit.tier) !== 2) return null;
+  if (!isChatFallbackUnavailableEnabled(env, {})) return null;
+  const tier2 = registryCandidates(env, models, [2]);
+  const out = [];
+  const wantMid = String(hit.modelId || "").trim();
+  const rest = [];
+  for (const m of tier2) {
+    const mid = String(m.modelId || "").trim();
+    if (mid && skippedModelIds && skippedModelIds.has(mid)) continue;
+    if (mid === wantMid) continue;
+    rest.push(m);
+  }
+  const ordered = [hit].concat(rest);
+  for (const m of ordered) {
+    const mid = String(m.modelId || "").trim();
+    if (mid && skippedModelIds && skippedModelIds.has(mid)) continue;
+    out.push({ target: m, via: "manual→tier2" });
+  }
+  return out.length > 1 ? out : null;
+}
+
+/**
+ * SSE / 非流共用：单次失败后的 attempt、notes、指针、是否继续队列。
+ */
+async function handleGenerateAttemptFailure(ctx) {
+  const result = ctx.result;
+  const target = ctx.target;
+  const via = ctx.via;
+  const attempt = buildGenerateAttempt(target, via, result);
+  if (result.ok && !result.error && !attempt.ok) {
+    attempt.error =
+      result.reasoningOnly || result.skippableReason === "reasoning_only"
+        ? reasoningOnlyUserError(ctx.uiLang)
+        : "上游返回空内容";
+  }
+  ctx.attempts.push(attempt);
+
+  const ue = result.upstreamError;
+  if (ue && ue.kind) {
+    warnUpstream(
+      ue.kind,
+      result.status,
+      target && target.modelId,
+      ue.body,
+      ctx.phone
+    );
+  }
+
+  await afterGenerateAttemptSideEffects(
+    ctx.env,
+    ctx.kv,
+    target,
+    ctx.queueOriginal,
+    ctx.quotaState,
+    ctx.unavailState,
+    result
+  );
+
+  if (ctx.pinnedT1Fail) {
+    ctx.notes.push(
+      pinnedModelFailNote(
+        ctx.uiLang,
+        target && (target.label || target.modelId),
+        attempt.error || result.error
+      )
+    );
+  } else {
+    ctx.notes.push(failNote(attempt, ctx.uiLang));
+  }
+  appendUpstreamNote(ctx.notes, result, ctx.uiLang);
+
+  const cont = shouldContinueAfterGenerateFailure(
+    Object.assign({}, result, {
+      _targetModelId: target && target.modelId,
+    }),
+    ctx.skippedModelIds,
+    ctx.env,
+    ctx.systemSettings
+  );
+  if (cont) {
+    const skipNote =
+      result.reasoningOnly || result.skippableReason === "reasoning_only"
+        ? ctx.uiLang === "en"
+          ? "Reasoning-only → skip model " + (target.modelId || "")
+          : "仅思考内容 → 跳过模型 " + (target.modelId || "")
+        : ctx.uiLang === "en"
+          ? "Model unavailable (404) → skip " + (target.modelId || "")
+          : "模型不可用(404) → 跳过 " + (target.modelId || "");
+    ctx.notes.push(skipNote);
+    if (ctx.api && ctx.api.send) ctx.api.send("note", { text: skipNote });
+  }
+  return {
+    attempt,
+    continueQueue: cont,
+    lastFail: { result, target, via },
+  };
+}
+
 function packChatResult(result, model, via, langInfo, extras) {
   const ok = !!(result && result.ok && String(result.reply || "").trim());
   return {
@@ -851,6 +1007,7 @@ function packChatResult(result, model, via, langInfo, extras) {
     upstream: ok ? undefined : result && result.data,
     // 新增可选字段（失败时才出现；成功时 undefined ⇒ 序列化被丢弃 ⇒ 旧客户端零感知）
     upstreamError: ok ? undefined : result && result.upstreamError,
+    failureClass: ok ? undefined : failureClassFromResult(result),
     ...(extras || {}),
   };
 }
@@ -1040,10 +1197,14 @@ async function streamAutoGenerate(env, ctx) {
     });
 
     let lastFail = null;
+    const skippedModelIds = new Set();
+    const unavailState = { noted: false, enabled: true };
     for (const item of queue) {
       if (!item || !item.target) continue;
       if (api.signal && api.signal.aborted) break;
       const target = item.target;
+      const midSkip = String(target.modelId || "").trim();
+      if (midSkip && skippedModelIds.has(midSkip)) continue;
       const via = item.via || "auto";
       const tCall = Date.now();
       api.send("note", {
@@ -1134,14 +1295,25 @@ async function streamAutoGenerate(env, ctx) {
         api.send("done", bodyOut);
         return;
       }
-      if (result.ok && !result.error) attempt.error = "上游返回空内容";
-      // 额度类失败 ⇒ 拨动 tier2 指针（每请求 ≤1 put；只动 tier2 段）
-      if (isQuotaError(result)) {
-        await noteQuotaFailure(env, ctx.kv, target, ctx.queueOriginal || queue, ctx.quotaState);
-      }
-      notes.push(failNote(attempt, ctx.uiLang));
-      api.send("note", { text: failNote(attempt, ctx.uiLang) });
-      lastFail = { result, target, via };
+      const failOut = await handleGenerateAttemptFailure({
+        result,
+        target,
+        via,
+        attempts,
+        notes,
+        env,
+        kv: ctx.kv,
+        queueOriginal: ctx.queueOriginal || queue,
+        quotaState: ctx.quotaState,
+        unavailState,
+        skippedModelIds,
+        systemSettings: ctx.systemSettings || {},
+        uiLang: ctx.uiLang,
+        api,
+        phone: ctx.phone || "",
+        pinnedT1Fail: false,
+      });
+      lastFail = failOut.lastFail;
     }
 
     // 模型全失败：有联网材料则列表直出
@@ -1286,7 +1458,18 @@ export async function handleLlmChat(env, body, reqOpts) {
   const history = normalizeChatHistory(
     body.history || body.messages || body.chatHistory
   );
-  const wantId = String(body.modelId || body.model || "auto").trim() || "auto";
+  let wantId = String(body.modelId || body.model || "auto").trim() || "auto";
+  const systemSettingsEarly =
+    body.systemSettings || body.system_settings || {};
+  if (
+    body.recoveryGenerate === true &&
+    wantId === "auto" &&
+    !isRecoverUseAutoEnabled(env, systemSettingsEarly) &&
+    body.fallbackModelId
+  ) {
+    const fb = String(body.fallbackModelId || "").trim();
+    if (fb && fb !== "auto") wantId = fb;
+  }
   const ocrLimits = resolveOcrLimits(body.systemSettings || body.system_settings);
   let ocr = normalizeOcrContext(body.ocr, ocrLimits);
 
@@ -1374,6 +1557,11 @@ export async function handleLlmChat(env, body, reqOpts) {
 
   if (wantId !== "auto" && !pinnedT1) {
     const hit = (models || []).find((m) => m.id === wantId);
+    const manualSkipped = new Set();
+    const manualQueue =
+      Number(hit && hit.tier) === 2
+        ? manualTier2FallbackQueue(env, models, wantId, manualSkipped)
+        : null;
     const useVision = !!(ocr.needsVision && ocr.visionImages && ocr.visionImages.length);
     const forceWeb = body.webSearch === true || body.forceWeb === true;
     const web = await resolveWebContext(env, message, replyLang, {
@@ -1390,6 +1578,40 @@ export async function handleLlmChat(env, body, reqOpts) {
           ? "③ Generate via SSE stream (Agents-style wall-clock)"
           : "③ 生成走 SSE 流式（借鉴 Agents：连接保活破墙钟）"
       );
+      if (manualQueue && manualQueue.length > 1) {
+        notes.push(
+          uiLang === "en"
+            ? "Manual tier2 fallback queue (" + manualQueue.length + " candidates)"
+            : "手选 tier2 回落队列（" + manualQueue.length + " 个候选）"
+        );
+        return streamAutoGenerate(env, {
+          queue: manualQueue,
+          queueOriginal: manualQueue,
+          quotaState: { noted: false, enabled: true },
+          message,
+          replyLang,
+          ocr,
+          useVision,
+          webCtx: web.webCtx || "",
+          callOpts: { systemSettings, country, catalogCtx, history },
+          langInfo,
+          notes,
+          uiLang,
+          kv,
+          systemSettings,
+          persistPlan,
+          persistInfo,
+          webMeta: web.used
+            ? {
+                query: web.pack && web.pack.query,
+                count: web.pack && web.pack.results ? web.pack.results.length : 0,
+                latencyMs: web.pack && web.pack.latencyMs,
+              }
+            : null,
+          structuredResults: null,
+          phone: body.phone || "",
+        });
+      }
       return streamManualGenerate(env, {
         hit,
         message,
@@ -1415,16 +1637,80 @@ export async function handleLlmChat(env, body, reqOpts) {
           : null,
       });
     }
-    const result = await callModel(
-      env,
-      hit,
-      message,
-      replyLang,
-      ocr,
-      useVision,
-      web.webCtx || "",
-      { systemSettings, country, catalogCtx, history }
-    );
+    let result;
+    let usedHit = hit;
+    let manualAttempts = null;
+    if (manualQueue && manualQueue.length > 1) {
+      notes.push(
+        uiLang === "en"
+          ? "Manual tier2 fallback queue (" + manualQueue.length + " candidates)"
+          : "手选 tier2 回落队列（" + manualQueue.length + " 个候选）"
+      );
+      const mSkipped = new Set();
+      const mUnavail = { noted: false, enabled: true };
+      manualAttempts = [];
+      let lastManualFail = null;
+      for (const item of manualQueue) {
+        const t = item.target;
+        const mid = String(t.modelId || "").trim();
+        if (mid && mSkipped.has(mid)) continue;
+        const r = await callModel(
+          env,
+          t,
+          message,
+          replyLang,
+          ocr,
+          useVision,
+          web.webCtx || "",
+          { systemSettings, country, catalogCtx, history, uiLang }
+        );
+        const okM = !!(r.ok && String(r.reply || "").trim());
+        if (okM) {
+          result = r;
+          usedHit = t;
+          manualAttempts.push(buildGenerateAttempt(t, item.via, r));
+          break;
+        }
+        const failOut = await handleGenerateAttemptFailure({
+          result: r,
+          target: t,
+          via: item.via,
+          attempts: manualAttempts,
+          notes,
+          env,
+          kv,
+          queueOriginal: manualQueue.map((x) => x.target),
+          quotaState: { noted: false, enabled: true },
+          unavailState: mUnavail,
+          skippedModelIds: mSkipped,
+          systemSettings,
+          uiLang,
+          api: null,
+          phone: body.phone || "",
+          pinnedT1Fail: false,
+        });
+        lastManualFail = failOut.lastFail;
+      }
+      if (!result) {
+        if (lastManualFail) {
+          result = lastManualFail.result;
+          usedHit = lastManualFail.target;
+        } else {
+          result = { ok: false, error: "manual tier2 failed", status: 0 };
+        }
+      }
+    } else {
+      result = await callModel(
+        env,
+        hit,
+        message,
+        replyLang,
+        ocr,
+        useVision,
+        web.webCtx || "",
+        { systemSettings, country, catalogCtx, history, uiLang }
+      );
+    }
     if (result.usedVision) {
       notes.push(
         uiLang === "en"
@@ -1437,8 +1723,9 @@ export async function handleLlmChat(env, body, reqOpts) {
       reply: (result && result.reply) || "",
       model_badge: (modelBadge && modelBadge.id) || hit.modelId || "",
     });
-    const bodyOut = packChatResult(result, hit, "manual", langInfo, {
+    const bodyOut = packChatResult(result, usedHit || hit, "manual", langInfo, {
       notes,
+      ...(manualAttempts && manualAttempts.length ? { attempts: manualAttempts } : {}),
       persist: persistResult(persistPlan, persistInfo),
       webSearch: web.used
         ? {
@@ -2050,6 +2337,8 @@ export async function handleLlmChat(env, body, reqOpts) {
       listModel,
       persistPlan,
       persistInfo,
+      systemSettings,
+      phone: body.phone || "",
     });
   }
 
@@ -2079,7 +2368,11 @@ export async function handleLlmChat(env, body, reqOpts) {
     });
   }
 
+  const skippedModelIds = new Set();
+  const unavailState = { noted: false, enabled: true };
   for (const { target, via } of queue.slice(0, maxAttempts)) {
+    const midSkip = String(target.modelId || "").trim();
+    if (midSkip && skippedModelIds.has(midSkip)) continue;
     const tCall = Date.now();
     const hardMs = phased
       ? proxy
@@ -2102,7 +2395,7 @@ export async function handleLlmChat(env, body, reqOpts) {
             ocr,
             useVision,
             webCtxForCall,
-            callOpts
+            Object.assign({}, callOpts, { uiLang })
           );
     const result = phased
       ? await Promise.race([
@@ -2123,17 +2416,10 @@ export async function handleLlmChat(env, body, reqOpts) {
           (Date.now() - tCall) +
           "ms"
     );
-    const attempt = {
-      label: target.label,
-      modelId: target.modelId,
-      preference: target.preference || via.replace("auto→", ""),
-      ok: !!(result.ok && String(result.reply || "").trim()),
-      error: result.error || null,
-      latencyMs: result.latencyMs,
-      usedVision: !!result.usedVision,
-    };
-    attempts.push(attempt);
-    if (attempt.ok) {
+    const attemptOk = !!(result.ok && String(result.reply || "").trim());
+    if (attemptOk) {
+      const attempt = buildGenerateAttempt(target, via, result);
+      attempts.push(attempt);
       if (result.usedVision) {
         notes.push(
           uiLang === "en"
@@ -2154,13 +2440,25 @@ export async function handleLlmChat(env, body, reqOpts) {
         })
       );
     }
-    if (result.ok && !result.error) attempt.error = "上游返回空内容";
-    // 额度类失败 ⇒ 拨动 tier2 指针（每请求 ≤1 put；后继按原序列算）
-    if (isQuotaError(result)) {
-      await noteQuotaFailure(env, kv, target, queueOriginal, quotaState);
-    }
-    notes.push(failNote(attempt, uiLang));
-    lastFail = { result, target, via };
+    const failOut = await handleGenerateAttemptFailure({
+      result,
+      target,
+      via,
+      attempts,
+      notes,
+      env,
+      kv,
+      queueOriginal,
+      quotaState,
+      unavailState,
+      skippedModelIds,
+      systemSettings,
+      uiLang,
+      api: null,
+      phone: body.phone || "",
+      pinnedT1Fail: targetMatchesPinnedT1(target, pinnedT1),
+    });
+    lastFail = failOut.lastFail;
   }
 
   if (lastFail) {
@@ -2187,6 +2485,7 @@ export async function handleLlmChat(env, body, reqOpts) {
   return jsonResponse(
     {
       success: false,
+      failureClass: "config",
       error:
         uiLang === "en"
           ? "No usable model for Auto. Enable models in the library and set their API key env vars."

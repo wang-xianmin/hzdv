@@ -207,6 +207,107 @@ export function isQuotaError(result) {
   return false;
 }
 
+
+const UNAVAILABLE_KV_ROT_COUNT_KEY = "hzdv:tier2_unavail_rot_v1";
+
+/** 仅 404 响应下的正文加固词（不作独立 status 判定） */
+const UNAVAILABLE_404_MARKERS = [
+  "model not found",
+  "does not exist",
+  "invalid model",
+  "no endpoints",
+  "model_not_found",
+];
+
+/**
+ * 模型不可用（仅 compat 上游结果；只吃 HTTP status===404）。
+ * 顺序：429 → 401/403 → 0/非有限 → status===200 否 → status===404 → 加固词
+ */
+export function isModelUnavailable(result) {
+  if (!result || typeof result !== "object") return false;
+  const status = Number(result.status);
+  if (status === 429) return false;
+  if (!Number.isFinite(status) || status === 0) return false;
+  if (status === 401 || status === 403) return false;
+  if (status === 200) return false;
+  if (status !== 404) return false;
+
+  const hay = collectHaystack(result).toLowerCase();
+  if (!hay) return true;
+  for (const marker of UNAVAILABLE_404_MARKERS) {
+    if (hay.indexOf(marker) >= 0) return true;
+  }
+  return true;
+}
+
+async function readUnavailRotCount(kv) {
+  try {
+    if (!kv || typeof kv.get !== "function") return 0;
+    const raw = await kv.get(UNAVAILABLE_KV_ROT_COUNT_KEY);
+    const n = parseInt(String(raw || "0"), 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+/**
+ * unavailable 后旋 tier2 指针（日切计数上限，默认 8；每请求 ≤1 put）。
+ * @param {object} reqState `{ noted, enabled, rotCap }`
+ */
+export async function noteUnavailableFailure(env, kv, failedTarget, queue, reqState) {
+  try {
+    if (reqState && reqState.enabled === false) return false;
+    if (reqState && reqState.noted) return false;
+    if (env && String(env.TIER2_UNAVAIL_PREF_OFF || "") === "1") return false;
+    if (env && String(env.TIER2_PREF_OFF || "") === "1") return false;
+    if (!kv || typeof kv.put !== "function") return false;
+    if (!failedTarget || typeof failedTarget !== "object") return false;
+    if (Number(failedTarget.tier) !== TIER) return false;
+
+    const rotCap = Math.max(
+      1,
+      Math.min(
+        32,
+        parseInt(String((env && env.TIER2_UNAVAIL_ROT_CAP) || "8"), 10) || 8
+      )
+    );
+    const cur = await readUnavailRotCount(kv);
+    if (cur >= rotCap) return false;
+
+    const failedId = String(failedTarget.modelId || "").trim();
+    if (!failedId) return false;
+
+    const seq = collectTier2Identities(queue);
+    if (!seq.length) return false;
+    const at = seq.indexOf(failedId);
+    if (at < 0) return false;
+    const nextId = seq[(at + 1) % seq.length];
+    if (!nextId || nextId === failedId) return false;
+
+    const value = JSON.stringify({
+      modelId: nextId,
+      ts: Date.now(),
+      reason: "unavail:" + failedId,
+    });
+
+    if (reqState) reqState.noted = true;
+    await kv.put(TIER2_PREF_KV_KEY, value, {
+      expirationTtl: ttlToUtcMidnight(),
+    });
+    await kv.put(UNAVAILABLE_KV_ROT_COUNT_KEY, String(cur + 1), {
+      expirationTtl: ttlToUtcMidnight(),
+    });
+    return true;
+  } catch (e) {
+    try {
+      console.warn("[tier2-pref] unavail put failed:", (e && e.message) || e);
+    } catch (e2) {
+      /* ignore */
+    }
+    return false;
+  }
+}
 /* -------------------------------------------------------------- 指针读写 */
 
 /**
