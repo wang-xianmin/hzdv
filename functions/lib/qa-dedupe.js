@@ -6,6 +6,128 @@ import { getEnterpriseQa, getQaGold, qaEmbeddingText } from "./agent-qa-d1.js";
 import { normalizeQuestion, notifyDevTeamOfNewQuestion, forgetQaCode } from "./wx-notify.js";
 import { COMPANY_REF_HINT_ZH, normalizeCompanyRefs } from "./company-profile.js";
 import { pickR2Binding } from "./cloudflare-bindings.js";
+import { pickKvBinding } from "./kv-binding.js";
+import { writeAdminAudit } from "./agent-chat-store.js";
+
+function d1Ok(rs, what) {
+  if (!rs || rs.success === false) {
+    throw new Error(`D1_${what}_failed:${String((rs && rs.error) || "unknown")}`);
+  }
+  return rs;
+}
+
+/** 审计 note：数组先 slice 再 stringify；超长时退化为仍可 JSON.parse 的摘要 */
+export function buildAuditNote(fields, maxLen = 480) {
+  const r2_failed = (fields.r2_failed || []).slice(0, 10);
+  const vector_errors = (fields.vector_errors || []).slice(0, 10);
+  const errors = (fields.errors || []).slice(0, 10);
+  let body = Object.assign({}, fields, { r2_failed, vector_errors, errors });
+  let s = JSON.stringify(body);
+  if (s.length <= maxLen) return s;
+  for (let n = 9; n >= 0; n--) {
+    body = Object.assign({}, fields, {
+      r2_failed: (fields.r2_failed || []).slice(0, n),
+      vector_errors: (fields.vector_errors || []).slice(0, n),
+      errors: (fields.errors || []).slice(0, n),
+    });
+    s = JSON.stringify(body);
+    if (s.length <= maxLen) return s;
+  }
+  const summary = {
+    truncated: true,
+    counts: {
+      r2_failed: (fields.r2_failed || []).length,
+      vector_errors: (fields.vector_errors || []).length,
+      errors: (fields.errors || []).length,
+    },
+  };
+  if (fields.gold_deleted != null) summary.gold_deleted = fields.gold_deleted;
+  if (fields.r2_deleted != null) summary.r2_deleted = fields.r2_deleted;
+  if (fields.ok != null) summary.ok = fields.ok;
+  if (fields.error) summary.error = String(fields.error).slice(0, 160);
+  s = JSON.stringify(summary);
+  if (s.length > maxLen) {
+    return JSON.stringify({
+      truncated: true,
+      counts: summary.counts,
+      gold_deleted: fields.gold_deleted,
+      r2_deleted: fields.r2_deleted,
+    });
+  }
+  return s;
+}
+
+/** list + delete R2 前缀下对象；失败项写入 failed，不静默 */
+async function purgeR2Prefix(r2, prefix) {
+  const deleted = [];
+  const failed = [];
+  if (!r2) {
+    failed.push({ key: prefix, error: "R2_NOT_CONFIGURED" });
+    return { deleted, failed };
+  }
+  let c = "";
+  for (let i = 0; i < 100; i++) {
+    const opts = { prefix, limit: 500 };
+    if (c) opts.cursor = c;
+    let page;
+    try {
+      page = await r2.list(opts);
+    } catch (e) {
+      failed.push({ key: prefix, error: String((e && e.message) || e) });
+      break;
+    }
+    for (const obj of (page && page.objects) || []) {
+      const key = String(obj.key || "");
+      if (!key) continue;
+      try {
+        await r2.delete(key);
+        deleted.push(key);
+      } catch (e) {
+        failed.push({ key, error: String((e && e.message) || e) });
+      }
+    }
+    if (!page || !page.truncated) break;
+    c = String(page.cursor || "");
+    if (!c) break;
+  }
+  return { deleted, failed };
+}
+
+/** 删除前解关联：published_gold_id / gold 激活态 / source_qa_id */
+async function disassociateQaBeforeDelete(d1, qa) {
+  const t = Date.now();
+  const qaId = String(qa.id);
+  d1Ok(
+    await d1
+      .prepare(
+        `UPDATE agent_enterprise_qa SET
+           published_gold_id = NULL,
+           review_status = CASE WHEN review_status = 'published' THEN 'pending' ELSE review_status END,
+           updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(t, qaId)
+      .run(),
+    "qa_disassociate"
+  );
+  const pgid = String(qa.published_gold_id || "");
+  if (pgid) {
+    d1Ok(
+      await d1
+        .prepare("UPDATE agent_qa_gold SET is_active = 0, updated_at = ? WHERE id = ?")
+        .bind(t, pgid)
+        .run(),
+      "gold_deactivate"
+    );
+  }
+  d1Ok(
+    await d1
+      .prepare("UPDATE agent_qa_gold SET source_qa_id = NULL, updated_at = ? WHERE source_qa_id = ?")
+      .bind(t, qaId)
+      .run(),
+    "gold_clear_source"
+  );
+}
 
 /** 单条消息附件上限（S5 同口径：agent-attachments.js ATTACH_MAX_PER_MESSAGE） */
 const ATTACH_MAX_PER_MESSAGE = 6;
@@ -317,6 +439,33 @@ export async function mergeQaInto(env, d1, keepId, dup) {
     }
   }
 
+  const kv = pickKvBinding(env);
+  const dupDelete = await deleteEnterpriseQaFully(env, d1, kv, dupId);
+  if (!dupDelete.deleted) {
+    return {
+      merged: false,
+      error: dupDelete.error || "merge_dup_delete_failed",
+      dup_delete: dupDelete,
+    };
+  }
+
+  const mergeAuditNote = buildAuditNote({
+    gold_deleted: dupDelete.gold_deleted,
+    r2_deleted: dupDelete.r2_deleted,
+    r2_failed: dupDelete.r2_failed,
+    vector_errors: dupDelete.vector_errors,
+    errors: dupDelete.errors,
+  });
+  await writeAdminAudit(d1, {
+    admin_phone: String((env && env.MAINTENANCE_ADMIN_PHONE) || "qa-dedupe-merge"),
+    action: "qa_merge_delete",
+    target_type: "qa",
+    target_id: dupId,
+    ip: "",
+    user_agent: "",
+    note: mergeAuditNote,
+  }).catch(() => {});
+
   // MF4 刷新点：merge 必须刷新 keep.updated_at（保留期计时重置）
   const now = Date.now();
   await d1
@@ -332,7 +481,6 @@ export async function mergeQaInto(env, d1, keepId, dup) {
       keep.id
     )
     .run();
-  await d1.prepare("DELETE FROM agent_enterprise_qa WHERE id = ?").bind(String(dup.id)).run();
 
   let gold_error = "";
   if (keep.published_gold_id && q) {
@@ -356,6 +504,8 @@ export async function mergeQaInto(env, d1, keepId, dup) {
     ask_count: keep.ask_count + 1,
     gold_error,
     attachments: { q: qPlan.stats, a: aPlan.stats },
+    dup_delete: dupDelete,
+    audit_note: "merge_dup_delete",
   };
 }
 
@@ -378,26 +528,119 @@ export async function processNewQa(env, kv, d1, qa) {
 
 export async function deleteEnterpriseQaFully(env, d1, kv, id) {
   const qa = await getEnterpriseQa(d1, id);
-  if (!qa) return { deleted: 0, gold_deleted: 0, vector_errors: [] };
-  const rs = await d1
-    .prepare("SELECT id FROM agent_qa_gold WHERE source_qa_id = ? OR id = ?")
-    .bind(qa.id, qa.published_gold_id || "")
-    .all();
-  let gold_deleted = 0;
+  if (!qa) {
+    return { deleted: 0, gold_deleted: 0, vector_errors: [], r2_deleted: 0, r2_failed: [] };
+  }
+  const r2 = pickR2Binding(env);
+  const errors = [];
   const vector_errors = [];
-  for (const r of (rs && rs.results) || []) {
-    const gold = await getQaGold(d1, r.id);
+  const r2_failed = [];
+  let r2_deleted = 0;
+  let gold_deleted = 0;
+
+  const pgid = String(qa.published_gold_id || "");
+  let goldIds;
+  try {
+    const goldRs = d1Ok(
+      await d1
+        .prepare("SELECT id FROM agent_qa_gold WHERE source_qa_id = ? OR id = ?")
+        .bind(String(qa.id), pgid)
+        .all(),
+      "gold_list"
+    );
+    goldIds = new Set();
+    for (const r of goldRs.results || []) {
+      if (r && r.id) goldIds.add(String(r.id));
+    }
+    if (pgid) goldIds.add(pgid);
+  } catch (e) {
+    return {
+      deleted: 0,
+      gold_deleted: 0,
+      vector_errors: [],
+      r2_deleted: 0,
+      r2_failed: [],
+      error: String((e && e.message) || e),
+    };
+  }
+
+  try {
+    await disassociateQaBeforeDelete(d1, qa);
+  } catch (e) {
+    return {
+      deleted: 0,
+      gold_deleted: 0,
+      vector_errors: [],
+      r2_deleted: 0,
+      r2_failed: [],
+      error: String((e && e.message) || e),
+    };
+  }
+
+  for (const goldId of goldIds) {
+    const gold = await getQaGold(d1, goldId);
     if (gold) {
       try {
         await deleteQaGoldVectors(env, gold);
       } catch (e) {
-        vector_errors.push(String((e && e.message) || e));
+        const msg = String((e && e.message) || e);
+        vector_errors.push(msg);
+        errors.push(`vector:${goldId}:${msg}`);
       }
     }
-    await d1.prepare("DELETE FROM agent_qa_gold WHERE id = ?").bind(r.id).run();
-    gold_deleted++;
+    if (r2) {
+      const pur = await purgeR2Prefix(r2, `agent/gold/${goldId}/`);
+      r2_deleted += pur.deleted.length;
+      for (const f of pur.failed) {
+        r2_failed.push(f);
+        errors.push(`r2_gold:${f.key}:${f.error}`);
+      }
+    }
+    try {
+      d1Ok(await d1.prepare("DELETE FROM agent_qa_gold WHERE id = ?").bind(goldId).run(), "gold_delete");
+      gold_deleted++;
+    } catch (e) {
+      errors.push(`gold_row:${goldId}:${String((e && e.message) || e)}`);
+    }
   }
-  if (kv && qa.wx_code) await forgetQaCode(kv, qa.wx_code).catch(() => {});
-  const del = await d1.prepare("DELETE FROM agent_enterprise_qa WHERE id = ?").bind(qa.id).run();
-  return { deleted: Number((del && del.meta && del.meta.changes) || 0), gold_deleted, vector_errors };
+
+  if (r2) {
+    const qaPur = await purgeR2Prefix(r2, `agent/qa/${String(qa.id)}/`);
+    r2_deleted += qaPur.deleted.length;
+    for (const f of qaPur.failed) {
+      r2_failed.push(f);
+      errors.push(`r2_qa:${f.key}:${f.error}`);
+    }
+  }
+
+  if (kv && qa.wx_code) {
+    try {
+      await forgetQaCode(kv, qa.wx_code);
+    } catch (e) {
+      errors.push(`kv_wx_code:${String((e && e.message) || e)}`);
+    }
+  }
+
+  let deleted = 0;
+  try {
+    const del = d1Ok(
+      await d1.prepare("DELETE FROM agent_enterprise_qa WHERE id = ?").bind(String(qa.id)).run(),
+      "qa_delete"
+    );
+    deleted = Number((del && del.meta && del.meta.changes) || 0);
+  } catch (e) {
+    return {
+      deleted: 0,
+      gold_deleted,
+      vector_errors,
+      r2_deleted,
+      r2_failed,
+      error: String((e && e.message) || e),
+      errors,
+    };
+  }
+
+  const out = { deleted, gold_deleted, vector_errors, r2_deleted, r2_failed };
+  if (errors.length) out.errors = errors;
+  return out;
 }

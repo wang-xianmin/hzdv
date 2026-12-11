@@ -16,7 +16,7 @@
 import { ensureAllD1Tables } from "../lib/d1-schema.js";
 import { pickD1Binding, pickR2Binding } from "../lib/cloudflare-bindings.js";
 import { pickKvBinding } from "../lib/kv-binding.js";
-import { deleteEnterpriseQaFully } from "../lib/qa-dedupe.js";
+import { buildAuditNote, deleteEnterpriseQaFully } from "../lib/qa-dedupe.js";
 import {
   requireAgentSession,
   agentSessionErrorResponse,
@@ -410,6 +410,40 @@ export async function onRequest(context) {
     if (action === "delete") {
       const id = String(body.id || "").trim();
       if (!id) return jsonResponse({ success: false, error: "缺少 id" }, 400);
+      const result = await deleteEnterpriseQaFully(env, d1, kv, id);
+      const auditNote = buildAuditNote({
+        ok: !!result.deleted,
+        error: result.error || (result.deleted ? "" : "未找到"),
+        gold_deleted: result.gold_deleted,
+        r2_deleted: result.r2_deleted,
+        r2_failed: result.r2_failed,
+        vector_errors: result.vector_errors,
+        errors: result.errors,
+      });
+      if (result.error && !result.deleted) {
+        await writeAdminAudit(d1, {
+          admin_phone: session.phone,
+          action: "qa_delete",
+          target_type: "qa",
+          target_id: id,
+          ip: request.headers.get("cf-connecting-ip") || "",
+          user_agent: request.headers.get("user-agent") || "",
+          note: auditNote,
+        }).catch(() => {});
+        return jsonResponse({ success: false, error: result.error, ...result }, 500);
+      }
+      if (!result.deleted) {
+        await writeAdminAudit(d1, {
+          admin_phone: session.phone,
+          action: "qa_delete",
+          target_type: "qa",
+          target_id: id,
+          ip: request.headers.get("cf-connecting-ip") || "",
+          user_agent: request.headers.get("user-agent") || "",
+          note: auditNote,
+        }).catch(() => {});
+        return jsonResponse({ success: false, error: "未找到" }, 404);
+      }
       await writeAdminAudit(d1, {
         admin_phone: session.phone,
         action: "qa_delete",
@@ -417,10 +451,8 @@ export async function onRequest(context) {
         target_id: id,
         ip: request.headers.get("cf-connecting-ip") || "",
         user_agent: request.headers.get("user-agent") || "",
-        note: "",
+        note: auditNote,
       }).catch(() => {});
-      const result = await deleteEnterpriseQaFully(env, d1, kv, id);
-      if (!result.deleted) return jsonResponse({ success: false, error: "未找到" }, 404);
       return jsonResponse({ success: true, ...result });
     }
 

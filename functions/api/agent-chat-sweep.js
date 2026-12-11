@@ -20,6 +20,8 @@ const MAX_LIMIT = 200;
 const GRACE_MS = 7 * 24 * 3600 * 1000;
 const DEFAULT_RETENTION_DAYS = 90;
 const R2_PREFIXES = ["agent/chat/", "agent/qa/", "agent/gold/"];
+const D1_PAGE = 500;
+const D1_PAGE_MAX_PAGES = 500;
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -53,34 +55,53 @@ function parseJsonArray(raw) {
   }
 }
 
+function assertD1(rs, label) {
+  if (!rs || rs.success === false) {
+    throw new Error(`${label}:D1_QUERY_FAILED`);
+  }
+  return rs;
+}
+
+async function pageD1Rows(d1, sql, bindValues = []) {
+  const out = [];
+  let offset = 0;
+  for (let page = 0; page < D1_PAGE_MAX_PAGES; page++) {
+    const rs = assertD1(
+      await d1.prepare(`${sql} LIMIT ? OFFSET ?`).bind(...bindValues, D1_PAGE, offset),
+      sql.slice(0, 40)
+    );
+    const rows = rs.results || [];
+    out.push(...rows);
+    if (rows.length < D1_PAGE) return out;
+    offset += rows.length;
+  }
+  throw new Error("D1_PAGE_LIMIT_EXCEEDED");
+}
+
 async function referencedR2Keys(d1) {
   const keys = new Set();
-  const msgs = await d1
-    .prepare("SELECT attachments_json FROM agent_message")
-    .all();
-  for (const r of (msgs && msgs.results) || []) {
+  const msgs = await pageD1Rows(d1, "SELECT attachments_json FROM agent_message ORDER BY id");
+  for (const r of msgs) {
     for (const a of parseJsonArray(r.attachments_json)) {
       if (a && a.r2_key) keys.add(String(a.r2_key));
     }
   }
-  const qas = await d1
-    .prepare(
-      "SELECT question_attachments_json, reply_attachments_json FROM agent_enterprise_qa"
-    )
-    .all();
-  for (const r of (qas && qas.results) || []) {
+  const qas = await pageD1Rows(
+    d1,
+    "SELECT question_attachments_json, reply_attachments_json FROM agent_enterprise_qa ORDER BY id"
+  );
+  for (const r of qas) {
     for (const a of parseJsonArray(r.question_attachments_json).concat(
       parseJsonArray(r.reply_attachments_json)
     )) {
       if (a && a.r2_key) keys.add(String(a.r2_key));
     }
   }
-  const golds = await d1
-    .prepare(
-      "SELECT question_attachments_json, reply_attachments_json FROM agent_qa_gold"
-    )
-    .all();
-  for (const r of (golds && golds.results) || []) {
+  const golds = await pageD1Rows(
+    d1,
+    "SELECT question_attachments_json, reply_attachments_json FROM agent_qa_gold ORDER BY id"
+  );
+  for (const r of golds) {
     for (const a of parseJsonArray(r.question_attachments_json).concat(
       parseJsonArray(r.reply_attachments_json)
     )) {
@@ -90,13 +111,23 @@ async function referencedR2Keys(d1) {
   return keys;
 }
 
+async function r2HasAnyObject(r2, prefixes) {
+  for (const prefix of prefixes) {
+    const page = await r2.list({ prefix, limit: 1 });
+    if (page && page.objects && page.objects.length) return true;
+  }
+  return false;
+}
+
 /**
  * 仍被有效 KV stash 引用的对象（N7：孤儿判定 = 无 D1 引用 **且** 无有效 stash）。
  * stash TTL 24h / ephemeral 900s；staging 孤儿因此在 24h 后自然进入可删集合。
  */
 async function stashedR2Keys(kv) {
   const keys = new Set();
-  if (!kv || typeof kv.list !== "function") return keys;
+  if (!kv || typeof kv.list !== "function") {
+    throw new Error("KV_STASH_LIST_UNAVAILABLE");
+  }
   let cursor = "";
   for (let i = 0; i < 20; i++) {
     const opts = { prefix: "hzdv:agent_attach:", limit: 500 };
@@ -105,7 +136,7 @@ async function stashedR2Keys(kv) {
     try {
       page = await kv.list(opts);
     } catch (e) {
-      break;
+      throw new Error(`KV_STASH_LIST_FAILED:${String((e && e.message) || e)}`);
     }
     for (const k of (page && page.keys) || []) {
       const name = String(k.name || "");
@@ -114,7 +145,7 @@ async function stashedR2Keys(kv) {
       try {
         raw = await kv.get(name);
       } catch (e) {
-        continue;
+        throw new Error(`KV_STASH_GET_FAILED:${name}:${String((e && e.message) || e)}`);
       }
       if (!raw) continue;
       let rec = null;
@@ -134,16 +165,16 @@ async function stashedR2Keys(kv) {
   return keys;
 }
 
-/** published QA 缺 gold 对象 → 对账清单（N5） */
-async function missingGoldObjects(d1, r2) {
-  const out = [];
-  if (!d1 || !r2) return out;
-  const golds = await d1
-    .prepare(
-      "SELECT id, question_attachments_json, reply_attachments_json FROM agent_qa_gold"
-    )
-    .all();
-  for (const r of (golds && golds.results) || []) {
+/** 对账：gold 缺 R2 对象 + published QA 缺 gold 行（双向） */
+async function goldReconcile(d1, r2) {
+  const missing_objects = [];
+  const missing_gold_rows = [];
+  if (!d1 || !r2) return { missing_objects, missing_gold_rows };
+  const golds = await pageD1Rows(
+    d1,
+    "SELECT id, question_attachments_json, reply_attachments_json FROM agent_qa_gold ORDER BY id"
+  );
+  for (const r of golds) {
     const list = parseJsonArray(r.question_attachments_json).concat(
       parseJsonArray(r.reply_attachments_json)
     );
@@ -156,10 +187,40 @@ async function missingGoldObjects(d1, r2) {
       } catch (e) {
         ok = false;
       }
-      if (!ok) out.push({ gold_id: String(r.id || ""), r2_key: key });
+      if (!ok) missing_objects.push({ gold_id: String(r.id || ""), r2_key: key });
     }
   }
-  return out;
+  const published = await pageD1Rows(
+    d1,
+    "SELECT id, published_gold_id FROM agent_enterprise_qa WHERE review_status = 'published' ORDER BY id"
+  );
+  for (const r of published) {
+    const qaId = String(r.id || "");
+    const gid = String(r.published_gold_id || "").trim();
+    if (!gid) {
+      missing_gold_rows.push({ qa_id: qaId, reason: "no_published_gold_id" });
+      continue;
+    }
+    const row = await d1.prepare("SELECT id FROM agent_qa_gold WHERE id = ?").bind(gid).first();
+    if (!row) missing_gold_rows.push({ qa_id: qaId, published_gold_id: gid, reason: "gold_row_missing" });
+  }
+  return { missing_objects, missing_gold_rows };
+}
+
+function parsePurgeCursor(raw) {
+  if (!raw || !String(raw).startsWith("purge:")) {
+    return { deleted_at: 0, id: "" };
+  }
+  const parts = String(raw).slice(6).split("|");
+  return { deleted_at: Number(parts[0]) || 0, id: String(parts[1] || "") };
+}
+
+function parseR2Cursor(raw) {
+  if (!raw || !String(raw).startsWith("r2:")) return { prefix: "", list_cursor: "" };
+  const rest = String(raw).slice(3);
+  const idx = rest.indexOf("|");
+  if (idx < 0) return { prefix: rest, list_cursor: "" };
+  return { prefix: rest.slice(0, idx), list_cursor: rest.slice(idx + 1) };
 }
 
 export async function onRequest(context) {
@@ -182,7 +243,8 @@ export async function onRequest(context) {
 
   const dryRun = body.dry_run === true || body.dryRun === true;
   const limit = Math.min(MAX_LIMIT, Math.max(1, Number(body.limit) || DEFAULT_LIMIT));
-  const cursor = String(body.cursor || "").trim();
+  const purgeCursorRaw = String(body.purge_cursor || "").trim();
+  const r2CursorRaw = String(body.r2_cursor || body.cursor || "").trim();
   const adminPhone = String(env.MAINTENANCE_ADMIN_PHONE || "").trim();
 
   const d1 = pickD1Binding(env);
@@ -201,20 +263,22 @@ export async function onRequest(context) {
   const report = { dry_run: dryRun, retention_days: Math.round(keep / (24 * 3600 * 1000)) };
 
   // 1) pending QA 保留期（只看 updated_at）
-  const expired = await d1
-    .prepare(
-      `SELECT id, updated_at, deleted_at, review_status, published_gold_id
-         FROM agent_enterprise_qa
-        WHERE review_status = 'pending'
-          AND deleted_at IS NULL
-          AND updated_at IS NOT NULL
-          AND updated_at < ?
-        ORDER BY updated_at ASC
-        LIMIT ?`
-    )
-    .bind(now - keep, limit)
-    .all();
-  const expiredRows = (expired && expired.results) || [];
+  const expired = assertD1(
+    await d1
+      .prepare(
+        `SELECT id, updated_at, deleted_at, review_status, published_gold_id
+           FROM agent_enterprise_qa
+          WHERE review_status = 'pending'
+            AND deleted_at IS NULL
+            AND updated_at IS NOT NULL
+            AND updated_at < ?
+          ORDER BY updated_at ASC
+          LIMIT ?`
+      )
+      .bind(now - keep, limit),
+    "qa_expired"
+  );
+  const expiredRows = expired.results || [];
   const softDeleted = [];
   const hardDeleted = [];
   const skipped = [];
@@ -231,17 +295,39 @@ export async function onRequest(context) {
     softDeleted.push({ id: row.id, updated_at: Number(row.updated_at) || 0 });
   }
 
-  const purgeCandidates = await d1
-    .prepare(
-      `SELECT id, deleted_at, published_gold_id FROM agent_enterprise_qa
-        WHERE deleted_at IS NOT NULL
-          AND deleted_at < ?
-          AND review_status != 'published'
-        LIMIT ?`
-    )
-    .bind(now - GRACE_MS, limit)
-    .all();
-  for (const row of (purgeCandidates && purgeCandidates.results) || []) {
+  const purgeAfter = parsePurgeCursor(purgeCursorRaw);
+  const purgeCandidates = assertD1(
+    await d1
+      .prepare(
+        `SELECT id, deleted_at, published_gold_id FROM agent_enterprise_qa
+          WHERE deleted_at IS NOT NULL
+            AND deleted_at < ?
+            AND review_status != 'published'
+            AND (
+              ? = 0
+              OR deleted_at > ?
+              OR (deleted_at = ? AND id > ?)
+            )
+          ORDER BY deleted_at ASC, id ASC
+          LIMIT ?`
+      )
+      .bind(
+        now - GRACE_MS,
+        purgeAfter.deleted_at,
+        purgeAfter.deleted_at,
+        purgeAfter.deleted_at,
+        purgeAfter.id,
+        limit
+      ),
+    "qa_purge"
+  );
+  let nextPurgeCursor = "";
+  const purgeRows = purgeCandidates.results || [];
+  if (purgeRows.length >= limit) {
+    const last = purgeRows[purgeRows.length - 1];
+    nextPurgeCursor = `purge:${Number(last.deleted_at) || 0}|${String(last.id || "")}`;
+  }
+  for (const row of purgeRows) {
     const goldRef = await d1
       .prepare("SELECT id FROM agent_qa_gold WHERE source_qa_id = ? OR id = ? LIMIT 1")
       .bind(String(row.id), String(row.published_gold_id || ""))
@@ -270,27 +356,47 @@ export async function onRequest(context) {
     skipped,
     sample_soft: softDeleted.slice(0, 20),
     sample_hard: hardDeleted.slice(0, 20),
+    next_purge_cursor: nextPurgeCursor,
   };
 
   // 2) 孤儿附件
   if (r2) {
-    const referenced = await referencedR2Keys(d1);
+    let referenced;
+    try {
+      referenced = await referencedR2Keys(d1);
+    } catch (e) {
+      return jsonResponse({ success: false, ok: false, error: String((e && e.message) || e) }, 500);
+    }
     const kv = pickKvBinding(env);
-    // N7：仍被有效 stash 引用的对象不算孤儿
-    const stashed = await stashedR2Keys(kv);
+    let stashed;
+    try {
+      stashed = await stashedR2Keys(kv);
+    } catch (e) {
+      return jsonResponse({ success: false, ok: false, error: String((e && e.message) || e) }, 500);
+    }
     const orphans = [];
     const keptByStash = [];
-    let nextCursor = "";
-    for (const prefix of R2_PREFIXES) {
-      let c = "";
-      for (let i = 0; i < 10; i++) {
+    let nextR2Cursor = "";
+    const r2Resume = parseR2Cursor(r2CursorRaw);
+    const prefixOrder =
+      r2Resume.prefix && R2_PREFIXES.indexOf(r2Resume.prefix) >= 0
+        ? R2_PREFIXES.slice(R2_PREFIXES.indexOf(r2Resume.prefix))
+        : R2_PREFIXES;
+    let resumeListCursor = r2Resume.list_cursor || "";
+    for (const prefix of prefixOrder) {
+      let c = prefix === prefixOrder[0] ? resumeListCursor : "";
+      let lastTruncatedThisPrefix = null;
+      for (let i = 0; i < 50; i++) {
         const opts = { prefix, limit: 500 };
         if (c) opts.cursor = c;
         let page = null;
         try {
           page = await r2.list(opts);
         } catch (e) {
-          break;
+          return jsonResponse(
+            { success: false, ok: false, error: `R2_LIST_FAILED:${String((e && e.message) || e)}` },
+            500
+          );
         }
         for (const obj of (page && page.objects) || []) {
           const key = String(obj.key || "");
@@ -303,20 +409,50 @@ export async function onRequest(context) {
           orphans.push(key);
           if (orphans.length >= limit) break;
         }
+        if (page && page.truncated && page.cursor) {
+          lastTruncatedThisPrefix = { prefix, cursor: String(page.cursor) };
+        }
         if (!page || !page.truncated || orphans.length >= limit) break;
         c = String(page.cursor || "");
         if (!c) break;
       }
-      if (orphans.length >= limit) break;
+      if (orphans.length >= limit) {
+        if (lastTruncatedThisPrefix) {
+          nextR2Cursor = `r2:${lastTruncatedThisPrefix.prefix}|${lastTruncatedThisPrefix.cursor}`;
+        }
+        break;
+      }
+      resumeListCursor = "";
     }
     let removed = 0;
-    if (!dryRun) {
+    if (!dryRun && orphans.length) {
+      if (referenced.size === 0) {
+        const hasR2 = await r2HasAnyObject(r2, R2_PREFIXES);
+        if (hasR2) {
+          return jsonResponse(
+            {
+              success: false,
+              ok: false,
+              error: "REFERENCE_SET_EMPTY_R2_HAS_OBJECTS",
+              dry_run: false,
+            },
+            409
+          );
+        }
+      }
       for (const key of orphans) {
         try {
           await r2.delete(key);
           removed++;
         } catch (e) {
-          /* ignore */
+          return jsonResponse(
+            {
+              success: false,
+              ok: false,
+              error: `R2_DELETE_FAILED:${key}:${String((e && e.message) || e)}`,
+            },
+            500
+          );
         }
       }
       await writeAdminAudit(d1, {
@@ -336,14 +472,19 @@ export async function onRequest(context) {
       sample: orphans.slice(0, 20),
       sample_kept: keptByStash.slice(0, 20),
     };
-    // N5 对账清单：published QA 缺 gold 对象
     try {
-      const missing = await missingGoldObjects(d1, r2);
-      report.gold_reconcile = { missing: missing.length, sample: missing.slice(0, 20) };
+      const rec = await goldReconcile(d1, r2);
+      report.gold_reconcile = {
+        missing_objects: rec.missing_objects.length,
+        missing_gold_rows: rec.missing_gold_rows.length,
+        sample_objects: rec.missing_objects.slice(0, 20),
+        sample_gold_rows: rec.missing_gold_rows.slice(0, 20),
+      };
     } catch (e) {
       report.gold_reconcile = { error: String((e && e.message) || e) };
     }
-    report.cursor = nextCursor;
+    report.r2_cursor = nextR2Cursor;
+    report.purge_cursor = nextPurgeCursor;
   } else {
     report.attachments = { skipped: "r2_not_configured" };
   }
