@@ -6,8 +6,8 @@
 import {
   isQuotaError,
   isModelUnavailable,
-  noteQuotaFailure,
-  noteUnavailableFailure,
+  advanceTier2Preference,
+  formatTier2AdvanceNote,
 } from "./tier2-preference.js";
 
 export const REASONING_ONLY_ERROR_ZH =
@@ -182,25 +182,39 @@ export function warnUpstream(kind, status, modelId, bodySnippet, phone) {
 }
 
 /**
- * 额度 / unavailable 指针（每请求各 ≤1 put；compat result 专用输入）。
+ * quota / unavailable 统一推进 tier2 指针（每请求 ≤1 put；reason 区分 quota: / unavail:）。
  */
 export async function afterGenerateAttemptSideEffects(
   env,
   kv,
   target,
   queueOriginal,
-  quotaState,
-  unavailState,
-  result
+  tier2AdvanceState,
+  result,
+  noteOpts
 ) {
-  if (!result || typeof result !== "object") return;
-  if (isQuotaError(result)) {
-    await noteQuotaFailure(env, kv, target, queueOriginal, quotaState);
-    return;
+  if (!result || typeof result !== "object") return null;
+  let kind = null;
+  if (isQuotaError(result)) kind = "quota";
+  else if (isModelUnavailable(result)) kind = "unavail";
+  if (!kind) return null;
+  const adv = await advanceTier2Preference(
+    env,
+    kv,
+    target,
+    queueOriginal,
+    tier2AdvanceState,
+    kind
+  );
+  if (adv && adv.wrote && noteOpts && noteOpts.notes) {
+    const line = formatTier2AdvanceNote(
+      adv,
+      noteOpts.uiLang,
+      noteOpts.failedLabel || (target && (target.label || target.modelId))
+    );
+    if (line) noteOpts.notes.push(line);
   }
-  if (isModelUnavailable(result)) {
-    await noteUnavailableFailure(env, kv, target, queueOriginal, unavailState);
-  }
+  return adv;
 }
 
 export function reasoningOnlyUserError(uiLang) {

@@ -48,9 +48,10 @@ import { effortBody } from "../lib/llm-effort.js";
 import {
   readTier2Preference,
   rotateTier2Queue,
-  noteQuotaFailure,
   isQuotaError,
   collectTier2Identities,
+  readTier2WithdrawnIds,
+  omitWithdrawnTier2FromQueue,
 } from "../lib/tier2-preference.js";
 import {
   failureClassFromResult,
@@ -892,16 +893,19 @@ function targetMatchesPinnedT1(target, pinnedT1) {
   return !!(am && bm && am === bm);
 }
 
-function manualTier2FallbackQueue(env, models, wantId, skippedModelIds) {
+function manualTier2FallbackQueue(env, models, wantId, skippedModelIds, withdrawnSet) {
   const hit = (models || []).find((m) => m && m.id === wantId);
   if (!hit || Number(hit.tier) !== 2) return null;
   if (!isChatFallbackUnavailableEnabled(env, {})) return null;
+  const w = withdrawnSet || new Set();
+  const wantMid = String(hit.modelId || "").trim();
+  if (wantMid && w.has(wantMid)) return null;
   const tier2 = registryCandidates(env, models, [2]);
   const out = [];
-  const wantMid = String(hit.modelId || "").trim();
   const rest = [];
   for (const m of tier2) {
     const mid = String(m.modelId || "").trim();
+    if (mid && w.has(mid)) continue;
     if (mid && skippedModelIds && skippedModelIds.has(mid)) continue;
     if (mid === wantMid) continue;
     rest.push(m);
@@ -909,6 +913,7 @@ function manualTier2FallbackQueue(env, models, wantId, skippedModelIds) {
   const ordered = [hit].concat(rest);
   for (const m of ordered) {
     const mid = String(m.modelId || "").trim();
+    if (mid && w.has(mid)) continue;
     if (mid && skippedModelIds && skippedModelIds.has(mid)) continue;
     out.push({ target: m, via: "manual→tier2" });
   }
@@ -947,9 +952,13 @@ async function handleGenerateAttemptFailure(ctx) {
     ctx.kv,
     target,
     ctx.queueOriginal,
-    ctx.quotaState,
-    ctx.unavailState,
-    result
+    ctx.tier2AdvanceState,
+    result,
+    {
+      notes: ctx.notes,
+      uiLang: ctx.uiLang,
+      failedLabel: target && (target.label || target.modelId),
+    }
   );
 
   if (ctx.pinnedT1Fail) {
@@ -1198,7 +1207,6 @@ async function streamAutoGenerate(env, ctx) {
 
     let lastFail = null;
     const skippedModelIds = new Set();
-    const unavailState = { noted: false, enabled: true };
     for (const item of queue) {
       if (!item || !item.target) continue;
       if (api.signal && api.signal.aborted) break;
@@ -1304,8 +1312,7 @@ async function streamAutoGenerate(env, ctx) {
         env,
         kv: ctx.kv,
         queueOriginal: ctx.queueOriginal || queue,
-        quotaState: ctx.quotaState,
-        unavailState,
+        tier2AdvanceState: ctx.tier2AdvanceState,
         skippedModelIds,
         systemSettings: ctx.systemSettings || {},
         uiLang: ctx.uiLang,
@@ -1558,9 +1565,16 @@ export async function handleLlmChat(env, body, reqOpts) {
   if (wantId !== "auto" && !pinnedT1) {
     const hit = (models || []).find((m) => m.id === wantId);
     const manualSkipped = new Set();
+    const tier2WithdrawnManual = await readTier2WithdrawnIds(kv);
     const manualQueue =
       Number(hit && hit.tier) === 2
-        ? manualTier2FallbackQueue(env, models, wantId, manualSkipped)
+        ? manualTier2FallbackQueue(
+            env,
+            models,
+            wantId,
+            manualSkipped,
+            tier2WithdrawnManual
+          )
         : null;
     const useVision = !!(ocr.needsVision && ocr.visionImages && ocr.visionImages.length);
     const forceWeb = body.webSearch === true || body.forceWeb === true;
@@ -1587,7 +1601,7 @@ export async function handleLlmChat(env, body, reqOpts) {
         return streamAutoGenerate(env, {
           queue: manualQueue,
           queueOriginal: manualQueue,
-          quotaState: { noted: false, enabled: true },
+          tier2AdvanceState: { noted: false, enabled: true },
           message,
           replyLang,
           ocr,
@@ -1647,7 +1661,7 @@ export async function handleLlmChat(env, body, reqOpts) {
           : "手选 tier2 回落队列（" + manualQueue.length + " 个候选）"
       );
       const mSkipped = new Set();
-      const mUnavail = { noted: false, enabled: true };
+      const manualTier2Advance = { noted: false, enabled: true };
       manualAttempts = [];
       let lastManualFail = null;
       for (const item of manualQueue) {
@@ -1680,8 +1694,7 @@ export async function handleLlmChat(env, body, reqOpts) {
           env,
           kv,
           queueOriginal: manualQueue.map((x) => x.target),
-          quotaState: { noted: false, enabled: true },
-          unavailState: mUnavail,
+          tier2AdvanceState: manualTier2Advance,
           skippedModelIds: mSkipped,
           systemSettings,
           uiLang,
@@ -2151,9 +2164,11 @@ export async function handleLlmChat(env, body, reqOpts) {
   //   - 只在组装后的队列上旋转 tier2 连续段（tier1 / tier3 / pinnedT1 一律不动）
   //   - preferVision=true 忽略指针（图片场景；vision 件在 tier2 尾部，混排会破坏 vision 优先）
   //   - 指针读放在组装之后按需进行：队列里没有可旋转的 tier2 段就不读 KV
-  //   - quotaState 是请求级状态 ⇒ 每请求 ≤1 put（同步 / 流式两条循环共用）
+  //   - tier2AdvanceState 请求级 ⇒ 每请求 ≤1 put（quota/unavail 共用）
   const queueOriginal = queue;
-  const quotaState = { noted: false, enabled: !preferVision };
+  const tier2AdvanceState = { noted: false, enabled: !preferVision };
+  const tier2Withdrawn = await readTier2WithdrawnIds(kv);
+  queue = omitWithdrawnTier2FromQueue(queue, tier2Withdrawn);
   if (!preferVision && collectTier2Identities(queue).length > 1) {
     const tier2Pref = await readTier2Preference(kv);
     if (tier2Pref && tier2Pref.modelId) {
@@ -2320,7 +2335,7 @@ export async function handleLlmChat(env, body, reqOpts) {
     return streamAutoGenerate(env, {
       queue: queue.slice(0, maxAttempts),
       queueOriginal,
-      quotaState,
+      tier2AdvanceState,
       kv,
       message,
       replyLang,
@@ -2369,7 +2384,6 @@ export async function handleLlmChat(env, body, reqOpts) {
   }
 
   const skippedModelIds = new Set();
-  const unavailState = { noted: false, enabled: true };
   for (const { target, via } of queue.slice(0, maxAttempts)) {
     const midSkip = String(target.modelId || "").trim();
     if (midSkip && skippedModelIds.has(midSkip)) continue;
@@ -2449,8 +2463,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       env,
       kv,
       queueOriginal,
-      quotaState,
-      unavailState,
+      tier2AdvanceState,
       skippedModelIds,
       systemSettings,
       uiLang,

@@ -208,7 +208,9 @@ export function isQuotaError(result) {
 }
 
 
-const UNAVAILABLE_KV_ROT_COUNT_KEY = "hzdv:tier2_unavail_rot_v1";
+/** 已撤档 tier2 模型 id 列表（与指针同键存储；TTL 24h；容量上限） */
+export const TIER2_WITHDRAWN_MAX = 50;
+export const TIER2_WITHDRAWN_TTL_SEC = 86400;
 
 /** 仅 404 响应下的正文加固词（不作独立 status 判定） */
 const UNAVAILABLE_404_MARKERS = [
@@ -240,74 +242,180 @@ export function isModelUnavailable(result) {
   return true;
 }
 
-async function readUnavailRotCount(kv) {
-  try {
-    if (!kv || typeof kv.get !== "function") return 0;
-    const raw = await kv.get(UNAVAILABLE_KV_ROT_COUNT_KEY);
-    const n = parseInt(String(raw || "0"), 10);
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  } catch (e) {
-    return 0;
+function normalizeWithdrawnIds(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const id of raw) {
+    const s = String(id || "").trim();
+    if (s && out.indexOf(s) < 0) out.push(s);
   }
+  return out.slice(-TIER2_WITHDRAWN_MAX);
+}
+
+function trimWithdrawnIds(ids, addId) {
+  let out = normalizeWithdrawnIds(ids);
+  const s = String(addId || "").trim();
+  if (s) {
+    out = out.filter((x) => x !== s);
+    out.push(s);
+  }
+  if (out.length > TIER2_WITHDRAWN_MAX) {
+    out = out.slice(out.length - TIER2_WITHDRAWN_MAX);
+  }
+  return out;
+}
+
+async function readTier2Storage(kv) {
+  const empty = {
+    modelId: "",
+    ts: 0,
+    reason: "",
+    withdrawnIds: [],
+  };
+  try {
+    if (!kv || typeof kv.get !== "function") return empty;
+    const raw = await kv.get(TIER2_PREF_KV_KEY);
+    if (!raw) return empty;
+    const obj = JSON.parse(String(raw));
+    if (!obj || typeof obj !== "object") return empty;
+    return {
+      modelId: String(obj.modelId || "").trim(),
+      ts: Number(obj.ts) || 0,
+      reason: String(obj.reason || ""),
+      withdrawnIds: normalizeWithdrawnIds(obj.withdrawnIds),
+    };
+  } catch (e) {
+    return empty;
+  }
+}
+
+/** 已撤档 tier2 模型集合（24h KV；fail-open 为空） */
+export async function readTier2WithdrawnIds(kv) {
+  const st = await readTier2Storage(kv);
+  return new Set(st.withdrawnIds);
 }
 
 /**
- * unavailable 后旋 tier2 指针（日切计数上限，默认 8；每请求 ≤1 put）。
- * @param {object} reqState `{ noted, enabled, rotCap }`
+ * 从失败者后继起找下一个不在撤档集合内的 tier2 身份。
+ * @returns {string|null}
  */
-export async function noteUnavailableFailure(env, kv, failedTarget, queue, reqState) {
-  try {
-    if (reqState && reqState.enabled === false) return false;
-    if (reqState && reqState.noted) return false;
-    if (env && String(env.TIER2_UNAVAIL_PREF_OFF || "") === "1") return false;
-    if (env && String(env.TIER2_PREF_OFF || "") === "1") return false;
-    if (!kv || typeof kv.put !== "function") return false;
-    if (!failedTarget || typeof failedTarget !== "object") return false;
-    if (Number(failedTarget.tier) !== TIER) return false;
+export function pickNextTier2PrefId(seq, failedId, withdrawnSet) {
+  if (!Array.isArray(seq) || !seq.length) return null;
+  const failed = String(failedId || "").trim();
+  const withdrawn = withdrawnSet || new Set();
+  let start = 0;
+  if (failed) {
+    const at = seq.indexOf(failed);
+    start = at >= 0 ? at + 1 : 0;
+  }
+  for (let i = 0; i < seq.length; i++) {
+    const id = String(seq[(start + i) % seq.length] || "").trim();
+    if (!id) continue;
+    if (failed && id === failed) continue;
+    if (withdrawn.has(id)) continue;
+    return id;
+  }
+  return null;
+}
 
-    const rotCap = Math.max(
-      1,
-      Math.min(
-        32,
-        parseInt(String((env && env.TIER2_UNAVAIL_ROT_CAP) || "8"), 10) || 8
-      )
-    );
-    const cur = await readUnavailRotCount(kv);
-    if (cur >= rotCap) return false;
+/** 队列里去掉已撤档的 tier2 项（tier1/tier3 不动） */
+export function omitWithdrawnTier2FromQueue(queue, withdrawnSet) {
+  if (!withdrawnSet || !withdrawnSet.size) return queue;
+  if (!Array.isArray(queue)) return queue;
+  return queue.filter(function (item) {
+    if (tierOf(item) !== TIER) return true;
+    const id = identOf(item);
+    return !id || !withdrawnSet.has(id);
+  });
+}
+
+/** 裸模型行列表：去掉已撤档的 tier2 */
+export function omitWithdrawnTier2FromModels(models, withdrawnSet) {
+  if (!withdrawnSet || !withdrawnSet.size) return models;
+  if (!Array.isArray(models)) return models;
+  return models.filter(function (m) {
+    if (!m || Number(m.tier) !== TIER) return true;
+    const id = String(m.modelId || "").trim();
+    return !id || !withdrawnSet.has(id);
+  });
+}
+
+/**
+ * quota / unavailable 统一推进 tier2 指针（每请求 ≤1 put；reason 区分 quota: / unavail:）。
+ * @param {"quota"|"unavail"} kind
+ * @returns {Promise<{ wrote: boolean, nextId?: string, reason?: string, kind?: string }|null>}
+ */
+export async function advanceTier2Preference(
+  env,
+  kv,
+  failedTarget,
+  queue,
+  reqState,
+  kind
+) {
+  try {
+    if (reqState && reqState.enabled === false) return { wrote: false };
+    if (reqState && reqState.noted) return { wrote: false };
+    if (env && String(env.TIER2_PREF_OFF || "") === "1") return { wrote: false };
+    if (kind === "unavail" && env && String(env.TIER2_UNAVAIL_PREF_OFF || "") === "1") {
+      return { wrote: false };
+    }
+    if (!kv || typeof kv.put !== "function") return { wrote: false };
+    if (!failedTarget || typeof failedTarget !== "object") return { wrote: false };
+    if (Number(failedTarget.tier) !== TIER) return { wrote: false };
 
     const failedId = String(failedTarget.modelId || "").trim();
-    if (!failedId) return false;
+    if (!failedId) return { wrote: false };
 
     const seq = collectTier2Identities(queue);
-    if (!seq.length) return false;
-    const at = seq.indexOf(failedId);
-    if (at < 0) return false;
-    const nextId = seq[(at + 1) % seq.length];
-    if (!nextId || nextId === failedId) return false;
+    if (!seq.length) return { wrote: false };
+    if (seq.indexOf(failedId) < 0) return { wrote: false };
 
-    const value = JSON.stringify({
+    const cur = await readTier2Storage(kv);
+    let withdrawnIds = cur.withdrawnIds.slice();
+    if (kind === "unavail") {
+      withdrawnIds = trimWithdrawnIds(withdrawnIds, failedId);
+    }
+    const withdrawnSet = new Set(withdrawnIds);
+    const nextId = pickNextTier2PrefId(seq, failedId, withdrawnSet);
+    if (!nextId) return { wrote: false };
+
+    const reason =
+      (kind === "quota" ? "quota:" : "unavail:") + failedId;
+    const payload = {
       modelId: nextId,
       ts: Date.now(),
-      reason: "unavail:" + failedId,
-    });
+      reason,
+      withdrawnIds,
+    };
 
     if (reqState) reqState.noted = true;
-    await kv.put(TIER2_PREF_KV_KEY, value, {
-      expirationTtl: ttlToUtcMidnight(),
+    await kv.put(TIER2_PREF_KV_KEY, JSON.stringify(payload), {
+      expirationTtl: TIER2_WITHDRAWN_TTL_SEC,
     });
-    await kv.put(UNAVAILABLE_KV_ROT_COUNT_KEY, String(cur + 1), {
-      expirationTtl: ttlToUtcMidnight(),
-    });
-    return true;
+    return { wrote: true, nextId, reason, kind };
   } catch (e) {
     try {
-      console.warn("[tier2-pref] unavail put failed:", (e && e.message) || e);
+      console.warn("[tier2-pref] advance failed:", (e && e.message) || e);
     } catch (e2) {
       /* ignore */
     }
-    return false;
+    return { wrote: false };
   }
 }
+
+export async function noteUnavailableFailure(env, kv, failedTarget, queue, reqState) {
+  const r = await advanceTier2Preference(
+    env,
+    kv,
+    failedTarget,
+    queue,
+    reqState,
+    "unavail"
+  );
+  return !!(r && r.wrote);
+}
+
 /* -------------------------------------------------------------- 指针读写 */
 
 /**
@@ -316,22 +424,12 @@ export async function noteUnavailableFailure(env, kv, failedTarget, queue, reqSt
  */
 export async function readTier2Preference(kv) {
   try {
-    if (!kv || typeof kv.get !== "function") return null;
-    const raw = await kv.get(TIER2_PREF_KV_KEY);
-    if (!raw) return null;
-    let obj = null;
-    try {
-      obj = JSON.parse(String(raw));
-    } catch (e) {
-      return null;
-    }
-    if (!obj || typeof obj !== "object") return null;
-    const modelId = String(obj.modelId || "").trim();
-    if (!modelId) return null;
+    const st = await readTier2Storage(kv);
+    if (!st.modelId) return null;
     return {
-      modelId,
-      ts: Number(obj.ts) || 0,
-      reason: String(obj.reason || ""),
+      modelId: st.modelId,
+      ts: st.ts,
+      reason: st.reason,
     };
   } catch (e) {
     return null;
@@ -398,40 +496,27 @@ export function rotateTier2Queue(queue, prefId) {
  * @returns {Promise<boolean>}  是否真的写了
  */
 export async function noteQuotaFailure(env, kv, failedTarget, queue, reqState) {
-  try {
-    if (reqState && reqState.enabled === false) return false;
-    if (reqState && reqState.noted) return false;
-    if (env && String(env.TIER2_PREF_OFF || "") === "1") return false;
-    if (!kv || typeof kv.put !== "function") return false;
-    if (!failedTarget || typeof failedTarget !== "object") return false;
-    if (Number(failedTarget.tier) !== TIER) return false;
+  const r = await advanceTier2Preference(
+    env,
+    kv,
+    failedTarget,
+    queue,
+    reqState,
+    "quota"
+  );
+  return !!(r && r.wrote);
+}
 
-    const failedId = String(failedTarget.modelId || "").trim();
-    if (!failedId) return false;
-
-    // 原序列（未旋转）里的 tier2 候选序 ⇒ 「失败者的后继」
-    const seq = collectTier2Identities(queue);
-    if (!seq.length) return false;
-    const at = seq.indexOf(failedId);
-    if (at < 0) return false; // 失败者不在原序列 ⇒ 不写，避免写坏指针
-    const nextId = seq[(at + 1) % seq.length];
-    if (!nextId || nextId === failedId) return false; // 段内只有 1 个 ⇒ 无后继 ⇒ 零写
-
-    const value = JSON.stringify({
-      modelId: nextId,
-      ts: Date.now(),
-      reason: "quota:" + failedId,
-    });
-
-    if (reqState) reqState.noted = true;
-    await kv.put(TIER2_PREF_KV_KEY, value, { expirationTtl: ttlToUtcMidnight() });
-    return true;
-  } catch (e) {
-    try {
-      console.warn("[tier2-pref] put failed:", (e && e.message) || e);
-    } catch (e2) {
-      /* ignore */
-    }
-    return false;
+/** notes 用：区分额度推进 vs 撤档推进 */
+export function formatTier2AdvanceNote(adv, uiLang, failedLabel) {
+  if (!adv || !adv.wrote || !adv.nextId) return "";
+  const name = failedLabel || "?";
+  if (adv.kind === "quota") {
+    return uiLang === "en"
+      ? "Tier2 pointer (quota): " + name + " → prefer " + adv.nextId
+      : "Tier2 指针（额度）：" + name + " 耗尽 → 首选 " + adv.nextId;
   }
+  return uiLang === "en"
+    ? "Tier2 pointer (withdrawn): " + name + " → prefer " + adv.nextId
+    : "Tier2 指针（撤档）：" + name + " 不可用 → 首选 " + adv.nextId;
 }

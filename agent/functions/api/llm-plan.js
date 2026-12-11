@@ -23,11 +23,11 @@ import { effortBody } from "../lib/llm-effort.js";
 import {
   readTier2Preference,
   rotateTier2Queue,
-  noteQuotaFailure,
   isQuotaError,
   isModelUnavailable,
-  noteUnavailableFailure,
   collectTier2Identities,
+  readTier2WithdrawnIds,
+  omitWithdrawnTier2FromModels,
 } from "../lib/tier2-preference.js";
 import {
   isPlanRetryUnavailableEnabled,
@@ -35,6 +35,7 @@ import {
   failureClassFromResult,
   appendUpstreamNote,
   warnUpstream,
+  afterGenerateAttemptSideEffects,
 } from "../lib/llm-failure.js";
 import {
   chatCompletions,
@@ -226,12 +227,13 @@ export async function onRequest(context) {
     return jsonResponse({ success: true, phase: "plan", steps, notes, fallback: true });
   }
   // 第 2 梯队「当前首选」指针（额度耗尽跳过）：只旋转 tier2 段（裸模型行形状由 lib 兼容）
-  const quotaState = { noted: false, enabled: true };
-  let cands = candsOriginal;
-  if (collectTier2Identities(candsOriginal).length > 1) {
+  const tier2AdvanceState = { noted: false, enabled: true };
+  const tier2Withdrawn = await readTier2WithdrawnIds(kv);
+  let cands = omitWithdrawnTier2FromModels(candsOriginal, tier2Withdrawn);
+  if (collectTier2Identities(cands).length > 1) {
     const tier2Pref = await readTier2Preference(kv);
     if (tier2Pref && tier2Pref.modelId) {
-      cands = rotateTier2Queue(candsOriginal, tier2Pref.modelId);
+      cands = rotateTier2Queue(cands, tier2Pref.modelId);
     }
   }
 
@@ -262,7 +264,6 @@ export async function onRequest(context) {
         "\n用户问题：\n") +
     message.slice(0, 1200);
 
-  const planUnavail = { noted: false, enabled: true };
   const planSkipped = new Set();
   let result = null;
   let raw = "";
@@ -311,13 +312,19 @@ export async function onRequest(context) {
     });
     raw = extractAssistantText(result.data) || "";
     if (result.ok && raw.trim()) break;
-    if (isQuotaError(result)) {
-      await noteQuotaFailure(env, kv, target, candsOriginal, quotaState);
-    } else if (
+    await afterGenerateAttemptSideEffects(
+      env,
+      kv,
+      target,
+      candsOriginal,
+      tier2AdvanceState,
+      result,
+      { notes, uiLang, failedLabel: target.label || target.modelId }
+    );
+    if (
       isPlanRetryUnavailableEnabled(env) &&
       isModelUnavailable(result)
     ) {
-      await noteUnavailableFailure(env, kv, target, candsOriginal, planUnavail);
       if (mid) planSkipped.add(mid);
       notes.push(
         uiLang === "en"
