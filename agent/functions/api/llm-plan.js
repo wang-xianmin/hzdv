@@ -390,7 +390,7 @@ export async function onRequest(context) {
       ? "Plan upstream HTTP " + (Number(result.status) || 0) + (result.ok ? "" : " (failed)")
       : "规划上游 HTTP " + (Number(result.status) || 0) + (result.ok ? "" : "（失败）")
   );
-  if (!result.ok) appendUpstreamNote(notes, result, uiLang);
+  if (!result.ok) appendUpstreamNote(notes, result, target, uiLang);
 
   const uePlan = result.upstreamError;
   if (uePlan && uePlan.kind) {

@@ -2555,7 +2555,11 @@
             j: {
               success: false,
               error: t("空响应 HTTP ", "Empty response HTTP ") + status,
-              wallClockFail: status === 502 || status === 504 || status === 524,
+              failureClass:
+                status === 504 || status === 524
+                  ? "wall_clock"
+                  : "upstream_http",
+              wallClockFail: status === 504 || status === 524,
             },
           };
         }
@@ -2576,12 +2580,8 @@
      *   1) 显式 j.wallClockFail === true（服务端已定性，最高优先）
      *   2) 错误文本墙钟模式（Cloudflare / HTML 502 / 硬超时 / gateway timeout …）
      *   3) 结构化 upstreamError.kind ∈ {timeout, network}
-     *   4) M1 兜底：无任何结构化信息时，HTTP 502/504/524 仍判墙钟
-     *      （CF HTML 502 => 函数未执行 => 包里没有任何字段可依据）
-     *
-     * 关键修正：裸 HTTP 502 不再单独定性——
-     *   /api/llm-chat 对**任何**生成失败都返回 502 => 裸 502 会把额度 429 /
-     *   上游 500 / 业务错（如 list is not iterable）一律误标成墙钟 => 用户恒看「一次生成超时」。
+     *   4) M1 兜底收紧：仅 504/524，或文案明确 CF/网关超时；裸 HTTP 502 不判墙钟
+     *      （/api/llm-chat 业务失败也返回 502）
      */
     function classifyWallClock(j, status) {
       j = j || {};
@@ -2604,7 +2604,76 @@
       if (ueKind) return ueKind === "timeout" || ueKind === "network";
       if (hasUpstreamStruct(j)) return false;
       var st = Number(status || 0);
-      return st === 502 || st === 504 || st === 524;
+      if (st === 504 || st === 524) return true;
+      return false;
+    }
+
+    /** FIX6-A：客户端失败详情（host/model/HTTP/class + message） */
+    function formatFailureDetailLine(j, pack) {
+      j = j || {};
+      pack = pack || {};
+      var ue = j.upstreamError;
+      var host =
+        (ue && String(ue.host || "")) ||
+        (j.model && j.model.baseUrl
+          ? (function () {
+              try {
+                return new URL(String(j.model.baseUrl)).host || "";
+              } catch (e0) {
+                return "";
+              }
+            })()
+          : "") ||
+        "unknown";
+      var model =
+        (j.model && (j.model.modelId || j.model.label)) || "unknown";
+      var httpStatus =
+        Number(
+          j.upstreamStatus ||
+            (ue && ue.status) ||
+            pack.status ||
+            0
+        ) || 0;
+      var fc = String(j.failureClass || "upstream_http");
+      var msg = String(j.error || "").trim();
+      return (
+        "host=" +
+        host +
+        " model=" +
+        model +
+        " HTTP=" +
+        httpStatus +
+        " class=" +
+        fc +
+        (msg ? " · " + msg : "")
+      );
+    }
+
+    function enrichStreamFailJ(base, lastStreamFail) {
+      base = base && typeof base === "object" ? base : {};
+      if (!lastStreamFail) {
+        if (!base.failureClass) {
+          base.failureClass = "upstream_http";
+        }
+        return base;
+      }
+      return Object.assign({}, base, {
+        failureClass:
+          base.failureClass ||
+          lastStreamFail.failureClass ||
+          "upstream_http",
+        upstreamStatus:
+          base.upstreamStatus != null
+            ? base.upstreamStatus
+            : lastStreamFail.upstreamStatus,
+        upstreamError: base.upstreamError || lastStreamFail.upstreamError,
+        model: base.model || lastStreamFail.model,
+        wallClockFail:
+          base.wallClockFail != null
+            ? base.wallClockFail
+            : lastStreamFail.wallClockFail,
+        error: base.error || lastStreamFail.error,
+      });
     }
 
     /** 是否带结构化上游信息（用于 M2：兜底强制赋值改条件化） */
@@ -2683,16 +2752,16 @@
         } catch (eLog) {}
         collapseAgentAfterReplyOnMobile();
       } else {
-        var errText = j.error || "";
-        if (!errText && j.upstreamStatus) errText = "HTTP " + j.upstreamStatus;
-        if (!errText && j.upstream) {
+        var errText = formatFailureDetailLine(j, pack);
+        if (!String(j.error || "").trim() && j.upstream) {
           try {
-            errText = JSON.stringify(j.upstream).slice(0, 240);
-          } catch (e2) {
-            errText = "";
-          }
+            errText =
+              errText +
+              " · " +
+              JSON.stringify(j.upstream).slice(0, 120);
+          } catch (e2) {}
         }
-        if (!errText) {
+        if (!errText || errText.indexOf("class=") < 0) {
           errText = pack.ok
             ? t("上游返回空内容或无法解析", "Empty or unreadable upstream reply")
             : t("请求失败（无详细错误）", "Request failed (no detail)");
@@ -3133,6 +3202,19 @@
         var buf = "";
         var donePayload = null;
         var sawDelta = false;
+        var lastStreamFail = null;
+
+        function absorbStreamFail(data) {
+          if (!data || typeof data !== "object" || data.success) return;
+          lastStreamFail = {
+            failureClass: data.failureClass || "upstream_http",
+            upstreamStatus: data.upstreamStatus,
+            upstreamError: data.upstreamError,
+            model: data.model,
+            wallClockFail: data.wallClockFail,
+            error: data.error,
+          };
+        }
 
         function dispatchBlock(block) {
           if (!block || block.charAt(0) === ":") return;
@@ -3164,11 +3246,18 @@
             if (hooks.onDelta) hooks.onDelta(String((data && data.text) || ""));
           } else if (ev === "done") {
             donePayload = data;
+            absorbStreamFail(data);
           } else if (ev === "error") {
             donePayload = {
               success: false,
               error: (data && data.error) || "stream error",
+              failureClass:
+                (data && data.failureClass) || "upstream_http",
+              upstreamStatus: data && data.upstreamStatus,
+              upstreamError: data && data.upstreamError,
+              model: data && data.model,
             };
+            absorbStreamFail(donePayload);
           }
         }
 
@@ -3183,10 +3272,11 @@
             if (chunk.done) {
               if (buf.trim()) dispatchBlock(buf);
               if (donePayload) {
+                var doneJ = enrichStreamFailJ(donePayload, lastStreamFail);
                 return {
                   ok: !!donePayload.success,
                   status: donePayload.success ? 200 : 502,
-                  j: donePayload,
+                  j: doneJ,
                   streamed: true,
                   sawDelta: sawDelta,
                   turnId: turnId,
@@ -3195,14 +3285,17 @@
               return maybeResume({
                 ok: false,
                 status: r.status || 0,
-                j: {
-                  success: false,
-                  error: t(
-                    "流式连接结束但未收到结果",
-                    "Stream ended without a result"
-                  ),
-                  turnId: turnId,
-                },
+                j: enrichStreamFailJ(
+                  {
+                    success: false,
+                    error: t(
+                      "流式连接结束但未收到结果",
+                      "Stream ended without a result"
+                    ),
+                    turnId: turnId,
+                  },
+                  lastStreamFail
+                ),
                 streamed: true,
                 turnId: turnId,
               });
@@ -3214,12 +3307,17 @@
         return pump().catch(function (err) {
           var fallback = {
             ok: false,
-            status: 0,
-            j: {
-              success: false,
-              error: String((err && err.message) || err || "stream failed"),
-              turnId: turnId,
-            },
+            status: lastStreamFail && lastStreamFail.upstreamStatus
+              ? lastStreamFail.upstreamStatus
+              : 0,
+            j: enrichStreamFailJ(
+              {
+                success: false,
+                error: String((err && err.message) || err || "stream failed"),
+                turnId: turnId,
+              },
+              lastStreamFail
+            ),
             streamed: true,
             turnId: turnId,
           };
@@ -3345,10 +3443,11 @@
         : [];
       var failReason = ctx.failReason || "";
       var failStatus = ctx.failStatus || 0;
-      var failClass = ctx.failClass || "";
+      var generateFailClass = String(ctx.failClass || "");
+      var failClass = generateFailClass;
 
       setThinkingBusy(4, {
-        verbose: recoverBannerVerbose(failClass, failReason),
+        verbose: recoverBannerVerbose(generateFailClass, failReason),
         badge: pipeTag + " · 恢复",
       });
 
@@ -3385,9 +3484,6 @@
         })
         .then(function (planPack) {
           var pj = (planPack && planPack.j) || {};
-          if (pj.failureClass) {
-            failClass = pj.failureClass;
-          }
           allNotes = mergeNotes(allNotes, pj.notes);
           allNotes.push(
             t(
@@ -3410,7 +3506,8 @@
           }
           var steps = Array.isArray(pj.steps) ? pj.steps : [];
           if (!steps.length) {
-            var planFailClass = pj.failureClass || failClass || "upstream_http";
+            var planFailClass =
+              pj.failureClass || generateFailClass || "upstream_http";
             applyAssistantPack(
               {
                 ok: false,
@@ -3436,7 +3533,7 @@
           var i = 0;
           function nextStep() {
             if (i >= steps.length) {
-              var endClass = failClass || pj.failureClass || "upstream_http";
+              var endClass = generateFailClass || "upstream_http";
               applyAssistantPack(
                 {
                   ok: false,
@@ -3585,28 +3682,23 @@
                 // 本步生成仍失败：若还是墙钟且还有后续步骤则继续；否则结束
                 allNotes.push(
                   t(
-                    "恢复生成失败：" + (cj.error || "error"),
-                    "Recovery generate failed: " + (cj.error || "error")
+                    "恢复生成失败：" + formatFailureDetailLine(cj, chatPack),
+                    "Recovery generate failed: " +
+                      formatFailureDetailLine(cj, chatPack)
                   )
                 );
                 if (i < steps.length) return nextStep();
-                if (!cj.wallClockFail && isWallClockFail(chatPack)) {
-                  cj.wallClockFail = true;
+                if (!cj.failureClass) {
+                  cj.failureClass =
+                    cj.failureClass ||
+                    (isWallClockFail(chatPack)
+                      ? "wall_clock"
+                      : generateFailClass || "upstream_http");
                 }
-                // M2：兜底强制赋值改条件化——
-                //   仅当「拿不到任何结构化上游信息」时才兜底判墙钟
-                //   （CF HTML 502 等：函数未执行 => 包里没有任何字段可依据）；
-                //   有 upstreamError 且 kind ∉ {timeout,network}（额度 429 / 上游 500 / 业务错）
-                //   => 不再伪装成「一次生成超时」，保留真实错误文案。
-                if (!cj.wallClockFail && !hasUpstreamStruct(cj)) {
+                if (cj.failureClass === "wall_clock") {
                   cj.wallClockFail = true;
-                  cj.error =
-                    (cj.error || "") +
-                    (cj.error ? " · " : "") +
-                    t(
-                      "恢复后仍超时/失败",
-                      "Still timed out/failed after recovery"
-                    );
+                } else if (isWallClockFail(chatPack)) {
+                  cj.wallClockFail = classifyWallClock(cj, chatPack.status);
                 }
                 chatPack.j = cj;
                 applyAssistantPack(chatPack, "");

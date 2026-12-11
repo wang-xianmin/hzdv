@@ -60,6 +60,7 @@ import {
   filterQueueBySkipped,
   afterGenerateAttemptSideEffects,
   appendUpstreamNote,
+  maybeSkipRepeatedBusinessFailure,
   warnUpstream,
   pinnedModelFailNote,
   reasoningOnlyUserError,
@@ -976,11 +977,10 @@ async function handleGenerateAttemptFailure(ctx) {
       )
     );
   } else {
-    ctx.notes.push(failNote(attempt, ctx.uiLang));
+    appendUpstreamNote(ctx.notes, result, target, ctx.uiLang);
   }
-  appendUpstreamNote(ctx.notes, result, ctx.uiLang);
 
-  const cont = shouldContinueAfterGenerateFailure(
+  let cont = shouldContinueAfterGenerateFailure(
     Object.assign({}, result, {
       _targetModelId: target && target.modelId,
     }),
@@ -988,6 +988,33 @@ async function handleGenerateAttemptFailure(ctx) {
     ctx.env,
     ctx.systemSettings
   );
+  if (
+    !cont &&
+    failureClassFromResult(result) === "upstream_business" &&
+    isChatFallbackUnavailableEnabled(ctx.env, ctx.systemSettings)
+  ) {
+    cont = true;
+  }
+  if (
+    maybeSkipRepeatedBusinessFailure(
+      result,
+      target,
+      ctx.skippedModelIds,
+      ctx.bizSkipState,
+      ctx.env,
+      ctx.systemSettings
+    )
+  ) {
+    cont = true;
+    ctx.notes.push(
+      ctx.uiLang === "en"
+        ? "Repeated same business error → skip " + (target.modelId || "")
+        : "连续同类业务错 → 跳过 " + (target.modelId || "")
+    );
+    if (ctx.api && ctx.api.send) {
+      ctx.api.send("note", { text: ctx.notes[ctx.notes.length - 1] });
+    }
+  }
   if (cont) {
     const skipNote =
       result.reasoningOnly || result.skippableReason === "reasoning_only"
@@ -1213,6 +1240,7 @@ async function streamAutoGenerate(env, ctx) {
 
     let lastFail = null;
     const skippedModelIds = new Set();
+    const bizSkipState = { lastSigByModel: new Map() };
     for (const item of queue) {
       if (!item || !item.target) continue;
       if (api.signal && api.signal.aborted) break;
@@ -1320,6 +1348,7 @@ async function streamAutoGenerate(env, ctx) {
         queueOriginal: ctx.queueOriginal || queue,
         tier2AdvanceState: ctx.tier2AdvanceState,
         skippedModelIds,
+        bizSkipState,
         systemSettings: ctx.systemSettings || {},
         uiLang: ctx.uiLang,
         api,
@@ -1667,6 +1696,7 @@ export async function handleLlmChat(env, body, reqOpts) {
           : "手选 tier2 回落队列（" + manualQueue.length + " 个候选）"
       );
       const mSkipped = new Set();
+      const manualBizSkip = { lastSigByModel: new Map() };
       const manualTier2Advance = { noted: false, enabled: true };
       manualAttempts = [];
       let lastManualFail = null;
@@ -1708,6 +1738,7 @@ export async function handleLlmChat(env, body, reqOpts) {
           queueOriginal: manualQueue.map((x) => x.target),
           tier2AdvanceState: manualTier2Advance,
           skippedModelIds: mSkipped,
+          bizSkipState: manualBizSkip,
           systemSettings,
           uiLang,
           api: null,
@@ -2402,6 +2433,7 @@ export async function handleLlmChat(env, body, reqOpts) {
   }
 
   const skippedModelIds = new Set();
+  const bizSkipState = { lastSigByModel: new Map() };
   for (const { target, via } of queue.slice(0, maxAttempts)) {
     const midSkip = String(target.modelId || "").trim();
     if (midSkip && skippedModelIds.has(midSkip)) continue;
@@ -2483,6 +2515,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       queueOriginal,
       tier2AdvanceState,
       skippedModelIds,
+      bizSkipState,
       systemSettings,
       uiLang,
       api: null,

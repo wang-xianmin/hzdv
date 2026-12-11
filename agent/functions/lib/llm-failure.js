@@ -144,19 +144,122 @@ export function filterQueueBySkipped(queue, skippedModelIds) {
   });
 }
 
-export function appendUpstreamNote(notes, result, uiLang) {
+function hostFromBaseUrl(baseUrl) {
+  try {
+    return new URL(String(baseUrl || "").trim()).host || "";
+  } catch (e) {
+    return "";
+  }
+}
+
+/** HTTP 200 业务错等同签名（本请求内连续命中则跳过该 modelId） */
+export function normalizeBusinessErrorSignature(result) {
+  if (!result || typeof result !== "object") return "";
+  const fc = failureClassFromResult(result);
+  if (fc !== "upstream_business" && fc !== "upstream_http") return "";
+  const ue = result.upstreamError;
+  const blob = (
+    String(result.error || "") +
+    " " +
+    (ue && ue.body ? String(ue.body) : "")
+  ).toLowerCase();
+  const known =
+    /list is not iterable|typeerror|cannot read propert|reasoning_only|upstream业务错误|上游业务错误/.exec(
+      blob
+    );
+  if (known) return "biz:" + known[0];
+  if (result.reasoningOnly || result.skippableReason === "reasoning_only") {
+    return "biz:reasoning_only";
+  }
+  if (ue && ue.kind === "business" && blob.trim()) {
+    return "biz:" + blob.replace(/\s+/g, " ").trim().slice(0, 96);
+  }
+  return "";
+}
+
+/**
+ * FIX6-A：失败详情（host / model / HTTP / failureClass + message）
+ */
+export function formatStructuredFailureDetail(result, target, uiLang) {
+  const ue = result && result.upstreamError;
+  const host =
+    (ue && String(ue.host || "").trim()) ||
+    hostFromBaseUrl(target && target.baseUrl) ||
+    "unknown";
+  const model =
+    String(
+      (target && (target.modelId || target.label)) ||
+        (result && result._targetModelId) ||
+        ""
+    ).trim() || "unknown";
+  const httpStatus =
+    Number(
+      (result && result.status) ||
+        (ue && ue.status) ||
+        0
+    ) || 0;
+  const failureClass = failureClassFromResult(result) || "upstream_http";
+  const message =
+    String((result && result.error) || "").trim() ||
+    (ue && ue.body ? String(ue.body).slice(0, 160) : "") ||
+    (uiLang === "en" ? "unknown error" : "未知错误");
+  const head =
+    uiLang === "en" ? "Failure detail: " : "失败详情：";
+  return (
+    head +
+    "host=" +
+    host +
+    " model=" +
+    model +
+    " HTTP=" +
+    httpStatus +
+    " class=" +
+    failureClass +
+    " · " +
+    message
+  );
+}
+
+export function appendUpstreamNote(notes, result, target, uiLang) {
   if (!result || result.ok) return;
+  notes.push(formatStructuredFailureDetail(result, target, uiLang));
   const ue = result.upstreamError;
   if (!ue || typeof ue !== "object") return;
   const body = ue.body ? String(ue.body).slice(0, 200) : "";
+  if (!body || String(result.error || "").includes(body.slice(0, 40))) return;
   notes.push(
-    (uiLang === "en" ? "Upstream error: " : "上游错误：") +
-      (ue.host || "?") +
-      " · HTTP " +
-      (Number(ue.status) || 0) +
-      (ue.kind ? " · " + ue.kind : "") +
-      (body ? " · " + body : "")
+    (uiLang === "en" ? "Upstream body: " : "上游体：") + body
   );
+}
+
+/**
+ * FIX6-D：同一 model 连续同类业务错 → 本请求跳过（不写 KV）
+ */
+export function maybeSkipRepeatedBusinessFailure(
+  result,
+  target,
+  skippedModelIds,
+  bizSkipState,
+  env,
+  systemSettings
+) {
+  if (!isChatFallbackUnavailableEnabled(env, systemSettings)) return false;
+  const sig = normalizeBusinessErrorSignature(result);
+  if (!sig) return false;
+  const mid = String((target && target.modelId) || "").trim();
+  if (!mid) return false;
+  const map =
+    bizSkipState && bizSkipState.lastSigByModel
+      ? bizSkipState.lastSigByModel
+      : null;
+  if (!map) return false;
+  const prev = map.get(mid);
+  if (prev === sig) {
+    skippedModelIds.add(mid);
+    return true;
+  }
+  map.set(mid, sig);
+  return false;
 }
 
 /** 结构化 warn；过滤 phone、截断 body */

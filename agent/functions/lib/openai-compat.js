@@ -206,6 +206,28 @@ export function detectReasoningOnly(data) {
   }
 }
 
+/** 业务错文案附上 model / provider，便于定位 OpenRouter 体错误 */
+export function annotateUpstreamBusinessError(error, model, data) {
+  const msg = String(error || "上游业务错误").trim();
+  const mid = String(model || "").trim() || "unknown";
+  let prov = "";
+  try {
+    const err = data && data.error;
+    if (err && typeof err === "object") {
+      if (err.provider) prov = String(err.provider);
+      else if (err.metadata && err.metadata.provider) {
+        prov = String(err.metadata.provider);
+      }
+    }
+    if (!prov && data && data.provider) prov = String(data.provider);
+  } catch (e) {
+    prov = "";
+  }
+  const bits = [msg, "model=" + mid];
+  if (prov) bits.push("provider=" + prov);
+  return bits.join(" · ");
+}
+
 /** HTTP 200 + error / code 业务错且无正文（非流 + 流结束整包共用） */
 export function businessErrorFromHttp200Body(data) {
   if (!data || typeof data !== "object") return null;
@@ -282,7 +304,11 @@ export function finalizeEmptyStreamOutcome(opts) {
       status: resStatus,
       text: "",
       latencyMs: Date.now() - started,
-      error: be.error,
+      error: annotateUpstreamBusinessError(
+        be.error,
+        opts.model,
+        data
+      ),
       viaProxy,
       upstreamError: buildUpstreamError({
         host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
@@ -431,12 +457,14 @@ export async function chatCompletions({
         };
       }
       if (looksLikeBusinessError(data)) {
+        const rawErr =
+          extractUpstreamError(data, res.status) || "上游业务错误";
         return {
           ok: false,
           status: res.status,
           data,
           latencyMs,
-          error: extractUpstreamError(data, res.status) || "上游业务错误",
+          error: annotateUpstreamBusinessError(rawErr, model, data),
           upstreamError: buildUpstreamError({
             host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
             status: res.status,
@@ -446,12 +474,14 @@ export async function chatCompletions({
         };
       }
       if (data && data.error && !extractAssistantText(data)) {
+        const rawErr =
+          extractUpstreamError(data, res.status) || "上游业务错误";
         return {
           ok: false,
           status: res.status,
           data,
           latencyMs,
-          error: extractUpstreamError(data, res.status) || "上游业务错误",
+          error: annotateUpstreamBusinessError(rawErr, model, data),
           upstreamError: buildUpstreamError({
             host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
             status: res.status,
@@ -675,7 +705,7 @@ export async function chatCompletionsStream({
           status: res.status,
           text: "",
           latencyMs: Date.now() - started,
-          error: be.error,
+          error: annotateUpstreamBusinessError(be.error, model, data),
           viaProxy,
           upstreamError: buildUpstreamError({
             host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
@@ -809,6 +839,7 @@ export async function chatCompletionsStream({
       url,
       viaProxy,
       upstreamBaseUrl,
+      model,
     });
   } catch (e) {
     const isAbort = !!(e && e.name === "AbortError");
