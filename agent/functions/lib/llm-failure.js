@@ -5,9 +5,11 @@
 
 import {
   isQuotaError,
+  isTransientRateLimit,
   isModelUnavailable,
   advanceTier2Preference,
   formatTier2AdvanceNote,
+  formatThrottledNote,
 } from "./tier2-preference.js";
 
 export const REASONING_ONLY_ERROR_ZH =
@@ -72,6 +74,7 @@ export function failureClassFromResult(result) {
   const kind = ue && typeof ue === "object" ? String(ue.kind || "") : "";
   if (kind === "timeout" || kind === "network") return "wall_clock";
 
+  if (isTransientRateLimit(result)) return "upstream_http";
   if (isQuotaError(result)) return "quota";
 
   const status = Number(result.status);
@@ -91,6 +94,12 @@ export function failureClassFromResult(result) {
 
 export function buildGenerateAttempt(target, via, result) {
   const reply = String((result && (result.reply || result.text)) || "").trim();
+  let failKind = "";
+  if (result && !result.ok && !reply) {
+    if (isTransientRateLimit(result)) failKind = "throttled";
+    else if (isQuotaError(result)) failKind = "quota";
+    else if (isModelUnavailable(result)) failKind = "unavail";
+  }
   return {
     label: target && target.label,
     modelId: target && target.modelId,
@@ -102,11 +111,13 @@ export function buildGenerateAttempt(target, via, result) {
     latencyMs: result && result.latencyMs,
     upstreamStatus: Number(result && result.status) || 0,
     usedVision: !!(result && result.usedVision),
+    failKind: failKind || undefined,
     skippable: !!(
       result &&
       (result.reasoningOnly ||
         result.skippableReason === "reasoning_only" ||
-        isModelUnavailable(result))
+        isModelUnavailable(result) ||
+        isTransientRateLimit(result))
     ),
   };
 }
@@ -126,6 +137,14 @@ export function shouldContinueAfterGenerateFailure(
     (result._targetModelId || result.modelId || "").trim()
   );
   if (result.reasoningOnly || result.skippableReason === "reasoning_only") {
+    if (id) skippedModelIds.add(id);
+    return isChatFallbackUnavailableEnabled(env, systemSettings);
+  }
+  if (isTransientRateLimit(result)) {
+    if (id) skippedModelIds.add(id);
+    return isChatFallbackUnavailableEnabled(env, systemSettings);
+  }
+  if (isQuotaError(result)) {
     if (id) skippedModelIds.add(id);
     return isChatFallbackUnavailableEnabled(env, systemSettings);
   }
@@ -308,6 +327,17 @@ export async function afterGenerateAttemptSideEffects(
   noteOpts
 ) {
   if (!result || typeof result !== "object") return null;
+  if (isTransientRateLimit(result)) {
+    if (noteOpts && noteOpts.notes) {
+      noteOpts.notes.push(
+        formatThrottledNote(
+          noteOpts.uiLang,
+          noteOpts.failedLabel || (target && (target.label || target.modelId))
+        )
+      );
+    }
+    return { wrote: false, transient: true };
+  }
   let kind = null;
   if (isQuotaError(result)) kind = "quota";
   else if (isModelUnavailable(result)) kind = "unavail";

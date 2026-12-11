@@ -45,6 +45,20 @@ const QUOTA_WORDS = [
   "欠费",
 ];
 
+/** 429 正文硬标记 ⇒ 真额度/日限耗尽（非瞬时分鐘限流） */
+const QUOTA_HARD_MARKERS = [
+  "free-models-per-day",
+  "daily limit",
+  "per day",
+  "per-day",
+  "insufficient credit",
+  "quota exhausted",
+  "insufficient_quota",
+  "exceeded your current quota",
+  "usage limit",
+  "credit balance",
+];
+
 /**
  * 显式排除标记（先于白名单判定；命中即非额度类）。
  * 这些都是「人工修复面」或「瞬时/配置面」错误，自动跳过会掩盖问题。
@@ -169,22 +183,40 @@ function collectHaystack(result) {
 }
 
 /**
+ * 429 是否带「日限/余额耗尽」硬标记；无正文 ⇒ false（按瞬时限流处理，FIX8-D）
+ */
+export function hasQuotaHardMarker(result) {
+  const hay = collectHaystack(result).toLowerCase();
+  if (!hay.trim()) return false;
+  for (const marker of QUOTA_HARD_MARKERS) {
+    if (hay.indexOf(String(marker).toLowerCase()) >= 0) return true;
+  }
+  return false;
+}
+
+/**
+ * FIX8：瞬时分鐘限流（429 且无硬标记；含缺 body）
+ */
+export function isTransientRateLimit(result) {
+  if (!result || typeof result !== "object") return false;
+  if (Number(result.status) !== 429) return false;
+  return !hasQuotaHardMarker(result);
+}
+
+/**
  * 额度类判别（唯一分类函数）。
  *
  * 顺序：先排除，后白名单。
- *   1. status===429            → 额度（恒真）
- *   2. status===0 / 非有限    → 非额度（超时 / 网络 / 缺密钥）
- *   3. status===401 / 403     → 非额度（密钥 / 权限，人工修复面）
- *   4. status>=500            → 非额度（瞬时）
- *   5. status!==200           → 非额度（参数错、模型名错）
- *   6. 命中显式排除标记        → 非额度
- *   7. 命中白名单词            → 额度
- *   8. 兜底                   → 非额度（宁少拨不过拨）
+ *   1. status===402            → 额度
+ *   2. status===429            → 仅当正文含硬标记（否则 isTransientRateLimit）
+ *   3. status===0 / 非有限    → 非额度
+ *   …
  */
 export function isQuotaError(result) {
   if (!result || typeof result !== "object") return false;
   const status = Number(result.status);
-  if (status === 429) return true;
+  if (status === 402) return true;
+  if (status === 429) return hasQuotaHardMarker(result);
   if (!Number.isFinite(status) || status === 0) return false;
   if (status === 401 || status === 403) return false;
   if (status >= 500) return false;
@@ -519,4 +551,12 @@ export function formatTier2AdvanceNote(adv, uiLang, failedLabel) {
   return uiLang === "en"
     ? "Tier2 pointer (withdrawn): " + name + " → prefer " + adv.nextId
     : "Tier2 指针（撤档）：" + name + " 不可用 → 首选 " + adv.nextId;
+}
+
+/** FIX8-C：瞬时限流说明（不写 KV） */
+export function formatThrottledNote(uiLang, failedLabel) {
+  const name = failedLabel || "?";
+  return uiLang === "en"
+    ? "Rate limited (429, transient): " + name + " — try next candidate this turn (pointer unchanged)"
+    : "被限流(429，瞬时)：" + name + " — 本轮回换候选（指针未动）";
 }

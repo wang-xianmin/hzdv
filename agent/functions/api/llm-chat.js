@@ -50,6 +50,7 @@ import {
   readTier2Preference,
   rotateTier2Queue,
   isQuotaError,
+  isTransientRateLimit,
   collectTier2Identities,
   readTier2WithdrawnIds,
   omitWithdrawnTier2FromQueue,
@@ -1021,14 +1022,31 @@ async function handleGenerateAttemptFailure(ctx) {
     }
   }
   if (cont) {
-    const skipNote =
-      result.reasoningOnly || result.skippableReason === "reasoning_only"
-        ? ctx.uiLang === "en"
+    let skipNote;
+    if (isTransientRateLimit(result)) {
+      skipNote =
+        ctx.uiLang === "en"
+          ? "Rate limited (429) → skip " + (target.modelId || "") + " this turn"
+          : "被限流(429) → 本轮回换 " + (target.modelId || "");
+    } else if (isQuotaError(result)) {
+      skipNote =
+        ctx.uiLang === "en"
+          ? "Quota exhausted → skip " + (target.modelId || "") + " this turn"
+          : "额度耗尽 → 本轮回换 " + (target.modelId || "");
+    } else if (
+      result.reasoningOnly ||
+      result.skippableReason === "reasoning_only"
+    ) {
+      skipNote =
+        ctx.uiLang === "en"
           ? "Reasoning-only → skip model " + (target.modelId || "")
-          : "仅思考内容 → 跳过模型 " + (target.modelId || "")
-        : ctx.uiLang === "en"
+          : "仅思考内容 → 跳过模型 " + (target.modelId || "");
+    } else {
+      skipNote =
+        ctx.uiLang === "en"
           ? "Model unavailable (404) → skip " + (target.modelId || "")
           : "模型不可用(404) → 跳过 " + (target.modelId || "");
+    }
     ctx.notes.push(skipNote);
     if (ctx.api && ctx.api.send) ctx.api.send("note", { text: skipNote });
   }
