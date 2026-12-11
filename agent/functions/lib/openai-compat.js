@@ -15,6 +15,31 @@ export function normalizeBaseUrl(baseUrl) {
     .replace(/\/+$/, "");
 }
 
+/** 请求体是否包含 reasoning 扩展字段 */
+export function extraBodyHasReasoning(extraBody) {
+  return !!(extraBody && typeof extraBody === "object" && extraBody.reasoning);
+}
+
+/**
+ * HTTP 400 因未知 reasoning 字段拒收时，可去掉 extraBody 重试一次。
+ */
+export function shouldRetryWithoutReasoning400(
+  status,
+  errText,
+  rawText,
+  extraBody
+) {
+  if (Number(status) !== 400) return false;
+  if (!extraBodyHasReasoning(extraBody)) return false;
+  const low = (String(errText || "") + " " + String(rawText || "")).toLowerCase();
+  if (!/reasoning/.test(low)) return false;
+  return (
+    /unknown name/.test(low) ||
+    /invalid_argument/.test(low) ||
+    /invalid argument/.test(low)
+  );
+}
+
 /**
  * OpenAI 兼容根路径：去掉误填的 /chat/completions，并补上 /v1。
  * llm-proxy 只挂 POST /v1/chat/completions；缺 /v1 会直接 HTTP 404。
@@ -340,116 +365,126 @@ export async function chatCompletions({
       headers["X-Upstream-Base-Url"] = normalizeBaseUrl(upstreamBaseUrl);
       headers["X-Upstream-Api-Key"] = String(upstreamApiKey);
     }
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model,
-        messages: messages || [{ role: "user", content: "ping" }],
-        temperature,
-        max_tokens,
-        ...(extraBody || {}),
-      }),
-      signal: ctrl ? ctrl.signal : undefined,
-    });
-    const latencyMs = Date.now() - started;
-    let data = null;
-    const text = await res.text();
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch (e) {
-      data = { raw: String(text).slice(0, 800) };
-    }
-    if (!res.ok) {
-      let err = extractUpstreamError(data, res.status) || "HTTP " + res.status;
+    let activeExtra = extraBody;
+    let droppedReasoningRetry = false;
+    for (let pass = 0; pass < 2; pass++) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: messages || [{ role: "user", content: "ping" }],
+          temperature,
+          max_tokens,
+          ...(activeExtra || {}),
+        }),
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      const latencyMs = Date.now() - started;
+      let data = null;
+      const text = await res.text();
       try {
-        const path = new URL(url).pathname;
-        if (res.status === 404) {
-          err += " @ " + path;
-          if (/\/chat\/completions\/chat\/completions$/i.test(path)) {
-            err +=
-              "（基址勿含 /chat/completions，应类似 https://intent.hzdv.net/v1）";
-          } else if (path === "/chat/completions") {
-            err += "（基址须带 /v1，如 https://llm.hzdv.net/v1）";
-          }
-        } else if (
-          res.status === 401 &&
-          /invalid api key|unauthorized/i.test(err)
+        data = text ? JSON.parse(text) : null;
+      } catch (e) {
+        data = { raw: String(text).slice(0, 800) };
+      }
+      if (!res.ok) {
+        let err = extractUpstreamError(data, res.status) || "HTTP " + res.status;
+        if (
+          !droppedReasoningRetry &&
+          shouldRetryWithoutReasoning400(res.status, err, text, activeExtra)
         ) {
-          err += " · 与 VPS 服务密钥不一致？";
+          droppedReasoningRetry = true;
+          activeExtra = null;
+          continue;
         }
-      } catch (e) {}
+        try {
+          const path = new URL(url).pathname;
+          if (res.status === 404) {
+            err += " @ " + path;
+            if (/\/chat\/completions\/chat\/completions$/i.test(path)) {
+              err +=
+                "（基址勿含 /chat/completions，应类似 https://intent.hzdv.net/v1）";
+            } else if (path === "/chat/completions") {
+              err += "（基址须带 /v1，如 https://llm.hzdv.net/v1）";
+            }
+          } else if (
+            res.status === 401 &&
+            /invalid api key|unauthorized/i.test(err)
+          ) {
+            err += " · 与 VPS 服务密钥不一致？";
+          }
+        } catch (e) {}
+        return {
+          ok: false,
+          status: res.status,
+          data,
+          latencyMs,
+          error: err,
+          reasoningRetryDropped: droppedReasoningRetry,
+          upstreamError: buildUpstreamError({
+            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+            status: res.status,
+            body: text.slice(0, 200),
+            kind: "http",
+          }),
+        };
+      }
+      if (looksLikeBusinessError(data)) {
+        return {
+          ok: false,
+          status: res.status,
+          data,
+          latencyMs,
+          error: extractUpstreamError(data, res.status) || "上游业务错误",
+          upstreamError: buildUpstreamError({
+            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+            status: res.status,
+            body: JSON.stringify(data == null ? {} : data).slice(0, 200),
+            kind: "business",
+          }),
+        };
+      }
+      if (data && data.error && !extractAssistantText(data)) {
+        return {
+          ok: false,
+          status: res.status,
+          data,
+          latencyMs,
+          error: extractUpstreamError(data, res.status) || "上游业务错误",
+          upstreamError: buildUpstreamError({
+            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+            status: res.status,
+            body: JSON.stringify(data == null ? {} : data).slice(0, 200),
+            kind: "business",
+          }),
+        };
+      }
+      if (detectReasoningOnly(data)) {
+        return {
+          ok: false,
+          status: res.status,
+          data,
+          latencyMs,
+          error: "reasoning_only",
+          reasoningOnly: true,
+          skippableReason: "reasoning_only",
+          upstreamError: buildUpstreamError({
+            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+            status: res.status,
+            body: "",
+            kind: "business",
+          }),
+        };
+      }
       return {
-        ok: false,
+        ok: true,
         status: res.status,
         data,
         latencyMs,
-        error: err,
-        upstreamError: buildUpstreamError({
-          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
-          status: res.status,
-          body: text.slice(0, 200),
-          kind: "http",
-        }),
+        reasoningRetryDropped: droppedReasoningRetry,
       };
     }
-    if (looksLikeBusinessError(data)) {
-      return {
-        ok: false,
-        status: res.status,
-        data,
-        latencyMs,
-        error: extractUpstreamError(data, res.status) || "上游业务错误",
-        upstreamError: buildUpstreamError({
-          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
-          status: res.status,
-          body: JSON.stringify(data == null ? {} : data).slice(0, 200),
-          kind: "business",
-        }),
-      };
-    }
-    // 上游 HTTP 200 但 body 带 error（OpenRouter 等把 provider 侧 JS 崩溃泄漏进响应体）：
-    //   {"error":{"message":"list is not iterable"}}
-    // looksLikeBusinessError（L129-136）只认 data.code ⇒ 无 code 字段时整条业务错分支落空，
-    //   直接落到下面的 { ok:true } ⇒ 空内容 + 无 upstreamError
-    //   ⇒ 客户端 classifyWallClock 拿不到结构化信息 ⇒ M1 裸 502 兜底判墙钟 ⇒ 用户恒看「一次生成超时」。
-    // 判据（两者缺一不可）：
-    //   ① data.error 存在 ⇒ 上游确实在报错
-    //   ② extractAssistantText(data) 为空 ⇒ 本次响应确实没有可用的助手内容
-    //      （② 即防误伤闸：上游同时回 error 字段与正常 choices 时，仍走成功分支）
-    if (data && data.error && !extractAssistantText(data)) {
-      return {
-        ok: false,
-        status: res.status,
-        data,
-        latencyMs,
-        error: extractUpstreamError(data, res.status) || "上游业务错误",
-        upstreamError: buildUpstreamError({
-          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
-          status: res.status,
-          body: JSON.stringify(data == null ? {} : data).slice(0, 200),
-          kind: "business",
-        }),
-      };
-    }
-    if (detectReasoningOnly(data)) {
-      return {
-        ok: false,
-        status: res.status,
-        data,
-        latencyMs,
-        error: "reasoning_only",
-        reasoningOnly: true,
-        skippableReason: "reasoning_only",
-        upstreamError: buildUpstreamError({
-          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
-          status: res.status,
-          body: "",
-          kind: "business",
-        }),
-      };
-    }
-    return { ok: true, status: res.status, data, latencyMs };
   } catch (e) {
     const latencyMs = Date.now() - started;
     const isAbort = !!(e && e.name === "AbortError");
@@ -562,43 +597,59 @@ export async function chatCompletionsStream({
       headers["X-Upstream-Base-Url"] = normalizeBaseUrl(upstreamBaseUrl);
       headers["X-Upstream-Api-Key"] = String(upstreamApiKey);
     }
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model,
-        messages: messages || [],
-        temperature,
-        max_tokens,
-        stream: true,
-        // 展开放最后 ⇒ 语义与 chatCompletions L165 一致（extraBody 可覆盖既有键）
-        ...(extraBody || {}),
-      }),
-      signal: ctrl ? ctrl.signal : signal || undefined,
-    });
-
-    if (!res.ok) {
-      const text = await res.text();
-      let data = null;
-      try {
-        data = text ? JSON.parse(text) : null;
-      } catch (e) {
-        data = { raw: String(text).slice(0, 800) };
-      }
-      return {
-        ok: false,
-        status: res.status,
-        text: "",
-        latencyMs: Date.now() - started,
-        error: extractUpstreamError(data, res.status) || "HTTP " + res.status,
-        viaProxy,
-        upstreamError: buildUpstreamError({
-          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
-          status: res.status,
-          body: text.slice(0, 200),
-          kind: "http",
+    let activeExtra = extraBody;
+    let droppedReasoningRetry = false;
+    let res = null;
+    for (let pass = 0; pass < 2; pass++) {
+      res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: messages || [],
+          temperature,
+          max_tokens,
+          stream: true,
+          ...(activeExtra || {}),
         }),
-      };
+        signal: ctrl ? ctrl.signal : signal || undefined,
+      });
+
+      if (!res.ok) {
+        const text = await res.text();
+        let data = null;
+        try {
+          data = text ? JSON.parse(text) : null;
+        } catch (e) {
+          data = { raw: String(text).slice(0, 800) };
+        }
+        const errMsg =
+          extractUpstreamError(data, res.status) || "HTTP " + res.status;
+        if (
+          !droppedReasoningRetry &&
+          shouldRetryWithoutReasoning400(res.status, errMsg, text, activeExtra)
+        ) {
+          droppedReasoningRetry = true;
+          activeExtra = null;
+          continue;
+        }
+        return {
+          ok: false,
+          status: res.status,
+          text: "",
+          latencyMs: Date.now() - started,
+          error: errMsg,
+          reasoningRetryDropped: droppedReasoningRetry,
+          viaProxy,
+          upstreamError: buildUpstreamError({
+            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+            status: res.status,
+            body: text.slice(0, 200),
+            kind: "http",
+          }),
+        };
+      }
+      break;
     }
 
     if (!res.body || typeof res.body.getReader !== "function") {

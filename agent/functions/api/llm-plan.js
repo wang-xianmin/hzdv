@@ -308,7 +308,10 @@ export async function onRequest(context) {
       temperature: 0.1,
       max_tokens: 280,
       timeoutMs: planTimeoutMs,
-      extraBody: effortBody(target),
+      extraBody: effortBody(target, {
+        baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
+        upstreamBaseUrl: proxy ? target.baseUrl : null,
+      }),
     });
     raw = extractAssistantText(result.data) || "";
     if (result.ok && raw.trim()) break;
@@ -414,26 +417,33 @@ export async function onRequest(context) {
     }
   }
 
-  return jsonResponse({
-    success: true,
-    phase: "plan",
-    steps,
-    notes,
-    fallback,
-    raw: raw ? String(raw).slice(0, 600) : "",
-    latencyMs: result.latencyMs || 0,
-    // 新增可选键：规划阶段的上游状态 / 结构化错误
-    //   （upstreamError 成功时为 undefined => JSON 丢弃 => 旧客户端零感知）
-    upstreamStatus: result.status || 0,
-    upstreamError: result.ok ? undefined : result.upstreamError,
-    failureClass: failureClassFromResult(result) || (result.ok ? "ok" : "upstream_http"),
-    recoverUseAuto: isRecoverUseAutoEnabled(env, systemSettings),
-    model: {
+  const plannerLlmOk = !!(result.ok && String(raw).trim());
+  const planFailureClass = plannerLlmOk
+    ? "ok"
+    : failureClassFromResult(result) || "upstream_http";
+
+  return jsonResponse(
+    {
+      success: plannerLlmOk,
+      phase: "plan",
+      steps,
+      notes,
+      fallback,
+      raw: raw ? String(raw).slice(0, 600) : "",
+      latencyMs: result.latencyMs || 0,
+      upstreamStatus: Number(result.status) || 0,
+      upstreamError: plannerLlmOk ? undefined : result.upstreamError,
+      failureClass: planFailureClass,
+      error: plannerLlmOk ? undefined : result.error || "Planner LLM failed",
+      recoverUseAuto: isRecoverUseAutoEnabled(env, systemSettings),
+      model: {
       id: target.id || null,
       label: target.label,
       modelId: target.modelId,
       tier: target.tier,
       via: "plan→tier" + target.tier,
     },
-  });
+  },
+    plannerLlmOk ? 200 : 502
+  );
 }

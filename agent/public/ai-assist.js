@@ -2171,17 +2171,20 @@
     }
   }
 
+  var MERGE_NOTES_CAP = 48;
+  var PIPELINE_NOTE_MAX_LINES = 64;
+
   function formatPipelineNote(j) {
     if (!wantPipelineTrace()) return "";
     var lines = [];
     var notes = Array.isArray(j && j.notes) ? j.notes : [];
     notes.forEach(function (n, i) {
-      if (!n) return;
-      lines.push(i + 1 + ". " + String(n));
+      if (!n || lines.length >= PIPELINE_NOTE_MAX_LINES) return;
+      lines.push(i + 1 + ". " + String(n).slice(0, 500));
     });
     var attempts = Array.isArray(j && j.attempts) ? j.attempts : [];
     attempts.forEach(function (a) {
-      if (!a) return;
+      if (!a || lines.length >= PIPELINE_NOTE_MAX_LINES) return;
       var mark = a.ok ? "✓" : "✗";
       var label = a.label || a.modelId || "?";
       var ms = a.latencyMs != null ? a.latencyMs + "ms" : "";
@@ -3284,32 +3287,68 @@
       for (var i = 0; i < arguments.length; i++) {
         var arr = arguments[i];
         if (!Array.isArray(arr)) continue;
-        arr.forEach(function (n) {
-          if (n && out.indexOf(n) === -1) out.push(n);
-        });
+        for (var k = 0; k < arr.length; k++) {
+          var n = arr[k];
+          if (!n) continue;
+          var s = String(n);
+          if (out.indexOf(s) === -1) out.push(s);
+          if (out.length >= MERGE_NOTES_CAP) return out;
+        }
       }
       return out;
     }
 
+    function recoverBannerVerbose(failClass, failReason) {
+      var fc = String(failClass || "");
+      if (fc === "wall_clock") {
+        return t(
+          "检测到超时，正在尝试自动拆步；若仍失败，请把问题拆成更小的几问…",
+          "Timeout detected — trying auto split; if it still fails, please ask smaller questions…"
+        );
+      }
+      if (fc === "quota") {
+        return t(
+          "额度不足导致失败，正在尝试自动拆步…",
+          "Quota limit hit — trying auto split…"
+        );
+      }
+      if (fc === "upstream_business" || fc === "upstream_http") {
+        return t(
+          "上游模型返回错误，正在尝试自动拆步…",
+          "Upstream model error — trying auto split…"
+        );
+      }
+      if (fc === "config") {
+        return t(
+          "模型配置不可用，正在尝试自动拆步…",
+          "Model configuration issue — trying auto split…"
+        );
+      }
+      if (/timeout|超时/i.test(String(failReason || ""))) {
+        return t(
+          "检测到超时，正在尝试自动拆步；若仍失败，请把问题拆成更小的几问…",
+          "Timeout detected — trying auto split; if it still fails, please ask smaller questions…"
+        );
+      }
+      return t(
+        "调用失败，正在尝试自动拆步…",
+        "Generate failed — trying auto split…"
+      );
+    }
+
     function runRecoverPlan(ctx) {
+      ctx = ctx && typeof ctx === "object" ? ctx : {};
       var intentObj = ctx.intentObj || null;
       var webCtx = ctx.webCtx || "";
-      var allNotes = ctx.allNotes || [];
+      var allNotes = Array.isArray(ctx.allNotes)
+        ? ctx.allNotes.slice(0, MERGE_NOTES_CAP)
+        : [];
       var failReason = ctx.failReason || "";
       var failStatus = ctx.failStatus || 0;
+      var failClass = ctx.failClass || "";
 
-      var recoverWall =
-        ctx.failClass === "wall_clock" || /timeout|超时/i.test(failReason);
       setThinkingBusy(4, {
-        verbose: recoverWall
-          ? t(
-              "检测到超时，正在尝试自动拆步；若仍失败，请把问题拆成更小的几问…",
-              "Timeout detected — trying auto split; if it still fails, please ask smaller questions…"
-            )
-          : t(
-              "调用失败，正在尝试自动拆步…",
-              "Generate failed — trying auto split…"
-            ),
+        verbose: recoverBannerVerbose(failClass, failReason),
         badge: pipeTag + " · 恢复",
       });
 
@@ -3346,6 +3385,9 @@
         })
         .then(function (planPack) {
           var pj = (planPack && planPack.j) || {};
+          if (pj.failureClass) {
+            failClass = pj.failureClass;
+          }
           allNotes = mergeNotes(allNotes, pj.notes);
           allNotes.push(
             t(
@@ -3367,14 +3409,16 @@
             });
           }
           var steps = Array.isArray(pj.steps) ? pj.steps : [];
-          if (!planPack || !planPack.ok || pj.success === false || !steps.length) {
+          if (!steps.length) {
+            var planFailClass = pj.failureClass || failClass || "upstream_http";
             applyAssistantPack(
               {
                 ok: false,
+                status: planPack && planPack.status,
                 j: {
                   success: false,
-                  wallClockFail: true,
-                  // 透传规划阶段的上游错误（修好补丁 b 后才有值）
+                  failureClass: planFailClass,
+                  wallClockFail: planFailClass === "wall_clock",
                   upstreamStatus: pj && pj.upstreamStatus,
                   upstreamError: pj && pj.upstreamError,
                   error:
@@ -3392,12 +3436,14 @@
           var i = 0;
           function nextStep() {
             if (i >= steps.length) {
+              var endClass = failClass || pj.failureClass || "upstream_http";
               applyAssistantPack(
                 {
                   ok: false,
                   j: {
                     success: false,
-                    wallClockFail: true,
+                    failureClass: endClass,
+                    wallClockFail: endClass === "wall_clock",
                     error: t(
                       "恢复分步已执行完毕但仍无有效回答",
                       "Recovery steps finished without a usable answer"
@@ -3914,6 +3960,7 @@
                         allNotes: cj.notes || allNotes,
                         failReason: cj.error || "",
                         failStatus: chatPack.status || 0,
+                        failClass: cj.failureClass || "",
                         catalogItems: catalogItems || [],
                       });
                     }

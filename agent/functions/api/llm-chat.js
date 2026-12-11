@@ -602,7 +602,10 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
     max_tokens: maxTokens,
     timeoutMs,
     // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
-    extraBody: effortBody(target),
+    extraBody: effortBody(target, {
+      baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
+      upstreamBaseUrl: proxy ? target.baseUrl : null,
+    }),
   });
   if (result.reasoningOnly || result.skippableReason === "reasoning_only") {
     return {
@@ -739,7 +742,10 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
     onDelta,
     signal: opts && opts.signal,
     // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
-    extraBody: effortBody(target),
+    extraBody: effortBody(target, {
+      baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
+      upstreamBaseUrl: proxy ? target.baseUrl : null,
+    }),
   });
   if (result && (result.reasoningOnly || result.skippableReason === "reasoning_only")) {
     return {
@@ -1676,7 +1682,13 @@ export async function handleLlmChat(env, body, reqOpts) {
           ocr,
           useVision,
           web.webCtx || "",
-          { systemSettings, country, catalogCtx, history, uiLang }
+          {
+            systemSettings,
+            country,
+            catalogCtx,
+            history,
+            uiLang,
+          }
         );
         const okM = !!(r.ok && String(r.reply || "").trim());
         if (okM) {
@@ -1721,7 +1733,13 @@ export async function handleLlmChat(env, body, reqOpts) {
         ocr,
         useVision,
         web.webCtx || "",
-        { systemSettings, country, catalogCtx, history, uiLang }
+        {
+          systemSettings,
+          country,
+          catalogCtx,
+          history,
+          uiLang,
+        }
       );
     }
     if (result.usedVision) {
