@@ -45,6 +45,7 @@ import {
 } from "../lib/agent-persist.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
 import { effortBody } from "../lib/llm-effort.js";
+import { resolveGenerateMaxTokens } from "../lib/llm-reasoning-budget.js";
 import {
   readTier2Preference,
   rotateTier2Queue,
@@ -582,8 +583,10 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
   const timeoutMs =
     (opts && opts.timeoutMs) ||
     (proxy ? (wantVision ? 90000 : 60000) : wantVision ? 55000 : 28000);
-  const maxTokens =
-    (opts && opts.maxTokens) || (wantVision ? 2048 : 1024);
+  const maxTokens = resolveGenerateMaxTokens(
+    target,
+    (opts && opts.maxTokens) || (wantVision ? 2048 : 1024)
+  );
   const history = normalizeChatHistory(opts && opts.history);
   const result = await chatCompletions({
     baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
@@ -719,8 +722,10 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
   const timeoutMs =
     (opts && opts.timeoutMs) ||
     (proxy ? (wantVision ? 180000 : 150000) : wantVision ? 120000 : 90000);
-  const maxTokens =
-    (opts && opts.maxTokens) || (wantVision ? 2048 : 1024);
+  const maxTokens = resolveGenerateMaxTokens(
+    target,
+    (opts && opts.maxTokens) || (wantVision ? 2048 : 1024)
+  );
   const history = normalizeChatHistory(opts && opts.history);
   const onDelta = opts && typeof opts.onDelta === "function" ? opts.onDelta : null;
   const result = await chatCompletionsStream({

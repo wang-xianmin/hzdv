@@ -199,10 +199,21 @@ export function formatStructuredFailureDetail(result, target, uiLang) {
         0
     ) || 0;
   const failureClass = failureClassFromResult(result) || "upstream_http";
-  const message =
+  let message =
     String((result && result.error) || "").trim() ||
     (ue && ue.body ? String(ue.body).slice(0, 160) : "") ||
     (uiLang === "en" ? "unknown error" : "未知错误");
+  const reqMax = result && result.requestedMaxTokens;
+  const usage = result && result.completionUsage;
+  if (reqMax || usage) {
+    message +=
+      " · max_tokens=" +
+      (reqMax != null ? reqMax : "?") +
+      " completion_tokens=" +
+      (usage && usage.completion_tokens != null ? usage.completion_tokens : "?") +
+      " reasoning_tokens=" +
+      (usage && usage.reasoning_tokens != null ? usage.reasoning_tokens : "?");
+  }
   const head =
     uiLang === "en" ? "Failure detail: " : "失败详情：";
   return (

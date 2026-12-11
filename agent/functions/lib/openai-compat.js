@@ -186,6 +186,46 @@ function extractAssistantTextContentOnly(data) {
   }
 }
 
+/** OpenAI usage 摘要（含 reasoning_tokens） */
+export function extractCompletionUsage(data) {
+  const u = data && data.usage;
+  if (!u || typeof u !== "object") return null;
+  let reasoning = 0;
+  if (u.reasoning_tokens != null) {
+    reasoning = Number(u.reasoning_tokens) || 0;
+  } else if (u.completion_tokens_details && typeof u.completion_tokens_details === "object") {
+    reasoning = Number(u.completion_tokens_details.reasoning_tokens) || 0;
+  }
+  return {
+    completion_tokens: Number(u.completion_tokens) || 0,
+    reasoning_tokens: reasoning,
+    total_tokens: Number(u.total_tokens) || 0,
+  };
+}
+
+export function finishLengthReasoningOnly(data) {
+  try {
+    const ch = data && data.choices && data.choices[0];
+    if (!ch) return false;
+    const fr = String(ch.finish_reason || ch.finishReason || "");
+    if (fr !== "length") return false;
+    if (String(extractAssistantTextContentOnly(data) || "").trim()) return false;
+    return detectReasoningOnly(data);
+  } catch (e) {
+    return false;
+  }
+}
+
+function withTokenTelemetry(result, data, requestedMaxTokens) {
+  const out = result && typeof result === "object" ? Object.assign({}, result) : {};
+  if (requestedMaxTokens != null) {
+    out.requestedMaxTokens = Number(requestedMaxTokens) || 0;
+  }
+  const usage = extractCompletionUsage(data);
+  if (usage) out.completionUsage = usage;
+  return out;
+}
+
 /** particle 类：仅有 reasoning、无可见正文 */
 export function detectReasoningOnly(data) {
   try {
@@ -274,6 +314,7 @@ export function finalizeEmptyStreamOutcome(opts) {
       error: "reasoning_only",
       reasoningOnly: true,
       skippableReason: "reasoning_only",
+      sawReasoning: true,
       viaProxy,
       upstreamError: buildUpstreamError({
         host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
@@ -393,7 +434,9 @@ export async function chatCompletions({
     }
     let activeExtra = extraBody;
     let droppedReasoningRetry = false;
-    for (let pass = 0; pass < 2; pass++) {
+    let activeMax = max_tokens;
+    let tokenBudgetRetried = false;
+    for (let pass = 0; pass < 4; pass++) {
       const res = await fetch(url, {
         method: "POST",
         headers,
@@ -401,7 +444,7 @@ export async function chatCompletions({
           model,
           messages: messages || [{ role: "user", content: "ping" }],
           temperature,
-          max_tokens,
+          max_tokens: activeMax,
           ...(activeExtra || {}),
         }),
         signal: ctrl ? ctrl.signal : undefined,
@@ -441,20 +484,32 @@ export async function chatCompletions({
             err += " · 与 VPS 服务密钥不一致？";
           }
         } catch (e) {}
-        return {
-          ok: false,
-          status: res.status,
-          data,
-          latencyMs,
-          error: err,
-          reasoningRetryDropped: droppedReasoningRetry,
-          upstreamError: buildUpstreamError({
-            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+        return withTokenTelemetry(
+          {
+            ok: false,
             status: res.status,
-            body: text.slice(0, 200),
-            kind: "http",
-          }),
-        };
+            data,
+            latencyMs,
+            error: err,
+            reasoningRetryDropped: droppedReasoningRetry,
+            upstreamError: buildUpstreamError({
+              host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+              status: res.status,
+              body: text.slice(0, 200),
+              kind: "http",
+            }),
+          },
+          data,
+          activeMax
+        );
+      }
+      if (
+        !tokenBudgetRetried &&
+        finishLengthReasoningOnly(data)
+      ) {
+        tokenBudgetRetried = true;
+        activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
+        continue;
       }
       if (looksLikeBusinessError(data)) {
         const rawErr =
@@ -491,29 +546,39 @@ export async function chatCompletions({
         };
       }
       if (detectReasoningOnly(data)) {
-        return {
-          ok: false,
+        return withTokenTelemetry(
+          {
+            ok: false,
+            status: res.status,
+            data,
+            latencyMs,
+            error: "reasoning_only",
+            reasoningOnly: true,
+            skippableReason: "reasoning_only",
+            tokenBudgetRetried,
+            upstreamError: buildUpstreamError({
+              host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+              status: res.status,
+              body: "",
+              kind: "business",
+            }),
+          },
+          data,
+          activeMax
+        );
+      }
+      return withTokenTelemetry(
+        {
+          ok: true,
           status: res.status,
           data,
           latencyMs,
-          error: "reasoning_only",
-          reasoningOnly: true,
-          skippableReason: "reasoning_only",
-          upstreamError: buildUpstreamError({
-            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
-            status: res.status,
-            body: "",
-            kind: "business",
-          }),
-        };
-      }
-      return {
-        ok: true,
-        status: res.status,
+          reasoningRetryDropped: droppedReasoningRetry,
+          tokenBudgetRetried,
+        },
         data,
-        latencyMs,
-        reasoningRetryDropped: droppedReasoningRetry,
-      };
+        activeMax
+      );
     }
   } catch (e) {
     const latencyMs = Date.now() - started;
@@ -618,6 +683,9 @@ export async function chatCompletionsStream({
   }
 
   try {
+    let activeMax = max_tokens;
+    let tokenBudgetRetried = false;
+    while (true) {
     const headers = {
       Authorization: "Bearer " + apiKey,
       "Content-Type": "application/json",
@@ -638,7 +706,7 @@ export async function chatCompletionsStream({
           model,
           messages: messages || [],
           temperature,
-          max_tokens,
+          max_tokens: activeMax,
           stream: true,
           ...(activeExtra || {}),
         }),
@@ -715,34 +783,49 @@ export async function chatCompletionsStream({
           }),
         };
       }
+      if (!tokenBudgetRetried && finishLengthReasoningOnly(data)) {
+        tokenBudgetRetried = true;
+        activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
+        continue;
+      }
       if (detectReasoningOnly(data)) {
-        return {
-          ok: false,
-          status: res.status,
-          text: "",
-          latencyMs: Date.now() - started,
-          error: "reasoning_only",
-          reasoningOnly: true,
-          skippableReason: "reasoning_only",
-          viaProxy,
-          upstreamError: buildUpstreamError({
-            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+        return withTokenTelemetry(
+          {
+            ok: false,
             status: res.status,
-            body: "",
-            kind: "business",
-          }),
-        };
+            text: "",
+            latencyMs: Date.now() - started,
+            error: "reasoning_only",
+            reasoningOnly: true,
+            skippableReason: "reasoning_only",
+            tokenBudgetRetried,
+            viaProxy,
+            upstreamError: buildUpstreamError({
+              host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+              status: res.status,
+              body: "",
+              kind: "business",
+            }),
+          },
+          data,
+          activeMax
+        );
       }
       const full = extractAssistantText(data).trim();
       if (onDelta && full) onDelta(full, full);
-      return {
-        ok: !!full,
-        status: res.status,
-        text: full,
-        latencyMs: Date.now() - started,
-        error: full ? undefined : "empty",
-        viaProxy,
-      };
+      return withTokenTelemetry(
+        {
+          ok: !!full,
+          status: res.status,
+          text: full,
+          latencyMs: Date.now() - started,
+          error: full ? undefined : "empty",
+          tokenBudgetRetried,
+          viaProxy,
+        },
+        data,
+        activeMax
+      );
     }
 
     const reader = res.body.getReader();
@@ -830,7 +913,7 @@ export async function chatCompletionsStream({
       };
     }
 
-    return finalizeEmptyStreamOutcome({
+    const streamOut = finalizeEmptyStreamOutcome({
       full,
       sawReasoning,
       resStatus: res.status,
@@ -841,6 +924,21 @@ export async function chatCompletionsStream({
       upstreamBaseUrl,
       model,
     });
+    if (
+      !tokenBudgetRetried &&
+      !streamOut.ok &&
+      (streamOut.skippableReason === "reasoning_only" || streamOut.sawReasoning)
+    ) {
+      tokenBudgetRetried = true;
+      activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
+      continue;
+    }
+    return withTokenTelemetry(
+      Object.assign({}, streamOut, { tokenBudgetRetried }),
+      null,
+      activeMax
+    );
+    }
   } catch (e) {
     const isAbort = !!(e && e.name === "AbortError");
     const msg = isAbort ? "请求超时" : String((e && e.message) || e);
