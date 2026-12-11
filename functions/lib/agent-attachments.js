@@ -320,13 +320,18 @@ export function readImageSize(bytes, mime) {
 /** 构建 attachments_json 契约项（N6 / P7 / Q3） */
 export function buildAttachmentMeta(input) {
   const src = input || {};
+  const captionRaw = String(src.caption == null ? "" : src.caption);
+  const ocrRaw = src.ocr_text != null ? String(src.ocr_text) : "";
+  let truncated = !!src.truncated;
+  if (captionRaw.length > ATTACH_CAPTION_MAX) truncated = true;
+  if (ocrRaw.length > ATTACH_OCR_MAX) truncated = true;
   const meta = {
     attachment_id: String(src.attachment_id || ""),
     r2_key: String(src.r2_key || ""),
     mime: String(src.mime || ""),
     bytes: Number(src.bytes) || 0,
     sha256: String(src.sha256 || ""),
-    caption: String(src.caption == null ? "" : src.caption).slice(0, ATTACH_CAPTION_MAX),
+    caption: captionRaw.slice(0, ATTACH_CAPTION_MAX),
     source: String(src.source || "user"),
     sort_order: Number(src.sort_order) || 1,
     created_at: Number(src.created_at) || nowMs(),
@@ -334,11 +339,8 @@ export function buildAttachmentMeta(input) {
   };
   if (src.width != null) meta.width = Number(src.width) || 0;
   if (src.height != null) meta.height = Number(src.height) || 0;
-  if (src.ocr_text) {
-    const ocr = String(src.ocr_text).slice(0, ATTACH_OCR_MAX);
-    meta.ocr_text = ocr;
-  }
-  if (src.truncated) meta.truncated = true;
+  if (ocrRaw) meta.ocr_text = ocrRaw.slice(0, ATTACH_OCR_MAX);
+  if (truncated) meta.truncated = true;
   return meta;
 }
 

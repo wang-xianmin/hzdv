@@ -202,7 +202,7 @@ export async function onRequest(context) {
   // 4b) 写前权威计数（维度内 ≤6；deleted 不计）
   if (qaId && kv) {
     const used = await countAttachmentStash(kv, stageStashPrefix(qaId));
-    if (used > ATTACH_MAX_PER_MESSAGE) {
+    if (used >= ATTACH_MAX_PER_MESSAGE) {
       return errorResponse(
         400,
         "ATTACH_LIMIT_EXCEEDED",

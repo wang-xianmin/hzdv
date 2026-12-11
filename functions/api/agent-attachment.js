@@ -1,10 +1,10 @@
 /**
- * GET /api/agent-attachment?key=<r2_key>&scope=chat|qa|gold&conversation_id=&qa_id=
+ * GET /api/agent-attachment?key=<r2_key>&scope=chat|qa|gold&conversation_id=&qa_id=&gold_id=
  *
  * 附件读取代理（草案 R8 §11）：
  * - 强制会话（401 NO_SESSION_PHONE）+ 用户记录全链；
  * - scope=chat：会话 owner 或超管；scope=qa：QA owner / 审核岗 / 超管；scope=gold：仅审核岗 + 超管；
- * - 超管访问写审计；
+ * - 超管/审核岗读 QA、gold 附件写审计（action=qa_attach_read / gold_attach_read）；
  * - 支持 Range；禁公开长缓存。
  */
 
@@ -46,6 +46,7 @@ export async function onRequest(context) {
   const scope = String(url.searchParams.get("scope") || "chat").trim();
   const conversationId = String(url.searchParams.get("conversation_id") || "").trim();
   const qaId = String(url.searchParams.get("qa_id") || "").trim();
+  const goldIdParam = String(url.searchParams.get("gold_id") || "").trim();
   if (!key) return jsonResponse({ success: false, error: "缺少 key" }, 400);
   if (key.indexOf("..") >= 0 || key.charAt(0) === "/") {
     return jsonResponse({ success: false, error: "非法 key" }, 400);
@@ -72,11 +73,30 @@ export async function onRequest(context) {
     if (key.indexOf("agent/gold/") !== 0) {
       return jsonResponse({ success: false, error: "非法 key" }, 400);
     }
+    let goldId = goldIdParam;
+    if (!goldId) {
+      const rest = key.slice("agent/gold/".length);
+      goldId = rest.split("/")[0] || "";
+    }
+    if (ops && d1) {
+      await writeAdminAudit(d1, {
+        admin_phone: session.phone,
+        action: "gold_attach_read",
+        target_type: "qa_gold",
+        target_id: goldId,
+        ip: request.headers.get("cf-connecting-ip") || "",
+        user_agent: request.headers.get("user-agent") || "",
+        note: key,
+      }).catch(() => {});
+    }
   } else if (scope === "qa") {
     if (!qaId) return jsonResponse({ success: false, error: "缺少 qa_id" }, 400);
     if (!d1) return jsonResponse({ success: false, error: "D1 not configured" }, 503);
     const qa = await getEnterpriseQa(d1, qaId);
     if (!qa) return jsonResponse({ success: false, error: "QA 不存在" }, 404);
+    if (qa.deleted_at != null) {
+      return jsonResponse({ success: false, error: "QA 已软删" }, 410);
+    }
     const owned = String(qa.user_phone || "") === session.phone;
     if (!owned && !ops) return jsonResponse({ success: false, error: "Forbidden" }, 403);
     // key 必须归属该 qa_id（最终键或该 qa 的 staging 键），防跨 QA 读取
@@ -86,10 +106,10 @@ export async function onRequest(context) {
     ) {
       return jsonResponse({ success: false, error: "非法 key" }, 400);
     }
-    if (superAdmin && d1) {
+    if (ops && d1) {
       await writeAdminAudit(d1, {
         admin_phone: session.phone,
-        action: "qa_attachment_read",
+        action: "qa_attach_read",
         target_type: "qa",
         target_id: qaId,
         ip: request.headers.get("cf-connecting-ip") || "",
@@ -104,7 +124,7 @@ export async function onRequest(context) {
     }
     if (!d1) return jsonResponse({ success: false, error: "D1 not configured" }, 503);
     const conv = await getConversation(d1, conversationId);
-    if (!conv) return jsonResponse({ success: false, error: "会话不存在" }, 404);
+    if (!conv) return jsonResponse({ success: false, error: "会话不存在或已删除" }, 404);
     const owned = String(conv.user_phone || "") === session.phone;
     if (!owned && !superAdmin) {
       return jsonResponse({ success: false, error: "Forbidden" }, 403);

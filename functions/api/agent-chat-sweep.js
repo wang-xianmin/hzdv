@@ -12,7 +12,12 @@
 
 import { pickD1Binding, pickR2Binding } from "../lib/cloudflare-bindings.js";
 import { pickKvBinding } from "../lib/kv-binding.js";
-import { ensureAgentChatTables, writeAdminAudit } from "../lib/agent-chat-store.js";
+import {
+  ensureAgentChatTables,
+  writeAdminAudit,
+  softDeleteConversation,
+  hardDeleteConversation,
+} from "../lib/agent-chat-store.js";
 import { ensureAgentQaTables } from "../lib/agent-qa-d1.js";
 
 const DEFAULT_LIMIT = 50;
@@ -215,6 +220,14 @@ function parsePurgeCursor(raw) {
   return { deleted_at: Number(parts[0]) || 0, id: String(parts[1] || "") };
 }
 
+function parseConvPurgeCursor(raw) {
+  if (!raw || !String(raw).startsWith("conv_purge:")) {
+    return { deleted_at: 0, id: "" };
+  }
+  const parts = String(raw).slice(11).split("|");
+  return { deleted_at: Number(parts[0]) || 0, id: String(parts[1] || "") };
+}
+
 function parseR2Cursor(raw) {
   if (!raw || !String(raw).startsWith("r2:")) return { prefix: "", list_cursor: "" };
   const rest = String(raw).slice(3);
@@ -244,6 +257,7 @@ export async function onRequest(context) {
   const dryRun = body.dry_run === true || body.dryRun === true;
   const limit = Math.min(MAX_LIMIT, Math.max(1, Number(body.limit) || DEFAULT_LIMIT));
   const purgeCursorRaw = String(body.purge_cursor || "").trim();
+  const convPurgeCursorRaw = String(body.conv_purge_cursor || "").trim();
   const r2CursorRaw = String(body.r2_cursor || body.cursor || "").trim();
   const adminPhone = String(env.MAINTENANCE_ADMIN_PHONE || "").trim();
 
@@ -357,6 +371,81 @@ export async function onRequest(context) {
     sample_soft: softDeleted.slice(0, 20),
     sample_hard: hardDeleted.slice(0, 20),
     next_purge_cursor: nextPurgeCursor,
+  };
+
+  // 1b) 会话大表保留期（仅 conversation.updated_at；消息随会话软删/硬删）
+  const convPurgeAfter = parseConvPurgeCursor(convPurgeCursorRaw);
+  const convExpired = assertD1(
+    await d1
+      .prepare(
+        `SELECT id, updated_at FROM agent_conversation
+          WHERE status = 'active'
+            AND updated_at IS NOT NULL
+            AND updated_at < ?
+          ORDER BY updated_at ASC
+          LIMIT ?`
+      )
+      .bind(now - keep, limit),
+    "conv_expired"
+  );
+  const convSoftDeleted = [];
+  for (const row of convExpired.results || []) {
+    if (!dryRun) await softDeleteConversation(d1, String(row.id));
+    convSoftDeleted.push({ id: row.id, updated_at: Number(row.updated_at) || 0 });
+  }
+  const convPurgeCandidates = assertD1(
+    await d1
+      .prepare(
+        `SELECT id, deleted_at FROM agent_conversation
+          WHERE status = 'deleted'
+            AND deleted_at IS NOT NULL
+            AND deleted_at < ?
+            AND (
+              ? = 0
+              OR deleted_at > ?
+              OR (deleted_at = ? AND id > ?)
+            )
+          ORDER BY deleted_at ASC, id ASC
+          LIMIT ?`
+      )
+      .bind(
+        now - GRACE_MS,
+        convPurgeAfter.deleted_at,
+        convPurgeAfter.deleted_at,
+        convPurgeAfter.deleted_at,
+        convPurgeAfter.id,
+        limit
+      ),
+    "conv_purge"
+  );
+  let nextConvPurgeCursor = "";
+  const convPurgeRows = convPurgeCandidates.results || [];
+  if (convPurgeRows.length >= limit) {
+    const last = convPurgeRows[convPurgeRows.length - 1];
+    nextConvPurgeCursor = `conv_purge:${Number(last.deleted_at) || 0}|${String(last.id || "")}`;
+  }
+  const convHardDeleted = [];
+  for (const row of convPurgeRows) {
+    if (!dryRun) {
+      await hardDeleteConversation(d1, String(row.id));
+      await writeAdminAudit(d1, {
+        admin_phone: adminPhone,
+        action: "agent_retention_purge",
+        target_type: "conversation",
+        target_id: String(row.id),
+        ip: request.headers.get("cf-connecting-ip") || "",
+        user_agent: request.headers.get("user-agent") || "",
+        note: "retention_purge",
+      }).catch(() => {});
+    }
+    convHardDeleted.push({ id: row.id });
+  }
+  report.conversations = {
+    soft_deleted: convSoftDeleted.length,
+    hard_deleted: convHardDeleted.length,
+    sample_soft: convSoftDeleted.slice(0, 20),
+    sample_hard: convHardDeleted.slice(0, 20),
+    next_conv_purge_cursor: nextConvPurgeCursor,
   };
 
   // 2) 孤儿附件

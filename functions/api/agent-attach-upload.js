@@ -264,8 +264,12 @@ export async function onRequest(context) {
     const rec = await getAttachmentStash(kv, key);
     if (!rec) continue;
     if (String(rec.status || ATTACH_STATUS_ACTIVE) !== ATTACH_STATUS_ACTIVE) continue;
-    if (rec.ephemeral === true) continue;
     if (String(rec.sha256 || "") !== checked.sha256) continue;
+    if (ephemeral) {
+      if (rec.ephemeral !== true) continue;
+    } else if (rec.ephemeral === true) {
+      continue;
+    }
     if (scope === ATTACH_SCOPE_QA && String(rec.side || ATTACH_SIDE_Q) !== side) continue;
     return jsonResponse({
       success: true,

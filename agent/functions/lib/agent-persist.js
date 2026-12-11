@@ -24,7 +24,12 @@ import {
   getAttachmentStash,
   chatStashKey,
   qaStashKey,
+  chatStashPrefix,
+  qaStashPrefix,
+  stageStashPrefix,
+  countAttachmentStash,
   buildAttachmentMeta,
+  ATTACH_MAX_PER_MESSAGE,
   ATTACH_SCOPE_CHAT,
   ATTACH_SCOPE_QA,
   REASON_ATTACH_EPHEMERAL_REJECTED,
@@ -165,6 +170,69 @@ export async function resolveAttachmentMetas(env, body, opts) {
     }
     metas.push(rec);
   }
+
+  if (metas.length > ATTACH_MAX_PER_MESSAGE) {
+    return {
+      ok: false,
+      reason: "attach_limit_exceeded",
+      code: "ATTACH_LIMIT_EXCEEDED",
+      status: 400,
+      hint: `单条消息最多 ${ATTACH_MAX_PER_MESSAGE} 个附件`,
+    };
+  }
+
+  const dimCounts = new Map();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const aid = String(item.attachment_id || "");
+    if (!aid) continue;
+    const scope = String(item.scope || ATTACH_SCOPE_CHAT);
+    const side = String(item.side || "q");
+    let dimKey = "";
+    if (scope === ATTACH_SCOPE_QA) {
+      const qaId = String(item.qa_id || (body && body.qa_id) || "");
+      if (!qaId) continue;
+      dimKey = `qa:${qaId}:${side}`;
+    } else {
+      const msgId = String(item.message_id || (body && body.message_id) || "");
+      if (!msgId) continue;
+      dimKey = `msg:${msgId}`;
+    }
+    dimCounts.set(dimKey, (dimCounts.get(dimKey) || 0) + 1);
+    if (dimCounts.get(dimKey) > ATTACH_MAX_PER_MESSAGE) {
+      return {
+        ok: false,
+        reason: "attach_limit_exceeded",
+        code: "ATTACH_LIMIT_EXCEEDED",
+        status: 400,
+        hint: `单条消息最多 ${ATTACH_MAX_PER_MESSAGE} 个附件`,
+      };
+    }
+  }
+
+  if (kv) {
+    for (const dimKey of dimCounts.keys()) {
+      let prefix = "";
+      if (dimKey.startsWith("msg:")) {
+        prefix = chatStashPrefix(dimKey.slice(4));
+      } else if (dimKey.startsWith("qa:")) {
+        const parts = dimKey.slice(3).split(":");
+        prefix = qaStashPrefix(parts[0], parts[1] || "q");
+      }
+      if (!prefix) continue;
+      const used = await countAttachmentStash(kv, prefix);
+      if (used > ATTACH_MAX_PER_MESSAGE) {
+        return {
+          ok: false,
+          reason: "attach_limit_exceeded",
+          code: "ATTACH_LIMIT_EXCEEDED",
+          status: 400,
+          hint: `单条消息最多 ${ATTACH_MAX_PER_MESSAGE} 个附件`,
+        };
+      }
+    }
+  }
+
   return { ok: true, metas, skipped };
 }
 
@@ -327,6 +395,14 @@ export async function beginChatTurn(env, plan, payload) {
   await ensureAgentChatTables(d1);
 
   const userText = String((payload && payload.user_text) || "");
+  const attachMetas = plan.attachments || [];
+  if (attachMetas.length > ATTACH_MAX_PER_MESSAGE) {
+    throw planError(
+      400,
+      "ATTACH_LIMIT_EXCEEDED",
+      `单条消息最多 ${ATTACH_MAX_PER_MESSAGE} 个附件`
+    );
+  }
   const conv = await ensureConversation(d1, {
     id: plan.conversation_id || "",
     user_phone: plan.phone,
@@ -341,7 +417,7 @@ export async function beginChatTurn(env, plan, payload) {
     user_phone: plan.phone,
     role: "user",
     content_text: userText,
-    attachments: (plan.attachments || []).map((a) => buildAttachmentMeta(a)),
+    attachments: attachMetas.map((a) => buildAttachmentMeta(a)),
     model_badge: "",
   });
 

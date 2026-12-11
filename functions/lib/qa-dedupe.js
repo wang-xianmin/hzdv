@@ -173,7 +173,7 @@ export function cosine(a, b) {
 async function backfillEmbeddings(d1, ai) {
   const rs = await d1
     .prepare(
-      "SELECT id, question, question_attachments_json FROM agent_enterprise_qa WHERE q_embed IS NULL ORDER BY created_at DESC LIMIT ?"
+      "SELECT id, question, question_attachments_json FROM agent_enterprise_qa WHERE q_embed IS NULL AND deleted_at IS NULL ORDER BY created_at DESC LIMIT ?"
     )
     .bind(BACKFILL_LIMIT)
     .all();
@@ -247,7 +247,9 @@ export async function findDuplicateQa(env, d1, qa) {
     );
   }
   const rs = await d1
-    .prepare("SELECT id, question, q_embed FROM agent_enterprise_qa ORDER BY created_at DESC LIMIT ?")
+    .prepare(
+      "SELECT id, question, q_embed FROM agent_enterprise_qa WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT ?"
+    )
     .bind(CANDIDATE_SCAN_LIMIT)
     .all();
   const rows = (rs && rs.results) || [];
@@ -527,7 +529,7 @@ export async function processNewQa(env, kv, d1, qa) {
 }
 
 export async function deleteEnterpriseQaFully(env, d1, kv, id) {
-  const qa = await getEnterpriseQa(d1, id);
+  const qa = await getEnterpriseQa(d1, id, { include_deleted: true });
   if (!qa) {
     return { deleted: 0, gold_deleted: 0, vector_errors: [], r2_deleted: 0, r2_failed: [] };
   }

@@ -139,23 +139,31 @@ export function qaVectorId(goldId) {
 /** attachments_json 契约项压缩（N6 / P7 / Q3）：字段固定，禁自由结构 */
 function compactAttachments(list) {
   const arr = Array.isArray(list) ? list : [];
-  return arr.slice(0, 10).map((a) => {
+  if (arr.length > 10) {
+    throw new Error("ATTACHMENTS_COMPACT_LIMIT_EXCEEDED");
+  }
+  return arr.map((a) => {
+    const capRaw = String((a && a.caption) || "");
+    const ocrRaw = a && a.ocr_text != null ? String(a.ocr_text) : "";
+    let truncated = !!(a && a.truncated);
+    if (capRaw.length > 500) truncated = true;
+    if (ocrRaw.length > 2000) truncated = true;
     const o = {
       attachment_id: String((a && a.attachment_id) || ""),
       r2_key: String((a && a.r2_key) || ""),
       mime: String((a && a.mime) || ""),
       bytes: Number((a && a.bytes) || 0),
       sha256: String((a && a.sha256) || ""),
-      caption: String((a && a.caption) || "").slice(0, 500),
+      caption: capRaw.slice(0, 500),
       source: String((a && a.source) || "user"),
       sort_order: Number((a && a.sort_order) || 1),
       created_at: Number((a && a.created_at) || 0),
       status: String((a && a.status) || "active"),
     };
-    if (a && a.ocr_text) o.ocr_text = String(a.ocr_text).slice(0, 2000);
+    if (ocrRaw) o.ocr_text = ocrRaw.slice(0, 2000);
     if (a && a.width != null) o.width = Number(a.width) || 0;
     if (a && a.height != null) o.height = Number(a.height) || 0;
-    if (a && a.truncated) o.truncated = true;
+    if (truncated) o.truncated = true;
     return o;
   });
 }
@@ -277,13 +285,33 @@ export async function insertEnterpriseQa(d1, row) {
   return getEnterpriseQa(d1, id);
 }
 
-export async function getEnterpriseQa(d1, id) {
+export async function getEnterpriseQa(d1, id, opts) {
   await ensureAgentQaTables(d1);
+  let sql = `SELECT * FROM agent_enterprise_qa WHERE id = ?`;
+  if (!(opts && opts.include_deleted)) sql += ` AND deleted_at IS NULL`;
   const row = await d1
-    .prepare(`SELECT * FROM agent_enterprise_qa WHERE id = ?`)
+    .prepare(sql)
     .bind(String(id || ""))
     .first();
   return row ? mapQaRow(row) : null;
+}
+
+/** 保留期软删恢复（显式连带硬删后行已不存在，不可 restore） */
+export async function restoreEnterpriseQa(d1, id) {
+  await ensureAgentQaTables(d1);
+  const sid = String(id || "");
+  const row = await d1
+    .prepare(`SELECT id, deleted_at FROM agent_enterprise_qa WHERE id = ?`)
+    .bind(sid)
+    .first();
+  if (!row) throw new Error("记录不存在");
+  if (row.deleted_at == null) return getEnterpriseQa(d1, sid);
+  const t = nowMs();
+  await d1
+    .prepare(`UPDATE agent_enterprise_qa SET deleted_at = NULL, updated_at = ? WHERE id = ?`)
+    .bind(t, sid)
+    .run();
+  return getEnterpriseQa(d1, sid);
 }
 
 export async function deleteEnterpriseQa(d1, id) {
@@ -358,6 +386,7 @@ export async function listEnterpriseQa(d1, opts) {
 
   let sql = `SELECT * FROM agent_enterprise_qa WHERE 1=1`;
   const binds = [];
+  if (!(opts && opts.include_deleted)) sql += ` AND deleted_at IS NULL`;
   if (status) {
     sql += ` AND review_status = ?`;
     binds.push(status);

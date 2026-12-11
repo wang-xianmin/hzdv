@@ -28,6 +28,7 @@ import {
   listQaGold,
   newGoldId,
   publishQaFromReview,
+  restoreEnterpriseQa,
   unpublishQaGold,
   updateEnterpriseQaReview,
   updateQaAttachments,
@@ -269,6 +270,16 @@ export async function onRequest(context) {
         metas.push(buildAttachmentMeta(rec));
       }
       const merged = (qa.reply_attachments || []).concat(metas);
+      if (merged.length > ATTACH_MAX_PER_MESSAGE) {
+        return jsonResponse(
+          {
+            success: false,
+            error: `合并后最多 ${ATTACH_MAX_PER_MESSAGE} 个附件`,
+            code: "ATTACH_LIMIT_EXCEEDED",
+          },
+          400
+        );
+      }
       const updated = await updateQaAttachments(d1, id, { reply_attachments: merged });
       await writeAdminAudit(d1, {
         admin_phone: session.phone,
@@ -326,26 +337,41 @@ export async function onRequest(context) {
       // R2 复制：final qa → gold（失败则中止，不写 gold 附件引用；M3）
       let goldQuestion = qa.question_attachments || [];
       let goldReply = qa.reply_attachments || [];
-      if (r2 && (goldQuestion.length || goldReply.length)) {
+      const failGoldCopy = () =>
+        jsonResponse(
+          {
+            success: false,
+            error: "附件复制到标准答失败，已中止发布",
+            code: "GOLD_ATTACH_COPY_FAILED",
+          },
+          400
+        );
+      const goldCopyOk = (source, copied) => {
+        const need = (source || []).filter((a) => a && String(a.r2_key || "").trim());
+        if (!need.length) return true;
+        if ((copied || []).length !== need.length) return false;
+        const prefix = `agent/gold/${goldId}/`;
+        for (const c of copied || []) {
+          if (String((c && c.r2_key) || "").indexOf(prefix) !== 0) return false;
+        }
+        return true;
+      };
+      const needCopy =
+        goldQuestion.some((a) => a && String(a.r2_key || "").trim()) ||
+        goldReply.some((a) => a && String(a.r2_key || "").trim());
+      if (needCopy) {
+        if (!r2) return failGoldCopy();
         try {
-          const qCopied = await copyAttachmentsToGold(
-            r2,
-            goldQuestion,
-            goldId
-          );
+          const qCopied = await copyAttachmentsToGold(r2, goldQuestion, goldId);
           const rCopied = await copyAttachmentsToGold(r2, goldReply, goldId);
+          if (!goldCopyOk(goldQuestion, qCopied) || !goldCopyOk(goldReply, rCopied)) {
+            return failGoldCopy();
+          }
           goldQuestion = qCopied;
           goldReply = rCopied;
         } catch (e) {
           console.error("[qa-review] gold copy failed:", e);
-          return jsonResponse(
-            {
-              success: false,
-              error: "附件复制到标准答失败，已中止发布",
-              code: "GOLD_ATTACH_COPY_FAILED",
-            },
-            400
-          );
+          return failGoldCopy();
         }
       }
 
@@ -405,6 +431,29 @@ export async function onRequest(context) {
         }
       }
       return jsonResponse({ success: true, gold, vector });
+    }
+
+    if (action === "restore") {
+      const id = String(body.id || "").trim();
+      if (!id) return jsonResponse({ success: false, error: "缺少 id" }, 400);
+      if ((session.user.typeMask & 0x01) === 0) {
+        return jsonResponse({ success: false, error: "Forbidden" }, 403);
+      }
+      try {
+        const qa = await restoreEnterpriseQa(d1, id);
+        await writeAdminAudit(d1, {
+          admin_phone: session.phone,
+          action: "qa_restore",
+          target_type: "qa",
+          target_id: id,
+          ip: request.headers.get("cf-connecting-ip") || "",
+          user_agent: request.headers.get("user-agent") || "",
+          note: "retention_soft_delete_restore",
+        }).catch(() => {});
+        return jsonResponse({ success: true, qa });
+      } catch (e) {
+        return jsonResponse({ success: false, error: String(e.message || e) }, 400);
+      }
     }
 
     if (action === "delete") {

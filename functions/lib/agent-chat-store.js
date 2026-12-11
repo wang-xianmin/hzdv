@@ -180,13 +180,19 @@ export async function ensureConversation(d1, opts) {
 
   if (id) {
     const existing = await d1
-      .prepare("SELECT id, user_phone FROM agent_conversation WHERE id = ?")
+      .prepare("SELECT id, user_phone, status FROM agent_conversation WHERE id = ?")
       .bind(id)
       .first();
     if (existing && String(existing.user_phone || "") !== userPhone) {
       const err = new Error("会话归属校验失败");
       err.status = 403;
       err.code = "PHONE_SESSION_MISMATCH";
+      throw err;
+    }
+    if (existing && String(existing.status || "") === "deleted") {
+      const err = new Error("会话已删除，不可续写");
+      err.status = 410;
+      err.code = "CONVERSATION_DELETED";
       throw err;
     }
   }
@@ -222,10 +228,12 @@ export async function ensureConversation(d1, opts) {
   return getConversation(d1, id);
 }
 
-export async function getConversation(d1, id) {
+export async function getConversation(d1, id, opts) {
   await ensureAgentChatTables(d1);
+  let sql = "SELECT * FROM agent_conversation WHERE id = ?";
+  if (!(opts && opts.include_deleted)) sql += ` AND status = 'active'`;
   const row = await d1
-    .prepare("SELECT * FROM agent_conversation WHERE id = ?")
+    .prepare(sql)
     .bind(String(id || ""))
     .first();
   return row ? mapConversationRow(row) : null;
@@ -347,24 +355,38 @@ export async function listMessages(d1, opts) {
 
 export async function softDeleteConversation(d1, id) {
   await ensureAgentChatTables(d1);
+  const sid = String(id || "");
   const t = nowMs();
+  await d1
+    .prepare(
+      `UPDATE agent_message SET status = 'deleted' WHERE conversation_id = ? AND status = 'active'`
+    )
+    .bind(sid)
+    .run();
   const r = await d1
     .prepare(
-      `UPDATE agent_conversation SET status = 'deleted', deleted_at = ?, updated_at = ? WHERE id = ?`
+      `UPDATE agent_conversation SET status = 'deleted', deleted_at = ?, updated_at = ? WHERE id = ? AND status = 'active'`
     )
-    .bind(t, t, String(id || ""))
+    .bind(t, t, sid)
     .run();
   return Number((r && r.meta && r.meta.changes) || 0);
 }
 
 export async function restoreConversation(d1, id) {
   await ensureAgentChatTables(d1);
+  const sid = String(id || "");
   const t = nowMs();
+  await d1
+    .prepare(
+      `UPDATE agent_message SET status = 'active' WHERE conversation_id = ? AND status = 'deleted'`
+    )
+    .bind(sid)
+    .run();
   const r = await d1
     .prepare(
       `UPDATE agent_conversation SET status = 'active', deleted_at = NULL, updated_at = ? WHERE id = ?`
     )
-    .bind(t, String(id || ""))
+    .bind(t, sid)
     .run();
   return Number((r && r.meta && r.meta.changes) || 0);
 }
