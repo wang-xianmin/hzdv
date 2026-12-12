@@ -226,6 +226,18 @@ export function formatStructuredFailureDetail(result, target, uiLang) {
     (uiLang === "en" ? "unknown error" : "未知错误");
   const reqMax = result && result.requestedMaxTokens;
   const usage = result && result.completionUsage;
+  const fmeta = result && result.failureMeta;
+  if (fmeta && typeof fmeta === "object") {
+    message +=
+      " · phase=" +
+      String(fmeta.phase != null ? fmeta.phase : "?") +
+      " elapsed_ms=" +
+      String(fmeta.elapsed_ms != null ? fmeta.elapsed_ms : "?") +
+      " attempts=" +
+      String(fmeta.attempts != null ? fmeta.attempts : "?") +
+      " last_max_tokens=" +
+      String(fmeta.last_max_tokens != null ? fmeta.last_max_tokens : "?");
+  }
   if (reqMax || usage) {
     message +=
       " · max_tokens=" +

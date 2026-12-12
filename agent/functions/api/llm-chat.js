@@ -94,6 +94,10 @@ import {
 import { createSseResponse } from "../lib/sse.js";
 import { appendSrvBuildMark } from "../lib/build-stamp.js";
 import {
+  createRoundDeadline,
+  wallClockRoundResult,
+} from "../lib/llm-round-deadline.js";
+import {
   newTurnId,
   saveAgentTurn,
   turnFailureMetaFromChatBody,
@@ -155,6 +159,20 @@ function jsonResponse(body, status = 200) {
       "Cache-Control": "no-store",
     },
   });
+}
+
+function resolveGenerateBudgetMs(body, proxy) {
+  const b = body || {};
+  if (proxy) {
+    return Object.prototype.hasOwnProperty.call(b, "intent") ||
+      b.webProvided === true
+      ? 90000
+      : 95000;
+  }
+  return b.webProvided === true ||
+    Object.prototype.hasOwnProperty.call(b, "intent")
+    ? 22000
+    : 45000;
 }
 
 /**
@@ -585,9 +603,17 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
   const proxy = resolveGenerateProxy(env, systemSettings, {
     country: opts && opts.country,
   });
+  const perAttemptCap =
+    (opts && opts.perAttemptCap) ||
+    (opts && opts.timeoutMs) ||
+    (proxy ? (wantVision ? 90000 : 60000) : wantVision ? 55000 : 28000);
   const timeoutMs =
     (opts && opts.timeoutMs) ||
     (proxy ? (wantVision ? 90000 : 60000) : wantVision ? 55000 : 28000);
+  const effTimeout =
+    opts && opts.roundDeadline
+      ? opts.roundDeadline.attemptTimeoutMs(perAttemptCap, 1000)
+      : timeoutMs;
   const maxTokens = resolveGenerateMaxTokens(
     target,
     (opts && opts.maxTokens) || (wantVision ? 2048 : 1024)
@@ -609,7 +635,9 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
     ],
     temperature: hasWeb || hasCatalog ? 0.1 : 0.3,
     max_tokens: maxTokens,
-    timeoutMs,
+    timeoutMs: effTimeout,
+    roundDeadline: opts && opts.roundDeadline,
+    perAttemptCap,
     // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
     extraBody: effortBody(target, {
       baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
@@ -724,9 +752,17 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
     country: opts && opts.country,
   });
   // 流式：放宽超时；连接上靠 SSE keepalive 保活
+  const perAttemptCap =
+    (opts && opts.perAttemptCap) ||
+    (opts && opts.timeoutMs) ||
+    (proxy ? 75000 : 90000);
   const timeoutMs =
     (opts && opts.timeoutMs) ||
     (proxy ? (wantVision ? 180000 : 150000) : wantVision ? 120000 : 90000);
+  const effTimeout =
+    opts && opts.roundDeadline
+      ? opts.roundDeadline.attemptTimeoutMs(perAttemptCap, 1000)
+      : timeoutMs;
   const maxTokens = resolveGenerateMaxTokens(
     target,
     (opts && opts.maxTokens) || (wantVision ? 2048 : 1024)
@@ -749,7 +785,9 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
     ],
     temperature: hasWeb || hasCatalog ? 0.1 : 0.3,
     max_tokens: maxTokens,
-    timeoutMs,
+    timeoutMs: effTimeout,
+    roundDeadline: opts && opts.roundDeadline,
+    perAttemptCap,
     onDelta,
     signal: opts && opts.signal,
     // 行级 reasoning.effort：空 ⇒ null ⇒ 请求体不出现 reasoning 键
@@ -1187,24 +1225,29 @@ async function streamManualGenerate(env, ctx) {
       ctx.ocr,
       ctx.useVision,
       ctx.webCtx || "",
-      {
-        systemSettings: ctx.systemSettings,
-        country: ctx.country,
-        catalogCtx: ctx.catalogCtx,
-        history: ctx.history,
-        signal: api.signal,
-        onDelta: function (full) {
-          lastPartial = full;
-          api.send("delta", { text: full });
-          saveAgentTurn(env, {
-            id: turnId,
-            status: "streaming",
-            partialReply: full,
-            notes: ctx.notes || [],
-            createdAt,
-          }).catch(function () {});
+      Object.assign(
+        {
+          systemSettings: ctx.systemSettings,
+          country: ctx.country,
+          catalogCtx: ctx.catalogCtx,
+          history: ctx.history,
+          signal: api.signal,
+          roundDeadline: ctx.roundDeadline || null,
+          perAttemptCap: ctx.callOpts && ctx.callOpts.perAttemptCap,
+          onDelta: function (full) {
+            lastPartial = full;
+            api.send("delta", { text: full });
+            saveAgentTurn(env, {
+              id: turnId,
+              status: "streaming",
+              partialReply: full,
+              notes: ctx.notes || [],
+              createdAt,
+            }).catch(function () {});
+          },
         },
-      }
+        ctx.callOpts || {}
+      )
     );
 
     const notes = (ctx.notes || []).slice();
@@ -1267,19 +1310,67 @@ async function streamAutoGenerate(env, ctx) {
     });
 
     const queue = ctx.queue || [];
+    const streamProxy = resolveGenerateProxy(env, ctx.systemSettings || {}, {
+      country: ctx.callOpts && ctx.callOpts.country,
+    });
+    const streamCap = streamProxy ? 75000 : 28000;
     const streamOpts = Object.assign({}, ctx.callOpts || {}, {
-      timeoutMs:
-        (ctx.callOpts && ctx.callOpts.timeoutMs) > 60000
+      roundDeadline: ctx.roundDeadline || null,
+      perAttemptCap: streamCap,
+      timeoutMs: ctx.roundDeadline
+        ? ctx.roundDeadline.attemptTimeoutMs(streamCap, 5000)
+        : (ctx.callOpts && ctx.callOpts.timeoutMs) > 60000
           ? ctx.callOpts.timeoutMs
           : 150000,
       signal: api.signal,
     });
 
     let lastFail = null;
+    let lastMaxTokens = null;
     const skippedModelIds = new Set();
     const bizSkipState = { lastSigByModel: new Map() };
     for (const item of queue) {
       if (!item || !item.target) continue;
+      if (ctx.roundDeadline && ctx.roundDeadline.isExpired()) {
+        const wc = wallClockRoundResult(ctx.roundDeadline, ctx.uiLang, {
+          phase: "stream_candidate_loop",
+          attempts: attempts.length,
+          lastMaxTokens,
+        });
+        const bodyOut = packChatResult(
+          wc,
+          lastFail && lastFail.target
+            ? lastFail.target
+            : { id: "auto", label: "Auto", modelId: "" },
+          "auto",
+          ctx.langInfo,
+          {
+            attempts,
+            notes,
+            webSearch: ctx.webMeta,
+            turnId,
+            persist: persistResult(ctx.persistPlan, ctx.persistInfo),
+          }
+        );
+        await saveAgentTurn(
+          env,
+          Object.assign(
+            {
+              id: turnId,
+              status: "error",
+              error: bodyOut.error || null,
+              model: bodyOut.model || null,
+              notes,
+              attempts,
+              createdAt,
+              doneAt: Date.now(),
+            },
+            turnFailureMetaFromChatBody(bodyOut)
+          )
+        );
+        api.send("done", bodyOut);
+        return;
+      }
       if (api.signal && api.signal.aborted) break;
       const target = item.target;
       const midSkip = String(target.modelId || "").trim();
@@ -1318,6 +1409,9 @@ async function streamAutoGenerate(env, ctx) {
           },
         })
       );
+      if (result && result.requestedMaxTokens != null) {
+        lastMaxTokens = result.requestedMaxTokens;
+      }
 
       notes.push(
         ctx.uiLang === "en"
@@ -1618,6 +1712,12 @@ export async function handleLlmChat(env, body, reqOpts) {
   const systemSettings = body.systemSettings || body.system_settings || {};
   const routeDecision = resolveRouteDecision(systemSettings, env, routeOpts);
   const routeMode = routeDecision.mode;
+  const proxyForBudget = resolveGenerateProxy(env, systemSettings, routeOpts);
+  const generateBudgetMs = resolveGenerateBudgetMs(body, proxyForBudget);
+  const roundDeadline = createRoundDeadline(generateBudgetMs);
+  function remMs() {
+    return roundDeadline.remainingMs();
+  }
   const streamMode = wantsStreamMode(body, reqOpts && reqOpts.request);
 
   let pinnedT1 = null;
@@ -1688,7 +1788,15 @@ export async function handleLlmChat(env, body, reqOpts) {
           ocr,
           useVision,
           webCtx: web.webCtx || "",
-          callOpts: { systemSettings, country, catalogCtx, history },
+          roundDeadline,
+          callOpts: {
+            systemSettings,
+            country,
+            catalogCtx,
+            history,
+            roundDeadline,
+            perAttemptCap: proxyForBudget ? 75000 : 28000,
+          },
           langInfo,
           notes,
           uiLang,
@@ -1721,6 +1829,7 @@ export async function handleLlmChat(env, body, reqOpts) {
         langInfo,
         notes,
         uiLang,
+        roundDeadline,
         persistPlan,
         persistInfo,
         webSearch: web.used
@@ -1848,24 +1957,8 @@ export async function handleLlmChat(env, body, reqOpts) {
 
   const attempts = [];
   const notes = [];
-  const proxy = resolveGenerateProxy(env, systemSettings, routeOpts);
-  /**
-   * 墙钟预算：仅用于在 Cloudflare 掐断前尽量返回 JSON。
-   * 经 VPS llm-proxy 时放宽（上游慢活在 VPS，路径更稳）；否则分阶段收紧。
-   */
-  const budgetMs = proxy
-    ? Object.prototype.hasOwnProperty.call(body, "intent") ||
-      body.webProvided === true
-      ? 90000
-      : 95000
-    : body.webProvided === true ||
-        Object.prototype.hasOwnProperty.call(body, "intent")
-      ? 22000
-      : 45000;
-  const t0 = Date.now();
-  function remMs() {
-    return budgetMs - (Date.now() - t0);
-  }
+  const proxy = proxyForBudget || resolveGenerateProxy(env, systemSettings, routeOpts);
+  const budgetMs = generateBudgetMs;
 
   notes.push("③ " + formatRouteModeNote(routeDecision, uiLang));
   if (proxy) {
@@ -2365,19 +2458,31 @@ export async function handleLlmChat(env, body, reqOpts) {
     : webCtxForCall
       ? 2
       : 4;
+  const perAttemptCap = proxy
+    ? 75000
+    : routeMode === "cf"
+      ? 14000
+      : 28000;
   const callOpts = Object.assign(
-    { systemSettings, country, catalogCtx, history },
+    {
+      systemSettings,
+      country,
+      catalogCtx,
+      history,
+      roundDeadline,
+      perAttemptCap,
+    },
     phased
       ? {
-          timeoutMs: proxy
-            ? Math.min(75000, Math.max(20000, remMs() - 3000))
-            : Math.min(
-                routeMode === "cf" ? 10000 : 12000,
-                Math.max(5000, remMs() - 2000)
-              ),
+          timeoutMs: roundDeadline.attemptTimeoutMs(
+            proxy ? 75000 : routeMode === "cf" ? 10000 : 12000,
+            5000
+          ),
           maxTokens: routeMode === "cf" ? 420 : 500,
         }
-      : {}
+      : {
+          timeoutMs: roundDeadline.attemptTimeoutMs(perAttemptCap, 1000),
+        }
   );
   notes.push(
     uiLang === "en"
@@ -2437,6 +2542,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       ocr,
       useVision,
       webCtx: webCtxForCall,
+      roundDeadline,
       callOpts,
       langInfo,
       notes,
@@ -2480,20 +2586,43 @@ export async function handleLlmChat(env, body, reqOpts) {
 
   const skippedModelIds = new Set();
   const bizSkipState = { lastSigByModel: new Map() };
+  let lastMaxTokens = null;
   for (const { target, via } of queue.slice(0, maxAttempts)) {
+    if (roundDeadline.isExpired()) {
+      const wc = wallClockRoundResult(roundDeadline, uiLang, {
+        phase: "candidate_loop",
+        attempts: attempts.length,
+        lastMaxTokens,
+      });
+      return jsonResponse(
+        packChatResult(
+          wc,
+          lastFail && lastFail.target
+            ? lastFail.target
+            : { id: "auto", label: "Auto", modelId: "" },
+          "auto",
+          langInfo,
+          {
+            attempts,
+            notes,
+            webSearch: webMeta,
+            persist: persistResult(persistPlan, persistInfo),
+          }
+        ),
+        504
+      );
+    }
     const midSkip = String(target.modelId || "").trim();
     if (midSkip && skippedModelIds.has(midSkip)) continue;
     const tCall = Date.now();
-    const hardMs = phased
+    const attemptCap = phased
       ? proxy
-        ? Math.min(80000, Math.max(25000, remMs() - 2000))
-        : Math.min(
-            routeMode === "cf" ? 11000 : 14000,
-            Math.max(6000, remMs() - 1000)
-          )
-      : proxy
-        ? 95000
-        : 60000;
+        ? 80000
+        : routeMode === "cf"
+          ? 11000
+          : 14000
+      : perAttemptCap;
+    const hardMs = roundDeadline.attemptTimeoutMs(attemptCap, 1000);
     const modelPromise =
       primaryPromise && primary && target.id === primary.target.id
         ? primaryPromise
@@ -2507,12 +2636,13 @@ export async function handleLlmChat(env, body, reqOpts) {
             webCtxForCall,
             Object.assign({}, callOpts, { uiLang })
           );
-    const result = phased
-      ? await Promise.race([
-          modelPromise,
-          hardTimeoutResult(hardMs, upstreamHostOf(target)),
-        ])
-      : await modelPromise;
+    const result = await Promise.race([
+      modelPromise,
+      hardTimeoutResult(hardMs, upstreamHostOf(target)),
+    ]);
+    if (result && result.requestedMaxTokens != null) {
+      lastMaxTokens = result.requestedMaxTokens;
+    }
     notes.push(
       uiLang === "en"
         ? "Tried " +

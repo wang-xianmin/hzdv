@@ -3,6 +3,8 @@
  * 供分类器、试通、后续 /api/chat 共用。
  */
 
+import { canTokenBudgetLengthRetry } from "./llm-round-deadline.js";
+
 export function resolveApiKey(env, apiKeyEnv) {
   const name = String(apiKeyEnv || "").trim();
   if (!name) return "";
@@ -382,6 +384,9 @@ export async function chatCompletions({
   max_tokens = 256,
   timeoutMs = 45000,
   extraBody = null,
+  /** FIX13：整轮截止；单次 fetch timeout=min(perAttemptCap, remaining) */
+  roundDeadline = null,
+  perAttemptCap = 0,
   /** 经 VPS llm-proxy 时：真实云端 baseUrl */
   upstreamBaseUrl = null,
   /** 经 VPS llm-proxy 时：真实云端 API Key */
@@ -417,11 +422,9 @@ export async function chatCompletions({
     ? base
     : base + "/chat/completions";
   const started = Date.now();
-  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-  let timer = null;
-  if (ctrl && timeoutMs > 0) {
-    timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  }
+  const attemptCap =
+    Number(perAttemptCap) > 0 ? Number(perAttemptCap) : Number(timeoutMs) || 45000;
+  let lengthRetryCount = 0;
 
   try {
     const headers = {
@@ -437,19 +440,49 @@ export async function chatCompletions({
     let activeMax = max_tokens;
     let tokenBudgetRetried = false;
     for (let pass = 0; pass < 4; pass++) {
-      const res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model,
-          messages: messages || [{ role: "user", content: "ping" }],
-          temperature,
-          max_tokens: activeMax,
-          ...(activeExtra || {}),
-        }),
-        signal: ctrl ? ctrl.signal : undefined,
-      });
-      const latencyMs = Date.now() - started;
+      if (roundDeadline && roundDeadline.isExpired()) {
+        const latencyMs = Date.now() - started;
+        return {
+          ok: false,
+          status: 504,
+          data: null,
+          latencyMs,
+          error: "整轮墙钟预算已用尽",
+          upstreamError: buildUpstreamError({
+            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+            status: 504,
+            body: "",
+            kind: "timeout",
+          }),
+        };
+      }
+      const attemptMs = roundDeadline
+        ? roundDeadline.attemptTimeoutMs(attemptCap, 1000)
+        : timeoutMs;
+      const ctrl =
+        typeof AbortController !== "undefined" ? new AbortController() : null;
+      let timer = null;
+      if (ctrl && attemptMs > 0) {
+        timer = setTimeout(function () {
+          ctrl.abort();
+        }, attemptMs);
+      }
+      let res;
+      let latencyMs;
+      try {
+        res = await fetch(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            model,
+            messages: messages || [{ role: "user", content: "ping" }],
+            temperature,
+            max_tokens: activeMax,
+            ...(activeExtra || {}),
+          }),
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        latencyMs = Date.now() - started;
       let data = null;
       const text = await res.text();
       try {
@@ -503,13 +536,31 @@ export async function chatCompletions({
           activeMax
         );
       }
-      if (
-        !tokenBudgetRetried &&
-        finishLengthReasoningOnly(data)
-      ) {
-        tokenBudgetRetried = true;
-        activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
-        continue;
+      if (finishLengthReasoningOnly(data)) {
+        if (canTokenBudgetLengthRetry(roundDeadline, lengthRetryCount)) {
+          lengthRetryCount += 1;
+          tokenBudgetRetried = true;
+          activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
+          continue;
+        }
+        return withTokenTelemetry(
+          {
+            ok: false,
+            status: res.status,
+            data,
+            latencyMs,
+            error: "finish=length · 预算不足无法扩大 max_tokens",
+            tokenBudgetRetried,
+            upstreamError: buildUpstreamError({
+              host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+              status: res.status,
+              body: "",
+              kind: "timeout",
+            }),
+          },
+          data,
+          activeMax
+        );
       }
       if (looksLikeBusinessError(data)) {
         const rawErr =
@@ -579,6 +630,9 @@ export async function chatCompletions({
         data,
         activeMax
       );
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     }
   } catch (e) {
     const latencyMs = Date.now() - started;
@@ -597,8 +651,6 @@ export async function chatCompletions({
         kind: isAbort ? "timeout" : "network",
       }),
     };
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
 
@@ -641,6 +693,8 @@ export async function chatCompletionsStream({
   temperature = 0.2,
   max_tokens = 512,
   timeoutMs = 180000,
+  roundDeadline = null,
+  perAttemptCap = 0,
   // 与 chatCompletions L106 对称：调用方注入的非协议字段（如 reasoning.effort）
   extraBody = null,
   onDelta = null,
@@ -664,28 +718,53 @@ export async function chatCompletionsStream({
     ? base
     : base + "/chat/completions";
   const started = Date.now();
-  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-  let timer = null;
-  if (ctrl && timeoutMs > 0) {
-    timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  }
-  if (signal && ctrl) {
-    if (signal.aborted) ctrl.abort();
-    else {
-      signal.addEventListener(
-        "abort",
-        function () {
-          ctrl.abort();
-        },
-        { once: true }
-      );
-    }
-  }
+  const attemptCap =
+    Number(perAttemptCap) > 0 ? Number(perAttemptCap) : Number(timeoutMs) || 180000;
+  let lengthRetryCount = 0;
 
   try {
     let activeMax = max_tokens;
     let tokenBudgetRetried = false;
     while (true) {
+    if (roundDeadline && roundDeadline.isExpired()) {
+      return {
+        ok: false,
+        status: 504,
+        text: "",
+        latencyMs: Date.now() - started,
+        error: "整轮墙钟预算已用尽",
+        viaProxy,
+        upstreamError: buildUpstreamError({
+          host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+          status: 504,
+          body: "",
+          kind: "timeout",
+        }),
+      };
+    }
+    const attemptMs = roundDeadline
+      ? roundDeadline.attemptTimeoutMs(attemptCap, 1000)
+      : timeoutMs;
+    const ctrl =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    let timer = null;
+    if (ctrl && attemptMs > 0) {
+      timer = setTimeout(function () {
+        ctrl.abort();
+      }, attemptMs);
+    }
+    if (signal && ctrl) {
+      if (signal.aborted) ctrl.abort();
+      else {
+        signal.addEventListener(
+          "abort",
+          function () {
+            ctrl.abort();
+          },
+          { once: true }
+        );
+      }
+    }
     const headers = {
       Authorization: "Bearer " + apiKey,
       "Content-Type": "application/json",
@@ -783,12 +862,37 @@ export async function chatCompletionsStream({
           }),
         };
       }
-      if (!tokenBudgetRetried && finishLengthReasoningOnly(data)) {
-        tokenBudgetRetried = true;
-        activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
-        continue;
+      if (finishLengthReasoningOnly(data)) {
+        if (canTokenBudgetLengthRetry(roundDeadline, lengthRetryCount)) {
+          lengthRetryCount += 1;
+          tokenBudgetRetried = true;
+          activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
+          if (timer) clearTimeout(timer);
+          continue;
+        }
+        if (timer) clearTimeout(timer);
+        return withTokenTelemetry(
+          {
+            ok: false,
+            status: res.status,
+            text: "",
+            latencyMs: Date.now() - started,
+            error: "finish=length · 预算不足无法扩大 max_tokens",
+            tokenBudgetRetried,
+            viaProxy,
+            upstreamError: buildUpstreamError({
+              host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+              status: res.status,
+              body: "",
+              kind: "timeout",
+            }),
+          },
+          null,
+          activeMax
+        );
       }
       if (detectReasoningOnly(data)) {
+        if (timer) clearTimeout(timer);
         return withTokenTelemetry(
           {
             ok: false,
@@ -913,7 +1017,7 @@ export async function chatCompletionsStream({
       };
     }
 
-    const streamOut = finalizeEmptyStreamOutcome({
+    let streamOut = finalizeEmptyStreamOutcome({
       full,
       sawReasoning,
       resStatus: res.status,
@@ -925,14 +1029,30 @@ export async function chatCompletionsStream({
       model,
     });
     if (
-      !tokenBudgetRetried &&
       !streamOut.ok &&
       (streamOut.skippableReason === "reasoning_only" || streamOut.sawReasoning)
     ) {
-      tokenBudgetRetried = true;
-      activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
-      continue;
+      if (canTokenBudgetLengthRetry(roundDeadline, lengthRetryCount)) {
+        lengthRetryCount += 1;
+        tokenBudgetRetried = true;
+        activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
+        if (timer) clearTimeout(timer);
+        continue;
+      }
+      streamOut = Object.assign({}, streamOut, {
+        error:
+          streamOut.error ||
+          "finish=length · 预算不足无法扩大 max_tokens",
+        upstreamError: streamOut.upstreamError ||
+          buildUpstreamError({
+            host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+            status: res.status,
+            body: "",
+            kind: "timeout",
+          }),
+      });
     }
+    if (timer) clearTimeout(timer);
     return withTokenTelemetry(
       Object.assign({}, streamOut, { tokenBudgetRetried }),
       null,
@@ -956,7 +1076,5 @@ export async function chatCompletionsStream({
         kind: isAbort ? "timeout" : "network",
       }),
     };
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
