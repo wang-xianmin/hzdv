@@ -338,6 +338,50 @@ export async function readTier2PointerDiag(kv) {
   };
 }
 
+export function isTier2ModelInLibrary(models, modelId) {
+  const id = String(modelId || "").trim();
+  if (!id) return false;
+  return (models || []).some(function (m) {
+    return (
+      m &&
+      Number(m.tier) === TIER &&
+      m.enabled !== false &&
+      String(m.modelId || "").trim() === id
+    );
+  });
+}
+
+/** FIX22：运维手动设置 tier2 指针（TTL 24h；保留既有 withdrawnIds） */
+export async function setTier2PointerManual(kv, modelId) {
+  const id = String(modelId || "").trim();
+  if (!id) {
+    return { ok: false, error: "缺少 modelId" };
+  }
+  if (!kv || typeof kv.put !== "function") {
+    return { ok: false, error: "KV 未绑定" };
+  }
+  const cur = await readTier2Storage(kv);
+  const payload = {
+    modelId: id,
+    ts: Date.now(),
+    reason: "manual:admin",
+    withdrawnIds: cur.withdrawnIds,
+  };
+  await kv.put(TIER2_PREF_KV_KEY, JSON.stringify(payload), {
+    expirationTtl: TIER2_WITHDRAWN_TTL_SEC,
+  });
+  return { ok: true };
+}
+
+/** FIX22：删除指针键，恢复库内自然顺序 */
+export async function resetTier2PointerManual(kv) {
+  if (!kv || typeof kv.delete !== "function") {
+    return { ok: false, error: "KV 未绑定" };
+  }
+  await kv.delete(TIER2_PREF_KV_KEY);
+  return { ok: true };
+}
+
 /**
  * 从失败者后继起找下一个不在撤档集合内的 tier2 身份。
  * @returns {string|null}
