@@ -67,6 +67,7 @@ import {
   pinnedModelFailNote,
   reasoningOnlyUserError,
   isChatFallbackUnavailableEnabled,
+  appErrorPayload,
   isRecoverUseAutoEnabled,
 } from "../lib/llm-failure.js";
 import {
@@ -94,6 +95,7 @@ import { createSseResponse } from "../lib/sse.js";
 import {
   newTurnId,
   saveAgentTurn,
+  turnFailureMetaFromChatBody,
 } from "../lib/agent-turn-store.js";
 import { loadWebsearchRefineRules } from "../lib/websearch-refine-store.js";
 
@@ -1217,17 +1219,23 @@ async function streamManualGenerate(env, ctx) {
       turnId,
       persist: persistResult(ctx.persistPlan, ctx.persistInfo),
     });
-    await saveAgentTurn(env, {
-      id: turnId,
-      status: bodyOut.success ? "done" : "error",
-      partialReply: lastPartial || bodyOut.reply || "",
-      reply: bodyOut.reply || "",
-      error: bodyOut.error || null,
-      model: bodyOut.model || null,
-      notes,
-      createdAt,
-      doneAt: Date.now(),
-    });
+    await saveAgentTurn(
+      env,
+      Object.assign(
+        {
+          id: turnId,
+          status: bodyOut.success ? "done" : "error",
+          partialReply: lastPartial || bodyOut.reply || "",
+          reply: bodyOut.reply || "",
+          error: bodyOut.error || null,
+          model: bodyOut.model || null,
+          notes,
+          createdAt,
+          doneAt: Date.now(),
+        },
+        turnFailureMetaFromChatBody(bodyOut)
+      )
+    );
     api.send("done", bodyOut);
   });
 }
@@ -1346,17 +1354,23 @@ async function streamAutoGenerate(env, ctx) {
           turnId,
           persist: persistResult(ctx.persistPlan, ctx.persistInfo),
         });
-        await saveAgentTurn(env, {
-          id: turnId,
-          status: "done",
-          partialReply: lastPartial || bodyOut.reply || "",
-          reply: bodyOut.reply || "",
-          model: bodyOut.model || null,
-          notes,
-          attempts,
-          createdAt,
-          doneAt: Date.now(),
-        });
+        await saveAgentTurn(
+          env,
+          Object.assign(
+            {
+              id: turnId,
+              status: "done",
+              partialReply: lastPartial || bodyOut.reply || "",
+              reply: bodyOut.reply || "",
+              model: bodyOut.model || null,
+              notes,
+              attempts,
+              createdAt,
+              doneAt: Date.now(),
+            },
+            turnFailureMetaFromChatBody(bodyOut)
+          )
+        );
         api.send("done", bodyOut);
         return;
       }
@@ -1455,15 +1469,24 @@ async function streamAutoGenerate(env, ctx) {
           turnId,
           persist: persistResult(ctx.persistPlan, ctx.persistInfo),
         };
-    await saveAgentTurn(env, {
-      id: turnId,
-      status: "error",
-      error: bodyOut.error || null,
-      notes,
-      attempts,
-      createdAt,
-      doneAt: Date.now(),
-    });
+    await saveAgentTurn(
+      env,
+      Object.assign(
+        {
+          id: turnId,
+          status: "error",
+          partialReply: "",
+          reply: "",
+          error: bodyOut.error || null,
+          model: bodyOut.model || null,
+          notes,
+          attempts,
+          createdAt,
+          doneAt: Date.now(),
+        },
+        turnFailureMetaFromChatBody(bodyOut)
+      )
+    );
     api.send("done", bodyOut);
   });
 }
@@ -1495,13 +1518,7 @@ export async function onRequest(context) {
     });
   } catch (e) {
     console.error("llm-chat:", e);
-    return jsonResponse(
-      {
-        success: false,
-        error: String((e && e.message) || e || "llm-chat failed"),
-      },
-      500
-    );
+    return jsonResponse(appErrorPayload(e), 500);
   }
 }
 

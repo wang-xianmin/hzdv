@@ -93,6 +93,23 @@ export async function loadAgentTurn(env, turnId) {
   }
 }
 
+/** 失败 chat/SSE done 体 → KV 回合字段（成功时返回空对象） */
+export function turnFailureMetaFromChatBody(bodyOut) {
+  if (!bodyOut || bodyOut.success) return {};
+  const out = {};
+  if (bodyOut.model != null) out.model = bodyOut.model;
+  if (bodyOut.upstreamStatus != null) {
+    out.upstreamStatus = Number(bodyOut.upstreamStatus);
+  }
+  if (bodyOut.upstreamError != null) {
+    out.upstreamError = bodyOut.upstreamError;
+  }
+  if (bodyOut.failureClass != null) {
+    out.failureClass = bodyOut.failureClass;
+  }
+  return out;
+}
+
 export function publicTurnView(turn) {
   if (!turn) return null;
   return {
@@ -102,6 +119,10 @@ export function publicTurnView(turn) {
     reply: turn.reply || "",
     error: turn.error || null,
     model: turn.model || null,
+    upstreamStatus:
+      turn.upstreamStatus != null ? Number(turn.upstreamStatus) : null,
+    upstreamError: turn.upstreamError || null,
+    failureClass: turn.failureClass || null,
     notes: Array.isArray(turn.notes) ? turn.notes : [],
     attempts: Array.isArray(turn.attempts) ? turn.attempts : [],
     createdAt: turn.createdAt || null,

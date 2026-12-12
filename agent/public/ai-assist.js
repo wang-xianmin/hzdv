@@ -2608,6 +2608,12 @@
       return false;
     }
 
+    /** FIX9：后端未给 failureClass 时显示 unknown，禁止默认 upstream_http */
+    function effectiveFailureClass(j) {
+      var fc = j && j.failureClass;
+      return fc != null && String(fc).trim() ? String(fc) : "unknown";
+    }
+
     /** FIX6-A：客户端失败详情（host/model/HTTP/class + message） */
     function formatFailureDetailLine(j, pack) {
       j = j || {};
@@ -2634,7 +2640,7 @@
             pack.status ||
             0
         ) || 0;
-      var fc = String(j.failureClass || "upstream_http");
+      var fc = effectiveFailureClass(j);
       var msg = String(j.error || "").trim();
       return (
         "host=" +
@@ -2652,16 +2658,18 @@
     function enrichStreamFailJ(base, lastStreamFail) {
       base = base && typeof base === "object" ? base : {};
       if (!lastStreamFail) {
-        if (!base.failureClass) {
-          base.failureClass = "upstream_http";
+        if (base.failureClass == null || !String(base.failureClass).trim()) {
+          base.failureClass = "unknown";
         }
         return base;
       }
       return Object.assign({}, base, {
         failureClass:
-          base.failureClass ||
+          (base.failureClass != null && String(base.failureClass).trim()
+            ? base.failureClass
+            : null) ||
           lastStreamFail.failureClass ||
-          "upstream_http",
+          "unknown",
         upstreamStatus:
           base.upstreamStatus != null
             ? base.upstreamStatus
@@ -2887,6 +2895,9 @@
                   success: true,
                   reply: turn.reply || turn.partialReply || "",
                   model: turn.model || null,
+                  upstreamStatus: turn.upstreamStatus,
+                  upstreamError: turn.upstreamError,
+                  failureClass: turn.failureClass,
                   notes: turn.notes || [],
                   attempts: turn.attempts || [],
                   turnId: turnId,
@@ -2897,14 +2908,22 @@
               };
             }
             if (turn.status === "error") {
+              var errStatus =
+                turn.upstreamStatus != null
+                  ? Number(turn.upstreamStatus) || 502
+                  : 502;
               return {
                 ok: false,
-                status: 502,
+                status: errStatus,
                 j: {
                   success: false,
                   error:
                     turn.error ||
                     t("生成失败", "Generation failed"),
+                  model: turn.model || null,
+                  upstreamStatus: turn.upstreamStatus,
+                  upstreamError: turn.upstreamError,
+                  failureClass: turn.failureClass,
                   notes: turn.notes || [],
                   attempts: turn.attempts || [],
                   turnId: turnId,
@@ -3207,7 +3226,7 @@
         function absorbStreamFail(data) {
           if (!data || typeof data !== "object" || data.success) return;
           lastStreamFail = {
-            failureClass: data.failureClass || "upstream_http",
+            failureClass: data.failureClass,
             upstreamStatus: data.upstreamStatus,
             upstreamError: data.upstreamError,
             model: data.model,
@@ -3251,8 +3270,7 @@
             donePayload = {
               success: false,
               error: (data && data.error) || "stream error",
-              failureClass:
-                (data && data.failureClass) || "upstream_http",
+              failureClass: data && data.failureClass,
               upstreamStatus: data && data.upstreamStatus,
               upstreamError: data && data.upstreamError,
               model: data && data.model,
@@ -3507,7 +3525,7 @@
           var steps = Array.isArray(pj.steps) ? pj.steps : [];
           if (!steps.length) {
             var planFailClass =
-              pj.failureClass || generateFailClass || "upstream_http";
+              pj.failureClass || generateFailClass || "unknown";
             applyAssistantPack(
               {
                 ok: false,
@@ -3533,7 +3551,7 @@
           var i = 0;
           function nextStep() {
             if (i >= steps.length) {
-              var endClass = generateFailClass || "upstream_http";
+              var endClass = generateFailClass || "unknown";
               applyAssistantPack(
                 {
                   ok: false,
@@ -3693,7 +3711,7 @@
                     cj.failureClass ||
                     (isWallClockFail(chatPack)
                       ? "wall_clock"
-                      : generateFailClass || "upstream_http");
+                      : generateFailClass || "unknown");
                 }
                 if (cj.failureClass === "wall_clock") {
                   cj.wallClockFail = true;

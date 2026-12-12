@@ -371,3 +371,33 @@ export function pinnedModelFailNote(uiLang, label, err) {
     ? "Pinned model unavailable — " + (label || "?") + ": " + e
     : "原选模型不可用 — " + (label || "?") + "：" + e;
 }
+
+function redactStackLine(line) {
+  return String(line || "")
+    .trim()
+    .replace(/\bBearer\s+\S+/gi, "Bearer <redacted>")
+    .replace(/https?:\/\/\S+/gi, "<url>")
+    .slice(0, 240);
+}
+
+/** onRequest 顶层 catch：与上游 502 区分，标 app_error */
+export function appErrorPayload(e) {
+  const err = e && typeof e === "object" ? e : new Error(String(e));
+  const errName = String(err.name || "Error");
+  const frames = String(err.stack || "")
+    .split("\n")
+    .slice(1, 3)
+    .map(redactStackLine)
+    .filter(Boolean);
+  return {
+    success: false,
+    failureClass: "app_error",
+    error: String(err.message || err || "llm-chat failed"),
+    upstreamStatus: 500,
+    upstreamError: {
+      kind: "app",
+      errName,
+      stackFrames: frames,
+    },
+  };
+}
