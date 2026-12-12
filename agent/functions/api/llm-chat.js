@@ -78,6 +78,10 @@ import {
   resolveApiKey,
 } from "../lib/openai-compat.js";
 import { detectTextLang, normalizeUiLang } from "../lib/tier1.js";
+import {
+  appendPhasedWebSummarizeFallbacks,
+  buildPhasedWebSummarizePrimaryQueue,
+} from "../lib/phased-web-queue.js";
 import { classifyIntent, intentChannelSuffix } from "../lib/intent.js";
 import {
   clientCountryFromRequest,
@@ -2404,115 +2408,32 @@ export async function handleLlmChat(env, body, reqOpts) {
 
   let queue;
   if (phased && webCtxForCall) {
-    // 联网总结：按模型库 order 的第 2、第 3 位（含未启用，占位不变）；可用再入队
-    const t1Sorted = (models || [])
-      .filter((m) => m && m.tier === 1)
-      .sort((a, b) => (a.order || 0) - (b.order || 0));
-    notes.push(
-      uiLang === "en"
-        ? "③ Tier1 order: " +
-          (t1Sorted.length
-            ? t1Sorted
-                .map(function (m, i) {
-                  return (
-                    "#" +
-                    (i + 1) +
-                    "=" +
-                    (m.label || m.modelId || "?") +
-                    (m.enabled === false ? "(off)" : "")
-                  );
-                })
-                .join(", ")
-            : "(empty)")
-        : "③ 第一梯队顺序：" +
-          (t1Sorted.length
-            ? t1Sorted
-                .map(function (m, i) {
-                  return (
-                    "第" +
-                    (i + 1) +
-                    "位=" +
-                    (m.label || m.modelId || "?") +
-                    (m.enabled === false ? "（关）" : "")
-                  );
-                })
-                .join("，")
-            : "（空）")
-    );
-    const slotDefs = [
-      { n: 2, m: t1Sorted[1] },
-      { n: 3, m: t1Sorted[2] },
-    ];
-    queue = [];
-    const slotNotes = [];
-    for (const { n, m } of slotDefs) {
-      const tag = "tier1#" + n;
-      if (!m) {
-        slotNotes.push(
-          uiLang === "en"
-            ? tag + " empty"
-            : "第" + n + "位空缺"
-        );
-        continue;
-      }
-      const name = m.label || m.modelId || "(unnamed)";
-      if (m.enabled === false) {
-        slotNotes.push(
-          uiLang === "en"
-            ? tag + " " + name + " disabled → skip"
-            : "第" + n + "位 " + name + " 未启用 → 跳过"
-        );
-        continue;
-      }
-      if (!m.modelId || !m.baseUrl) {
-        slotNotes.push(
-          uiLang === "en"
-            ? tag + " " + name + " incomplete config → skip"
-            : "第" + n + "位 " + name + " 配置不全 → 跳过"
-        );
-        continue;
-      }
-      if (String(m.baseUrl).includes("{WorkspaceId}")) {
-        slotNotes.push(
-          uiLang === "en"
-            ? tag + " " + name + " bad baseUrl → skip"
-            : "第" + n + "位 " + name + " baseUrl 无效 → 跳过"
-        );
-        continue;
-      }
-      if (!resolveApiKey(env, m.apiKeyEnv)) {
-        const keyField = String(m.apiKeyEnv || "");
-        const misUrl = /^https?:\/\//i.test(keyField) || keyField.includes("://");
-        slotNotes.push(
-          uiLang === "en"
-            ? tag +
-              " " +
-              name +
-              (misUrl
-                ? " apiKeyEnv is a URL (should be env name like ALIYUN_MAAS_API_KEY) → skip"
-                : " missing env " + (keyField || "?") + " → skip")
-            : "第" +
-              n +
-              "位 " +
-              name +
-              (misUrl
-                ? " 的「密钥环境变量」误填成了 URL（应填 ALIYUN_MAAS_API_KEY 这类名字）→ 跳过"
-                : " 缺密钥 " + (keyField || "?") + " → 跳过")
-        );
-        continue;
-      }
-      queue.push({ target: m, via: "auto→tier1#" + n });
-      slotNotes.push(
-        uiLang === "en"
-          ? tag + " " + name + " ok"
-          : "第" + n + "位 " + name + " 可用"
-      );
-    }
-    notes.push(
-      uiLang === "en"
-        ? "③ Generate → web summarize tier1#2→#3: " + slotNotes.join("; ")
-        : "③ 生成 → 联网总结第一梯队第2→第3位：" + slotNotes.join("；")
-    );
+    const webPrimary = buildPhasedWebSummarizePrimaryQueue({
+      routeTier,
+      env,
+      models,
+      preferVision,
+      uiLang,
+      registryCandidates,
+      resolveApiKey,
+    });
+    queue = webPrimary.queue;
+    (webPrimary.notes || []).forEach(function (n) {
+      if (n) notes.push(n);
+    });
+    const webQueueFb = appendPhasedWebSummarizeFallbacks({
+      queue,
+      routeTier: webPrimary.routeTier,
+      env,
+      models,
+      preferVision,
+      uiLang,
+      registryCandidates,
+    });
+    queue = webQueueFb.queue;
+    (webQueueFb.notes || []).forEach(function (n) {
+      if (n) notes.push(n);
+    });
   } else if (routeTier === 2) {
     queue = registryCandidates(env, models, [2, 3, 1], preferVision);
   } else if (routeTier === 3) {
@@ -2628,9 +2549,11 @@ export async function handleLlmChat(env, body, reqOpts) {
   }
 
   let lastFail = null;
-  /** 分阶段联网总结：试 tier1#2→#3；失败再列表直出 */
+  /** 分阶段联网总结：tier1#2→#3 → tier2 回落；真无模型才列表直出 */
   const maxAttempts = phased
-    ? Math.min(2, Math.max(1, queue.length || 1))
+    ? webCtxForCall
+      ? Math.min(4, Math.max(1, queue.length || 1))
+      : Math.min(2, Math.max(1, queue.length || 1))
     : webCtxForCall
       ? 2
       : 4;
