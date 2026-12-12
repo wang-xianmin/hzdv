@@ -82,6 +82,10 @@ import {
   appendPhasedWebSummarizeFallbacks,
   buildPhasedWebSummarizePrimaryQueue,
 } from "../lib/phased-web-queue.js";
+import {
+  pushGenerateSuccessPipelineNote,
+  recordCandidateFailureForPipeline,
+} from "../lib/generate-candidate-notes.js";
 import { classifyIntent, intentChannelSuffix } from "../lib/intent.js";
 import {
   clientCountryFromRequest,
@@ -1086,6 +1090,17 @@ async function handleGenerateAttemptFailure(ctx) {
   }
   ctx.attempts.push(attempt);
 
+  const failPipelineLine = recordCandidateFailureForPipeline(
+    ctx.notes,
+    ctx.attempts,
+    ctx.uiLang,
+    target,
+    result
+  );
+  if (failPipelineLine && ctx.api && ctx.api.send) {
+    ctx.api.send("note", { text: failPipelineLine });
+  }
+
   const ue = result.upstreamError;
   if (ue && ue.kind) {
     warnUpstream(
@@ -1395,6 +1410,12 @@ async function streamManualGenerate(env, ctx) {
       reply: (result && result.reply) || "",
       model_badge: (ctx.hit && (ctx.hit.id || ctx.hit.modelId)) || "",
     });
+    pushGenerateSuccessPipelineNote(
+      notes,
+      ctx.hit,
+      1,
+      ctx.uiLang || "zh"
+    );
     const bodyOut = packChatResult(result, ctx.hit, "manual", ctx.langInfo, {
       notes,
       webSearch: ctx.webSearch,
@@ -1461,9 +1482,11 @@ async function streamAutoGenerate(env, ctx) {
 
     let lastFail = null;
     let lastMaxTokens = null;
+    let candidateTryIndex = 0;
     const skippedModelIds = new Set();
     const bizSkipState = { lastSigByModel: new Map() };
     for (const item of queue) {
+      candidateTryIndex += 1;
       if (!item || !item.target) continue;
       if (ctx.roundDeadline && ctx.roundDeadline.isExpired()) {
         const wc = wallClockRoundResult(ctx.roundDeadline, ctx.uiLang, {
@@ -1620,6 +1643,13 @@ async function streamAutoGenerate(env, ctx) {
           reply: (result && result.reply) || "",
           model_badge: (target && (target.id || target.modelId)) || "",
         });
+        const successLine = pushGenerateSuccessPipelineNote(
+          notes,
+          target,
+          candidateTryIndex,
+          ctx.uiLang || "zh"
+        );
+        if (successLine) api.send("note", { text: successLine });
         const bodyOut = packChatResult(result, target, via, ctx.langInfo, {
           attempts,
           notes,
@@ -2033,7 +2063,9 @@ export async function handleLlmChat(env, body, reqOpts) {
       const manualTier2Advance = { noted: false, enabled: true };
       manualAttempts = [];
       let lastManualFail = null;
+      let manualCandidateIdx = 0;
       for (const item of manualQueue) {
+        manualCandidateIdx += 1;
         const t = item.target;
         const mid = String(t.modelId || "").trim();
         if (mid && mSkipped.has(mid)) continue;
@@ -2058,6 +2090,12 @@ export async function handleLlmChat(env, body, reqOpts) {
           result = r;
           usedHit = t;
           manualAttempts.push(buildGenerateAttempt(t, item.via, r));
+          pushGenerateSuccessPipelineNote(
+            notes,
+            t,
+            manualCandidateIdx,
+            uiLang
+          );
           break;
         }
         const failOut = await handleGenerateAttemptFailure({
@@ -2697,7 +2735,9 @@ export async function handleLlmChat(env, body, reqOpts) {
   const skippedModelIds = new Set();
   const bizSkipState = { lastSigByModel: new Map() };
   let lastMaxTokens = null;
+  let candidateTryIndex = 0;
   for (const { target, via } of queue.slice(0, maxAttempts)) {
+    candidateTryIndex += 1;
     if (roundDeadline.isExpired()) {
       const wc = wallClockRoundResult(roundDeadline, uiLang, {
         phase: "candidate_loop",
@@ -2782,6 +2822,7 @@ export async function handleLlmChat(env, body, reqOpts) {
         reply: (result && result.reply) || "",
         model_badge: (target && (target.id || target.modelId)) || "",
       });
+      pushGenerateSuccessPipelineNote(notes, target, candidateTryIndex, uiLang);
       return jsonResponse(
         packChatResult(result, target, via, langInfo, {
           attempts,
