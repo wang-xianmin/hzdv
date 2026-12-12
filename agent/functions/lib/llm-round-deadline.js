@@ -5,6 +5,63 @@
 export const LENGTH_RETRY_MIN_REMAIN_MS = 60000;
 export const MAX_LENGTH_RETRIES_PER_CANDIDATE = 2;
 
+/** FIX23：单次尝试预算下限/上限（ms） */
+export const ATTEMPT_BUDGET_MIN_MS = 6000;
+export const ATTEMPT_BUDGET_MAX_MS = 15000;
+
+/** FIX24：流式直连通路整轮墙钟预算 */
+export const STREAM_GENERATE_BUDGET_MS = 60000;
+
+/**
+ * 整轮墙钟预算（ms）。流式非 proxy → 60s；proxy 90/95s；非流式 22/45s（CF 同步）。
+ */
+export function resolveGenerateBudgetMs(body, proxy, streamMode) {
+  const b = body || {};
+  if (proxy) {
+    return Object.prototype.hasOwnProperty.call(b, "intent") ||
+      b.webProvided === true
+      ? 90000
+      : 95000;
+  }
+  if (streamMode) {
+    return STREAM_GENERATE_BUDGET_MS;
+  }
+  return b.webProvided === true ||
+    Object.prototype.hasOwnProperty.call(b, "intent")
+    ? 22000
+    : 45000;
+}
+
+/**
+ * FIX23：按剩余候选均分墙钟，clamp(min,max)。
+ * @param {ReturnType<createRoundDeadline>} roundDeadline
+ * @param {number} attemptsLeft 含当前在内的剩余尝试数
+ */
+export function attemptBudgetMs(roundDeadline, attemptsLeft) {
+  const left = Math.max(1, Number(attemptsLeft) || 1);
+  const rem =
+    roundDeadline && typeof roundDeadline.remainingMs === "function"
+      ? roundDeadline.remainingMs()
+      : 0;
+  if (rem <= 0) return ATTEMPT_BUDGET_MIN_MS;
+  const share = Math.floor(rem / left);
+  return Math.max(
+    ATTEMPT_BUDGET_MIN_MS,
+    Math.min(ATTEMPT_BUDGET_MAX_MS, share)
+  );
+}
+
+/** 单次尝试墙钟失败（整轮未标记 wallClockRound） */
+export function isSingleAttemptWallClockFailure(result) {
+  if (!result || typeof result !== "object") return false;
+  if (result.wallClockRound) return false;
+  const ue = result.upstreamError;
+  if (ue && ue.kind === "timeout") return true;
+  const err = String(result.error || "");
+  if (/硬超时|Hard timeout|请求超时|timeout/i.test(err)) return true;
+  return false;
+}
+
 export function createRoundDeadline(budgetMs, startedAtMs) {
   const startedAt =
     startedAtMs != null && Number.isFinite(Number(startedAtMs))

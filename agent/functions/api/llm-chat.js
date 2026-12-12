@@ -104,7 +104,12 @@ import {
 import { createSseResponse } from "../lib/sse.js";
 import { appendSrvBuildMark } from "../lib/build-stamp.js";
 import {
+  ATTEMPT_BUDGET_MIN_MS,
+  attemptBudgetMs,
   createRoundDeadline,
+  isSingleAttemptWallClockFailure,
+  resolveGenerateBudgetMs,
+  STREAM_GENERATE_BUDGET_MS,
   wallClockRoundResult,
 } from "../lib/llm-round-deadline.js";
 import {
@@ -260,18 +265,15 @@ function withGenerateObserve(api, env, ctx, target, streamOpts, notes, work) {
     });
 }
 
-function resolveGenerateBudgetMs(body, proxy) {
-  const b = body || {};
-  if (proxy) {
-    return Object.prototype.hasOwnProperty.call(b, "intent") ||
-      b.webProvided === true
-      ? 90000
-      : 95000;
-  }
-  return b.webProvided === true ||
-    Object.prototype.hasOwnProperty.call(b, "intent")
-    ? 22000
-    : 45000;
+function pushStreamBudgetNote(notes, uiLang, proxy) {
+  if (proxy) return;
+  const line =
+    uiLang === "en"
+      ? "③ Stream budget " +
+        STREAM_GENERATE_BUDGET_MS +
+        "ms (keepalive)"
+      : "③ 流式预算 " + STREAM_GENERATE_BUDGET_MS + "ms（keepalive 保活）";
+  (notes || []).push(line);
 }
 
 /**
@@ -1049,6 +1051,93 @@ function targetMatchesPinnedT1(target, pinnedT1) {
   return !!(am && bm && am === bm);
 }
 
+function applyRecoverySkipModelIds(skippedSet, body) {
+  if (!body || body.recoveryGenerate !== true || !skippedSet) return;
+  const arr = body.recoverySkipModelIds || body.skipModelIds;
+  if (Array.isArray(arr)) {
+    arr.forEach(function (id) {
+      const s = String(id || "").trim();
+      if (s) skippedSet.add(s);
+    });
+  }
+  const one =
+    body.recoveryTimeoutModelId ||
+    body.lastTimeoutModelId ||
+    body.timeoutModelId;
+  if (one) skippedSet.add(String(one).trim());
+}
+
+function countSkippableLeft(queueSlice, fromIndex, skippedModelIds) {
+  let n = 0;
+  for (let i = fromIndex; i < queueSlice.length; i++) {
+    const t = queueSlice[i] && queueSlice[i].target;
+    const mid = t && String(t.modelId || "").trim();
+    if (mid && skippedModelIds && skippedModelIds.has(mid)) continue;
+    n++;
+  }
+  return Math.max(1, n);
+}
+
+function formatAttemptBudgetNote(target, roundDeadline, attemptsLeft, capMs, uiLang) {
+  const rem =
+    roundDeadline && typeof roundDeadline.remainingMs === "function"
+      ? roundDeadline.remainingMs()
+      : 0;
+  const label = (target && (target.label || target.modelId)) || "?";
+  return uiLang === "en"
+    ? "③ Attempt " +
+        label +
+        " · remaining=" +
+        rem +
+        "ms · cap=" +
+        capMs +
+        "ms · candidates_left=" +
+        attemptsLeft
+    : "③ 尝试 " +
+        label +
+        " · 剩余=" +
+        rem +
+        "ms · 本次上限=" +
+        capMs +
+        "ms · 候选余=" +
+        attemptsLeft;
+}
+
+function maybeRotateAfterAttemptWallClock(opts) {
+  const result = opts && opts.result;
+  const roundDeadline = opts && opts.roundDeadline;
+  if (!isSingleAttemptWallClockFailure(result)) return false;
+  if (
+    !roundDeadline ||
+    typeof roundDeadline.remainingMs !== "function" ||
+    roundDeadline.remainingMs() < ATTEMPT_BUDGET_MIN_MS
+  ) {
+    return false;
+  }
+  const target = opts.target;
+  const skippedModelIds = opts.skippedModelIds;
+  const mid = target && String(target.modelId || "").trim();
+  if (mid && skippedModelIds) skippedModelIds.add(mid);
+  const uiLang = (opts && opts.uiLang) || "zh";
+  const notes = opts.notes;
+  const attempts = opts.attempts;
+  const line =
+    uiLang === "en" ? "③ Timeout → next candidate" : "③ 超时→换下一个";
+  if (notes) notes.push(line);
+  if (notes && attempts) {
+    recordCandidateSkipForPipeline(
+      notes,
+      attempts,
+      uiLang,
+      target,
+      uiLang === "en" ? "timeout" : "超时"
+    );
+  }
+  const api = opts && opts.api;
+  if (api && api.send) api.send("note", { text: line });
+  return true;
+}
+
 function manualTier2FallbackQueue(env, models, wantId, skippedModelIds, withdrawnSet) {
   const hit = (models || []).find((m) => m && m.id === wantId);
   if (!hit || Number(hit.tier) !== 2) return null;
@@ -1509,8 +1598,11 @@ async function streamAutoGenerate(env, ctx) {
     let lastMaxTokens = null;
     let candidateTryIndex = 0;
     const skippedModelIds = new Set();
+    applyRecoverySkipModelIds(skippedModelIds, ctx.body || ctx);
     const bizSkipState = { lastSigByModel: new Map() };
-    for (const item of queue) {
+    const streamQueue = queue.slice();
+    for (let qi = 0; qi < streamQueue.length; qi++) {
+      const item = streamQueue[qi];
       if (!item || !item.target) continue;
       if (ctx.roundDeadline && ctx.roundDeadline.isExpired()) {
         const wc = wallClockRoundResult(ctx.roundDeadline, ctx.uiLang, {
@@ -1560,6 +1652,23 @@ async function streamAutoGenerate(env, ctx) {
       candidateTryIndex += 1;
       const via = item.via || "auto";
       const tCall = Date.now();
+      const attemptsLeft = countSkippableLeft(streamQueue, qi, skippedModelIds);
+      const budgetCap = attemptBudgetMs(ctx.roundDeadline, attemptsLeft);
+      const effStreamTimeout = ctx.roundDeadline
+        ? ctx.roundDeadline.attemptTimeoutMs(budgetCap, 1000)
+        : budgetCap;
+      notes.push(
+        formatAttemptBudgetNote(
+          target,
+          ctx.roundDeadline,
+          attemptsLeft,
+          effStreamTimeout,
+          ctx.uiLang || "zh"
+        )
+      );
+      api.send("note", {
+        text: notes[notes.length - 1],
+      });
 
       let lastPartial = "";
       let result;
@@ -1569,7 +1678,7 @@ async function streamAutoGenerate(env, ctx) {
           env,
           ctx,
           target,
-          streamOpts,
+          Object.assign({}, streamOpts, { timeoutMs: effStreamTimeout }),
           notes,
           function () {
             return callModelStream(
@@ -1581,6 +1690,8 @@ async function streamAutoGenerate(env, ctx) {
               ctx.useVision,
               ctx.webCtx || "",
               Object.assign({}, streamOpts, {
+                timeoutMs: effStreamTimeout,
+                perAttemptCap: budgetCap,
                 streamTrace: {
                   turnId,
                   attempt: candidateTryIndex,
@@ -1722,6 +1833,20 @@ async function streamAutoGenerate(env, ctx) {
         pinnedT1Fail: false,
       });
       lastFail = failOut.lastFail;
+      if (
+        maybeRotateAfterAttemptWallClock({
+          result,
+          target,
+          roundDeadline: ctx.roundDeadline,
+          skippedModelIds,
+          notes,
+          attempts,
+          uiLang: ctx.uiLang,
+          api,
+        })
+      ) {
+        continue;
+      }
     }
 
     // 模型全失败：有联网材料则列表直出
@@ -1943,13 +2068,17 @@ export async function handleLlmChat(env, body, reqOpts) {
   const systemSettings = body.systemSettings || body.system_settings || {};
   const routeDecision = resolveRouteDecision(systemSettings, env, routeOpts);
   const routeMode = routeDecision.mode;
+  const streamMode = wantsStreamMode(body, reqOpts && reqOpts.request);
   const proxyForBudget = resolveGenerateProxy(env, systemSettings, routeOpts);
-  const generateBudgetMs = resolveGenerateBudgetMs(body, proxyForBudget);
+  const generateBudgetMs = resolveGenerateBudgetMs(
+    body,
+    proxyForBudget,
+    streamMode
+  );
   const roundDeadline = createRoundDeadline(generateBudgetMs);
   function remMs() {
     return roundDeadline.remainingMs();
   }
-  const streamMode = wantsStreamMode(body, reqOpts && reqOpts.request);
 
   let pinnedT1 = null;
   if (wantId !== "auto") {
@@ -2004,6 +2133,7 @@ export async function handleLlmChat(env, body, reqOpts) {
           ? "③ Generate via SSE stream (Agents-style wall-clock)"
           : "③ 生成走 SSE 流式（借鉴 Agents：连接保活破墙钟）"
       );
+      pushStreamBudgetNote(notes, uiLang, proxyForBudget);
       if (manualQueue && manualQueue.length > 1) {
         notes.push(
           uiLang === "en"
@@ -2678,6 +2808,7 @@ export async function handleLlmChat(env, body, reqOpts) {
         ? "③ Generate via SSE stream + keepalive (Agents-style; no sync wall-clock JSON wait)"
         : "③ 生成走 SSE 流式 + keepalive（借鉴 Agents；不再同步死等整包 JSON）"
     );
+    pushStreamBudgetNote(notes, uiLang, proxy);
     // 流式路径：列表直出仍可立即结束，不占用 LLM
     if (structuredResults && structuredResults.length && remMs() < 2500) {
       const reply = formatDeterministicNewsReply(structuredResults, replyLang);
@@ -2710,6 +2841,7 @@ export async function handleLlmChat(env, body, reqOpts) {
     }
     return streamAutoGenerate(env, {
       queue: queue.slice(0, maxAttempts),
+      body,
       queueOriginal,
       tier2AdvanceState,
       kv,
@@ -2762,10 +2894,21 @@ export async function handleLlmChat(env, body, reqOpts) {
   }
 
   const skippedModelIds = new Set();
+  applyRecoverySkipModelIds(skippedModelIds, body);
+  if (body.recoveryGenerate === true && skippedModelIds.size) {
+    notes.push(
+      uiLang === "en"
+        ? "③ Recovery: skip prior timeout model(s): " +
+          Array.from(skippedModelIds).join(", ")
+        : "③ 恢复：跳过已超时模型 " + Array.from(skippedModelIds).join("、")
+    );
+  }
   const bizSkipState = { lastSigByModel: new Map() };
   let lastMaxTokens = null;
   let candidateTryIndex = 0;
-  for (const { target, via } of queue.slice(0, maxAttempts)) {
+  const queueSlice = queue.slice(0, maxAttempts);
+  for (let qi = 0; qi < queueSlice.length; qi++) {
+    const { target, via } = queueSlice[qi];
     if (roundDeadline.isExpired()) {
       const wc = wallClockRoundResult(roundDeadline, uiLang, {
         phase: "candidate_loop",
@@ -2795,14 +2938,18 @@ export async function handleLlmChat(env, body, reqOpts) {
     if (midSkip && skippedModelIds.has(midSkip)) continue;
     candidateTryIndex += 1;
     const tCall = Date.now();
-    const attemptCap = phased
-      ? proxy
-        ? 80000
-        : routeMode === "cf"
-          ? 11000
-          : 14000
-      : perAttemptCap;
-    const hardMs = roundDeadline.attemptTimeoutMs(attemptCap, 1000);
+    const attemptsLeft = countSkippableLeft(queueSlice, qi, skippedModelIds);
+    const budgetCap = attemptBudgetMs(roundDeadline, attemptsLeft);
+    const hardMs = roundDeadline.attemptTimeoutMs(budgetCap, 1000);
+    notes.push(
+      formatAttemptBudgetNote(
+        target,
+        roundDeadline,
+        attemptsLeft,
+        hardMs,
+        uiLang
+      )
+    );
     const modelPromise =
       primaryPromise && primary && target.id === primary.target.id
         ? primaryPromise
@@ -2814,7 +2961,11 @@ export async function handleLlmChat(env, body, reqOpts) {
             ocr,
             useVision,
             webCtxForCall,
-            Object.assign({}, callOpts, { uiLang })
+            Object.assign({}, callOpts, {
+              uiLang,
+              timeoutMs: hardMs,
+              perAttemptCap: budgetCap,
+            })
           );
     const result = await Promise.race([
       modelPromise,
@@ -2881,6 +3032,20 @@ export async function handleLlmChat(env, body, reqOpts) {
       pinnedT1Fail: targetMatchesPinnedT1(target, pinnedT1),
     });
     lastFail = failOut.lastFail;
+    if (
+      maybeRotateAfterAttemptWallClock({
+        result,
+        target,
+        roundDeadline,
+        skippedModelIds,
+        notes,
+        attempts,
+        uiLang,
+        api: null,
+      })
+    ) {
+      continue;
+    }
   }
 
   if (lastFail) {
