@@ -327,6 +327,17 @@ export async function readTier2WithdrawnIds(kv) {
   return new Set(st.withdrawnIds);
 }
 
+/** FIX21：维护诊断用（指针 + 撤档列表，不含密钥） */
+export async function readTier2PointerDiag(kv) {
+  const st = await readTier2Storage(kv);
+  return {
+    modelId: st.modelId || null,
+    reason: String(st.reason || "").slice(0, 120),
+    ts: Number(st.ts) || 0,
+    withdrawnIds: Array.isArray(st.withdrawnIds) ? st.withdrawnIds.slice() : [],
+  };
+}
+
 /**
  * 从失败者后继起找下一个不在撤档集合内的 tier2 身份。
  * @returns {string|null}

@@ -6,7 +6,7 @@
 
 import { pickKvBinding } from "../lib/host.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
-import { readTier2WithdrawnIds } from "../lib/tier2-preference.js";
+import { readTier2PointerDiag } from "../lib/tier2-preference.js";
 import {
   isMaintenanceAuthorized,
   readMaintenanceSecret,
@@ -50,7 +50,8 @@ export async function onRequest(context) {
     );
   }
 
-  const withdrawn = await readTier2WithdrawnIds(kv);
+  const tier2Pointer = await readTier2PointerDiag(kv);
+  const withdrawn = new Set(tier2Pointer.withdrawnIds || []);
   const rows = models.map(function (m) {
     return buildModelDiagRow(env, m, withdrawn);
   });
@@ -61,5 +62,6 @@ export async function onRequest(context) {
     count: rows.length,
     models: rows,
     envProbe,
+    tier2Pointer,
   });
 }

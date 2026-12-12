@@ -94,6 +94,52 @@ export function recordCandidateFailureForPipeline(notes, attempts, uiLang, targe
   );
 }
 
+export function resolveModelLabel(models, modelId, fallback) {
+  const mid = String(modelId || "").trim();
+  if (!mid) return String(fallback || "?").slice(0, 40);
+  for (const m of models || []) {
+    if (m && String(m.modelId || "").trim() === mid) {
+      return String(m.label || m.modelId || mid).slice(0, 40);
+    }
+  }
+  return mid.slice(0, 40);
+}
+
+export function pushTier2PointerPipelineNote(notes, tier2Pref, models, uiLang) {
+  if (!tier2Pref || !tier2Pref.modelId) return null;
+  const label = resolveModelLabel(models, tier2Pref.modelId, tier2Pref.modelId);
+  const reason = String(tier2Pref.reason || "").slice(0, 40);
+  const line =
+    uiLang === "en"
+      ? "② Tier2 pointer → " + label + (reason ? " (" + reason + ")" : "")
+      : "② 第二梯队指针 → " + label + (reason ? "（" + reason + "）" : "");
+  (notes || []).push(line);
+  return line;
+}
+
+export function recordCandidateSkipForPipeline(
+  notes,
+  attempts,
+  uiLang,
+  target,
+  phrase
+) {
+  const digest = candidateFailDigestBucket(attempts);
+  if (digest.length < 3) {
+    const label = String((target && (target.label || target.modelId)) || "?").slice(
+      0,
+      32
+    );
+    const p = String(phrase || "跳过").slice(0, 24);
+    digest.push(label + "（" + p + "）");
+  }
+  return refreshCandidateFailurePipelineNote(
+    notes,
+    digest,
+    uiLang || "zh"
+  );
+}
+
 export function pushGenerateSuccessPipelineNote(notes, target, ordinal, uiLang) {
   const label = String(
     (target && (target.label || target.modelId)) || "auto"

@@ -84,7 +84,9 @@ import {
 } from "../lib/phased-web-queue.js";
 import {
   pushGenerateSuccessPipelineNote,
+  pushTier2PointerPipelineNote,
   recordCandidateFailureForPipeline,
+  recordCandidateSkipForPipeline,
 } from "../lib/generate-candidate-notes.js";
 import { classifyIntent, intentChannelSuffix } from "../lib/intent.js";
 import {
@@ -1201,6 +1203,29 @@ async function handleGenerateAttemptFailure(ctx) {
     }
     ctx.notes.push(skipNote);
     if (ctx.api && ctx.api.send) ctx.api.send("note", { text: skipNote });
+    let skipPhrase = "跳过";
+    if (isTransientRateLimit(result)) {
+      skipPhrase = ctx.uiLang === "en" ? "429 skip" : "429 本轮回换";
+    } else if (isQuotaError(result)) {
+      skipPhrase = ctx.uiLang === "en" ? "quota skip" : "额度本轮回换";
+    } else if (
+      result.reasoningOnly ||
+      result.skippableReason === "reasoning_only"
+    ) {
+      skipPhrase = ctx.uiLang === "en" ? "reasoning skip" : "仅思考跳过";
+    } else {
+      skipPhrase = ctx.uiLang === "en" ? "404 skip" : "404 本轮回换";
+    }
+    const skipLine = recordCandidateSkipForPipeline(
+      ctx.notes,
+      ctx.attempts,
+      ctx.uiLang,
+      target,
+      skipPhrase
+    );
+    if (skipLine && ctx.api && ctx.api.send) {
+      ctx.api.send("note", { text: skipLine });
+    }
   }
   return {
     attempt,
@@ -1486,7 +1511,6 @@ async function streamAutoGenerate(env, ctx) {
     const skippedModelIds = new Set();
     const bizSkipState = { lastSigByModel: new Map() };
     for (const item of queue) {
-      candidateTryIndex += 1;
       if (!item || !item.target) continue;
       if (ctx.roundDeadline && ctx.roundDeadline.isExpired()) {
         const wc = wallClockRoundResult(ctx.roundDeadline, ctx.uiLang, {
@@ -1533,6 +1557,7 @@ async function streamAutoGenerate(env, ctx) {
       const target = item.target;
       const midSkip = String(target.modelId || "").trim();
       if (midSkip && skippedModelIds.has(midSkip)) continue;
+      candidateTryIndex += 1;
       const via = item.via || "auto";
       const tCall = Date.now();
 
@@ -1558,7 +1583,7 @@ async function streamAutoGenerate(env, ctx) {
               Object.assign({}, streamOpts, {
                 streamTrace: {
                   turnId,
-                  attempt: attempts.length + 1,
+                  attempt: candidateTryIndex,
                   model: (target && target.modelId) || "unknown",
                   startedAt: tCall,
                 },
@@ -2494,7 +2519,11 @@ export async function handleLlmChat(env, body, reqOpts) {
   if (!preferVision && collectTier2Identities(queue).length > 1) {
     const tier2Pref = await readTier2Preference(kv);
     if (tier2Pref && tier2Pref.modelId) {
+      const queueBeforePref = queue;
       queue = rotateTier2Queue(queue, tier2Pref.modelId);
+      if (queue !== queueBeforePref) {
+        pushTier2PointerPipelineNote(notes, tier2Pref, models, uiLang);
+      }
     }
   }
   if (!queue.length) {
@@ -2737,7 +2766,6 @@ export async function handleLlmChat(env, body, reqOpts) {
   let lastMaxTokens = null;
   let candidateTryIndex = 0;
   for (const { target, via } of queue.slice(0, maxAttempts)) {
-    candidateTryIndex += 1;
     if (roundDeadline.isExpired()) {
       const wc = wallClockRoundResult(roundDeadline, uiLang, {
         phase: "candidate_loop",
@@ -2765,6 +2793,7 @@ export async function handleLlmChat(env, body, reqOpts) {
     }
     const midSkip = String(target.modelId || "").trim();
     if (midSkip && skippedModelIds.has(midSkip)) continue;
+    candidateTryIndex += 1;
     const tCall = Date.now();
     const attemptCap = phased
       ? proxy
