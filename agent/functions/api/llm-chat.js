@@ -98,6 +98,11 @@ import {
   wallClockRoundResult,
 } from "../lib/llm-round-deadline.js";
 import {
+  formatGenerateStartNote,
+  createGenerateHeartbeat,
+  pushGenerateNote,
+} from "../lib/generate-observe.js";
+import {
   newTurnId,
   saveAgentTurn,
   turnFailureMetaFromChatBody,
@@ -159,6 +164,90 @@ function jsonResponse(body, status = 200) {
       "Cache-Control": "no-store",
     },
   });
+}
+
+function streamBridgeCtx(reqOpts) {
+  return {
+    eventSink: reqOpts && reqOpts.eventSink,
+    waitUntil: reqOpts && reqOpts.waitUntil,
+  };
+}
+
+function beginStreamTransport(env, ctx, runner) {
+  if (ctx && ctx.eventSink) {
+    const sink = ctx.eventSink;
+    const abort =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    const api = {
+      signal: abort ? abort.signal : null,
+      clientGone: function () {
+        return sink.clientGone();
+      },
+      send: function (event, data) {
+        sink.send(event, data);
+      },
+    };
+    const finished = (async function () {
+      try {
+        await runner(api);
+      } catch (e) {
+        console.error("[llm-chat] stream (ws):", e);
+        const payload = appErrorPayload(e, env);
+        sink.send(
+          "error",
+          Object.assign({}, payload, {
+            success: false,
+            model: null,
+          })
+        );
+      }
+    })();
+    if (typeof ctx.waitUntil === "function") {
+      try {
+        ctx.waitUntil(finished);
+      } catch (e2) {}
+    }
+    return { transport: "ws", finished: finished };
+  }
+  return createSseResponse(runner);
+}
+
+function withGenerateObserve(api, env, ctx, target, streamOpts, notes, work) {
+  const proxy = resolveGenerateProxy(env, ctx.systemSettings || {}, {
+    country: ctx.callOpts && ctx.callOpts.country,
+  });
+  const budgetMs =
+    ctx.roundDeadline && ctx.roundDeadline.budgetMs
+      ? ctx.roundDeadline.budgetMs
+      : 0;
+  const timeoutMs = (streamOpts && streamOpts.timeoutMs) || 60000;
+  const modelId = (target && target.modelId) || "auto";
+  pushGenerateNote(
+    api,
+    notes,
+    formatGenerateStartNote(
+      modelId,
+      !!proxy,
+      budgetMs,
+      timeoutMs,
+      ctx.uiLang || "zh"
+    )
+  );
+  const stopHb = createGenerateHeartbeat(
+    function (text) {
+      pushGenerateNote(api, notes, text);
+    },
+    {
+      modelId: modelId,
+      uiLang: ctx.uiLang || "zh",
+      startedAt: Date.now(),
+    }
+  );
+  return Promise.resolve()
+    .then(work)
+    .finally(function () {
+      stopHb();
+    });
 }
 
 function resolveGenerateBudgetMs(body, proxy) {
@@ -1210,47 +1299,76 @@ async function streamManualGenerate(env, ctx) {
     createdAt,
   });
 
-  return createSseResponse(async function (api) {
+  const streamOpts = Object.assign({}, ctx.callOpts || {}, {
+    systemSettings: ctx.systemSettings,
+    country: ctx.country,
+    catalogCtx: ctx.catalogCtx,
+    history: ctx.history,
+    roundDeadline: ctx.roundDeadline || null,
+    perAttemptCap: ctx.callOpts && ctx.callOpts.perAttemptCap,
+  });
+
+  return beginStreamTransport(env, ctx, async function (api) {
     api.send("meta", { turnId, via: "manual" });
     (ctx.notes || []).forEach(function (n) {
       if (n) api.send("note", { text: n });
     });
 
     let lastPartial = "";
-    const result = await callModelStream(
-      env,
-      ctx.hit,
-      ctx.message,
-      ctx.replyLang,
-      ctx.ocr,
-      ctx.useVision,
-      ctx.webCtx || "",
-      Object.assign(
-        {
-          systemSettings: ctx.systemSettings,
-          country: ctx.country,
-          catalogCtx: ctx.catalogCtx,
-          history: ctx.history,
-          signal: api.signal,
-          roundDeadline: ctx.roundDeadline || null,
-          perAttemptCap: ctx.callOpts && ctx.callOpts.perAttemptCap,
-          onDelta: function (full) {
-            lastPartial = full;
-            api.send("delta", { text: full });
-            saveAgentTurn(env, {
-              id: turnId,
-              status: "streaming",
-              partialReply: full,
-              notes: ctx.notes || [],
-              createdAt,
-            }).catch(function () {});
-          },
-        },
-        ctx.callOpts || {}
-      )
-    );
-
+    let result;
     const notes = (ctx.notes || []).slice();
+    try {
+      result = await withGenerateObserve(
+        api,
+        env,
+        ctx,
+        ctx.hit,
+        streamOpts,
+        notes,
+        function () {
+          return callModelStream(
+            env,
+            ctx.hit,
+            ctx.message,
+            ctx.replyLang,
+            ctx.ocr,
+            ctx.useVision,
+            ctx.webCtx || "",
+            Object.assign({}, streamOpts, {
+              signal: api.signal,
+              onDelta: function (full) {
+                lastPartial = full;
+                api.send("delta", { text: full });
+                saveAgentTurn(env, {
+                  id: turnId,
+                  status: "streaming",
+                  partialReply: full,
+                  notes: notes,
+                  createdAt,
+                }).catch(function () {});
+              },
+            })
+          );
+        }
+      );
+    } catch (e) {
+      const fail = appErrorPayload(e, env);
+      const bodyErr = Object.assign({}, fail, {
+        success: false,
+        turnId,
+        notes,
+      });
+      await saveAgentTurn(env, {
+        id: turnId,
+        status: "error",
+        error: bodyErr.error || null,
+        notes,
+        createdAt,
+        doneAt: Date.now(),
+      });
+      api.send("done", bodyErr);
+      return;
+    }
     if (result.usedVision) {
       notes.push(
         ctx.uiLang === "en"
@@ -1303,7 +1421,7 @@ async function streamAutoGenerate(env, ctx) {
     createdAt,
   });
 
-  return createSseResponse(async function (api) {
+  return beginStreamTransport(env, ctx, async function (api) {
     api.send("meta", { turnId, via: "auto" });
     notes.forEach(function (n) {
       if (n) api.send("note", { text: n });
@@ -1377,38 +1495,70 @@ async function streamAutoGenerate(env, ctx) {
       if (midSkip && skippedModelIds.has(midSkip)) continue;
       const via = item.via || "auto";
       const tCall = Date.now();
-      api.send("note", {
-        text:
-          ctx.uiLang === "en"
-            ? "Streaming " + (target.label || target.modelId)
-            : "流式尝试 " + (target.label || target.modelId),
-      });
 
       let lastPartial = "";
-      const result = await callModelStream(
-        env,
-        target,
-        ctx.message,
-        ctx.replyLang,
-        ctx.ocr,
-        ctx.useVision,
-        ctx.webCtx || "",
-        Object.assign({}, streamOpts, {
-          onDelta: function (full) {
-            lastPartial = full;
-            api.send("delta", { text: full });
-            saveAgentTurn(env, {
+      let result;
+      try {
+        result = await withGenerateObserve(
+          api,
+          env,
+          ctx,
+          target,
+          streamOpts,
+          notes,
+          function () {
+            return callModelStream(
+              env,
+              target,
+              ctx.message,
+              ctx.replyLang,
+              ctx.ocr,
+              ctx.useVision,
+              ctx.webCtx || "",
+              Object.assign({}, streamOpts, {
+                onDelta: function (full) {
+                  lastPartial = full;
+                  api.send("delta", { text: full });
+                  saveAgentTurn(env, {
+                    id: turnId,
+                    status: "streaming",
+                    partialReply: full,
+                    notes,
+                    attempts,
+                    model: modelMeta(target, via, ctx.langInfo),
+                    createdAt,
+                  }).catch(function () {});
+                },
+              })
+            );
+          }
+        );
+      } catch (e) {
+        const fail = appErrorPayload(e, env);
+        const bodyErr = Object.assign({}, fail, {
+          success: false,
+          turnId,
+          notes,
+          attempts,
+        });
+        await saveAgentTurn(
+          env,
+          Object.assign(
+            {
               id: turnId,
-              status: "streaming",
-              partialReply: full,
+              status: "error",
+              error: bodyErr.error || null,
               notes,
               attempts,
-              model: modelMeta(target, via, ctx.langInfo),
               createdAt,
-            }).catch(function () {});
-          },
-        })
-      );
+              doneAt: Date.now(),
+            },
+            turnFailureMetaFromChatBody(bodyErr)
+          )
+        );
+        api.send("done", bodyErr);
+        return;
+      }
       if (result && result.requestedMaxTokens != null) {
         lastMaxTokens = result.requestedMaxTokens;
       }
@@ -1813,6 +1963,7 @@ export async function handleLlmChat(env, body, reqOpts) {
             : null,
           structuredResults: null,
           phone: body.phone || "",
+          ...streamBridgeCtx(reqOpts),
         });
       }
       return streamManualGenerate(env, {
@@ -1830,6 +1981,7 @@ export async function handleLlmChat(env, body, reqOpts) {
         notes,
         uiLang,
         roundDeadline,
+        ...streamBridgeCtx(reqOpts),
         persistPlan,
         persistInfo,
         webSearch: web.used
@@ -2555,6 +2707,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       persistInfo,
       systemSettings,
       phone: body.phone || "",
+      ...streamBridgeCtx(reqOpts),
     });
   }
 

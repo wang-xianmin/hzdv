@@ -22,6 +22,7 @@ import {
 import { handleLlmChat } from "./llm-chat.js";
 import { loadAgentTurn, publicTurnView } from "../lib/agent-turn-store.js";
 import { appErrorPayload } from "../lib/llm-failure.js";
+import { publicBuildStamp } from "../lib/build-stamp.js";
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -78,9 +79,17 @@ async function deliverHandleResult(sink, out) {
   }
 }
 
-async function invokeHandleLlmChat(env, body, reqOpts, sink) {
+async function invokeHandleLlmChat(env, body, reqOpts, sink, waitUntil) {
   try {
     const out = await handleLlmChat(env, body, reqOpts);
+    if (out && out.transport === "ws" && out.finished) {
+      if (typeof waitUntil === "function") {
+        try {
+          waitUntil(out.finished);
+        } catch (eWait) {}
+      }
+      return;
+    }
     await deliverHandleResult(sink, out);
   } catch (e) {
     sinkChatAppError(sink, e, env);
@@ -263,7 +272,8 @@ function bindSession(context, server) {
             waitUntil: waitUntil,
             eventSink: sink,
           },
-          sink
+          sink,
+          waitUntil
         );
       } catch (e) {
         sinkChatAppError(sink, e, env);
@@ -281,7 +291,7 @@ function bindSession(context, server) {
 }
 
 export async function onRequest(context) {
-  const { request } = context;
+  const { request, env } = context;
   if (request.method === "GET" || request.method === "HEAD") {
     const upgraded = acceptWebSocketUpgrade(request);
     if (upgraded.error) {
@@ -289,6 +299,7 @@ export async function onRequest(context) {
         return jsonResponse({
           success: true,
           service: "llm-session",
+          build: publicBuildStamp(env),
           transport: "websocket",
           durableObject: false,
           usage: {

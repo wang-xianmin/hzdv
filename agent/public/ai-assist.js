@@ -3370,16 +3370,32 @@
       });
     }
 
+    function isGenerateStageNote(text) {
+      return /^⑥/.test(String(text || "").trim());
+    }
+
     function streamChatWithUi(chatBody, baseNotes) {
       var notesAcc = Array.isArray(baseNotes) ? baseNotes.slice() : [];
       return postLlmChatStream(chatBody, {
         onNote: function (text) {
           if (!text) return;
           if (notesAcc.indexOf(text) === -1) notesAcc.push(text);
-          if (wantPipelineTrace()) {
+          if (wantPipelineTrace() || isGenerateStageNote(text)) {
             messages[thinkingIdx].modelNote = formatPipelineNote({
               notes: notesAcc,
             });
+            if (isGenerateStageNote(text)) {
+              var m = /⑥\s*生成\s*→\s*([^\s·]+)/.exec(String(text)) ||
+                /⑥\s*Generate\s*→\s*([^\s·]+)/i.exec(String(text));
+              if (m && m[1]) {
+                messages[thinkingIdx].modelBadge =
+                  (pipeTag || "Auto") +
+                  " · " +
+                  m[1] +
+                  " · " +
+                  t("生成中", "generating");
+              }
+            }
             renderThread();
           }
         },

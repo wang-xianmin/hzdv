@@ -4,6 +4,11 @@
 
 export const SRV_BUILD_STAMP_DEFAULT = "664511d";
 
+/** GET /api/llm-session 等自证用 */
+export function publicBuildStamp(env) {
+  return resolveSrvBuildStamp(env);
+}
+
 export function resolveSrvBuildStamp(env) {
   const fromEnv =
     env &&
