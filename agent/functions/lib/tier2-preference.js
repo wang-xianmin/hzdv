@@ -524,10 +524,11 @@ export async function readTier2Preference(kv) {
 }
 
 /**
- * 纯函数：把队列里 tier2 的连续段前旋，使指针模型落到段首。
+ * 纯函数：tier2 连续段内真旋转，使指针模型成为段首（后继按原序接上，段尾回到指针前）。
  *
  * - 只动 tier2 段（tier1 / tier3 的位置与内容一字不变）
- * - 段内其余成员保持相对顺序（稳定轮转）
+ * - newSeg = seg.slice(at).concat(seg.slice(0, at))（非把指针项 splice 提前）
+ * - 段内重复 identity 按首次出现去重后再旋转
  * - 指针为空 / 不在段内 / 段长 ≤1 ⇒ 原样返回（引用同一数组）
  * - 永远返回**新数组**，不改原数组（调用点据此保留「原序列」）
  */
@@ -564,12 +565,39 @@ export function rotateTier2Queue(queue, prefId) {
     if (!hit || seg.length > hit.seg.length) hit = { seg, at };
   }
   if (!hit) return queue;
-  if (hit.seg.length <= 1) return queue;
 
-  const out = queue.slice();
-  const moved = out.splice(hit.seg[hit.at], 1)[0];
-  out.splice(hit.seg[0], 0, moved);
-  return out;
+  const idxs = hit.seg;
+  const segItems = idxs.map((i) => queue[i]);
+  const seen = new Set();
+  const deduped = [];
+  for (const item of segItems) {
+    const id = identOf(item);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    deduped.push(item);
+  }
+  if (deduped.length <= 1) return queue;
+
+  let at = -1;
+  for (let k = 0; k < deduped.length; k++) {
+    if (identOf(deduped[k]) === pref) {
+      at = k;
+      break;
+    }
+  }
+  if (at < 0) return queue;
+
+  const newSeg = deduped.slice(at).concat(deduped.slice(0, at));
+
+  if (newSeg.length === idxs.length) {
+    const out = queue.slice();
+    for (let j = 0; j < idxs.length; j++) out[idxs[j]] = newSeg[j];
+    return out;
+  }
+
+  const segStart = idxs[0];
+  const segEnd = idxs[idxs.length - 1];
+  return queue.slice(0, segStart).concat(newSeg, queue.slice(segEnd + 1));
 }
 
 /**
