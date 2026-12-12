@@ -3,6 +3,8 @@
  * 零 D1；仅读 env / systemSettings。
  */
 
+import { appendSrvBuildMark } from "./build-stamp.js";
+
 import {
   isQuotaError,
   isTransientRateLimit,
@@ -381,7 +383,7 @@ function redactStackLine(line) {
 }
 
 /** onRequest 顶层 catch：与上游 502 区分，标 app_error */
-export function appErrorPayload(e) {
+export function appErrorPayload(e, env) {
   const err = e && typeof e === "object" ? e : new Error(String(e));
   const errName = String(err.name || "Error");
   const frames = String(err.stack || "")
@@ -392,7 +394,10 @@ export function appErrorPayload(e) {
   return {
     success: false,
     failureClass: "app_error",
-    error: String(err.message || err || "llm-chat failed"),
+    error: appendSrvBuildMark(
+      String(err.message || err || "llm-chat failed"),
+      env
+    ),
     upstreamStatus: 500,
     upstreamError: {
       kind: "app",

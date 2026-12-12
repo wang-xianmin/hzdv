@@ -66,6 +66,12 @@ function planError(status, code, message, hint) {
   return err;
 }
 
+/** FIX12：缺省 attachments 时不得得到 undefined（原 Array.isArray 三元误判） */
+function attachmentListFromBody(body) {
+  const raw = body && body.attachments;
+  return Array.isArray(raw) ? raw : [];
+}
+
 /**
  * 解析本轮附件（M2 三来源：chat-scope / qa-scope；ephemeral 只允许 chat-scope）。
  *
@@ -79,7 +85,7 @@ function planError(status, code, message, hint) {
  * @returns {Promise<{ok:boolean, reason?:string, code?:string, status?:number, metas?:object[], skipped?:object[]}>}
  */
 export async function resolveAttachmentMetas(env, body, opts) {
-  const list = Array.isArray((body && body.attachments) ? body.attachments : []) ? body.attachments : [];
+  const list = attachmentListFromBody(body);
   const kv = pickKvBinding(env);
   const persisted = !!(opts && opts.persisted);
   const owner = String((opts && opts.owner) || "");
@@ -357,7 +363,7 @@ export async function resolveChatPersistPlan(env, request, body, opts) {
   }
   plan.attachments = resolved.metas || [];
 
-  const list = Array.isArray((body && body.attachments) ? body.attachments : []) ? body.attachments : [];
+  const list = attachmentListFromBody(body);
   const first = list.find((x) => x && typeof x === "object") || {};
   plan.conversation_id = String((body && body.conversation_id) || first.conversation_id || "");
   plan.message_id = String((body && body.message_id) || first.message_id || "");

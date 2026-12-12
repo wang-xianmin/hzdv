@@ -30,6 +30,9 @@
   var MODEL_OPTIONS = BUILTIN_OPTIONS.slice();
   var registryModels = [];
 
+  /** FIX11：与 index.html `ai-assist.js?v=` 同步，仅用于失败详情行 */
+  var AI_ASSIST_UI_STAMP = "20261212fix11";
+
   /** 可调：聊天区 OCR/PDF 预览最多展示多少字符（只影响预览，不影响全量提取） */
   var OCR_PREVIEW_CHARS = 4500;
   /** 可调：预览里最多列多少行明细（图片 OCR） */
@@ -2677,7 +2680,10 @@
         httpStatus +
         " class=" +
         fc +
-        (msg ? " · " + msg : "")
+        (msg ? " · " + msg : "") +
+        " [ui:" +
+        AI_ASSIST_UI_STAMP +
+        "]"
       );
     }
 

@@ -92,6 +92,7 @@ import {
   tavilyConfigured,
 } from "../lib/tavily.js";
 import { createSseResponse } from "../lib/sse.js";
+import { appendSrvBuildMark } from "../lib/build-stamp.js";
 import {
   newTurnId,
   saveAgentTurn,
@@ -163,7 +164,8 @@ function jsonResponse(body, status = 200) {
 function registryCandidates(env, models, tierOrder, preferVision) {
   const enabled = (models || []).filter((m) => m && m.enabled !== false);
   const out = [];
-  for (const tier of tierOrder) {
+  const tiers = Array.isArray(tierOrder) ? tierOrder : [];
+  for (const tier of tiers) {
     const list = enabled
       .filter((m) => m.tier === tier)
       .sort((a, b) => {
@@ -1061,15 +1063,19 @@ async function handleGenerateAttemptFailure(ctx) {
 
 function packChatResult(result, model, via, langInfo, extras) {
   const ok = !!(result && result.ok && String(result.reply || "").trim());
+  let failErr = ok
+    ? null
+    : (result && result.error) ||
+      (result && result.ok ? "上游返回空内容" : "调用失败");
+  if (!ok && failErr != null) {
+    failErr = appendSrvBuildMark(failErr, null);
+  }
   return {
     success: ok,
     reply: (result && result.reply) || "",
     latencyMs: result && result.latencyMs,
     upstreamStatus: result && result.status,
-    error: ok
-      ? null
-      : (result && result.error) ||
-        (result && result.ok ? "上游返回空内容" : "调用失败"),
+    error: failErr,
     model: modelMeta(model, via, langInfo),
     upstream: ok ? undefined : result && result.data,
     // 新增可选字段（失败时才出现；成功时 undefined ⇒ 序列化被丢弃 ⇒ 旧客户端零感知）
@@ -1518,7 +1524,7 @@ export async function onRequest(context) {
     });
   } catch (e) {
     console.error("llm-chat:", e);
-    return jsonResponse(appErrorPayload(e), 500);
+    return jsonResponse(appErrorPayload(e, env), 500);
   }
 }
 

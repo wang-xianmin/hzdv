@@ -21,6 +21,7 @@ import {
 } from "../lib/ws-session.js";
 import { handleLlmChat } from "./llm-chat.js";
 import { loadAgentTurn, publicTurnView } from "../lib/agent-turn-store.js";
+import { appErrorPayload } from "../lib/llm-failure.js";
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -38,6 +39,29 @@ function sleep(ms) {
   });
 }
 
+/** FIX12：WS error 帧带 app_error 元数据（与 onRequest catch 同口径） */
+function sinkChatAppError(sink, e, env) {
+  const payload = appErrorPayload(e, env);
+  sink.send(
+    "error",
+    Object.assign({}, payload, {
+      success: false,
+      model: null,
+    })
+  );
+}
+
+function sinkChatFailure(sink, j) {
+  const body = j && typeof j === "object" ? j : {};
+  sink.send(
+    "error",
+    Object.assign({ success: false }, body, {
+      error: body.error || "request failed",
+      model: body.model != null ? body.model : null,
+    })
+  );
+}
+
 async function deliverHandleResult(sink, out) {
   if (!out) return;
   if (out.transport === "ws") return;
@@ -50,12 +74,16 @@ async function deliverHandleResult(sink, out) {
       return;
     }
     if (j && j.success) sink.send("done", j);
-    else {
-      sink.send("error", {
-        error: (j && j.error) || "request failed",
-        ...(j || {}),
-      });
-    }
+    else sinkChatFailure(sink, j);
+  }
+}
+
+async function invokeHandleLlmChat(env, body, reqOpts, sink) {
+  try {
+    const out = await handleLlmChat(env, body, reqOpts);
+    await deliverHandleResult(sink, out);
+  } catch (e) {
+    sinkChatAppError(sink, e, env);
   }
 }
 
@@ -226,17 +254,19 @@ function bindSession(context, server) {
           return;
         }
 
-        const out = await handleLlmChat(env, body, {
-          country: clientCountryFromRequest(request),
-          request: request,
-          waitUntil: waitUntil,
-          eventSink: sink,
-        });
-        await deliverHandleResult(sink, out);
+        await invokeHandleLlmChat(
+          env,
+          body,
+          {
+            country: clientCountryFromRequest(request),
+            request: request,
+            waitUntil: waitUntil,
+            eventSink: sink,
+          },
+          sink
+        );
       } catch (e) {
-        sink.send("error", {
-          error: String((e && e.message) || e || "session failed"),
-        });
+        sinkChatAppError(sink, e, env);
       } finally {
         if (isChat) busy = false;
       }
