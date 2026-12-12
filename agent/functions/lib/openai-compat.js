@@ -4,6 +4,16 @@
  */
 
 import { canTokenBudgetLengthRetry } from "./llm-round-deadline.js";
+import { startLlmStreamTrace } from "./llm-debug-log.js";
+
+function stopStreamTrace(traceCtl, status) {
+  if (!traceCtl || typeof traceCtl.stop !== "function") return;
+  try {
+    traceCtl.stop(status || "error");
+  } catch (e) {
+    /* ignore */
+  }
+}
 
 export function resolveApiKey(env, apiKeyEnv) {
   const name = String(apiKeyEnv || "").trim();
@@ -701,6 +711,8 @@ export async function chatCompletionsStream({
   signal = null,
   upstreamBaseUrl = null,
   upstreamApiKey = null,
+  env = null,
+  streamTrace = null,
 }) {
   const base = normalizeBaseUrl(baseUrl);
   if (!base) {
@@ -726,6 +738,7 @@ export async function chatCompletionsStream({
     let activeMax = max_tokens;
     let tokenBudgetRetried = false;
     while (true) {
+    let traceCtl = null;
     if (roundDeadline && roundDeadline.isExpired()) {
       return {
         ok: false,
@@ -808,6 +821,8 @@ export async function chatCompletionsStream({
         ) {
           droppedReasoningRetry = true;
           activeExtra = null;
+          stopStreamTrace(traceCtl, "error");
+          traceCtl = null;
           continue;
         }
         return {
@@ -868,6 +883,8 @@ export async function chatCompletionsStream({
           tokenBudgetRetried = true;
           activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
           if (timer) clearTimeout(timer);
+          stopStreamTrace(traceCtl, "error");
+          traceCtl = null;
           continue;
         }
         if (timer) clearTimeout(timer);
@@ -933,6 +950,7 @@ export async function chatCompletionsStream({
     }
 
     const reader = res.body.getReader();
+    traceCtl = startLlmStreamTrace(env, streamTrace);
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
     let full = "";
@@ -943,6 +961,9 @@ export async function chatCompletionsStream({
     while (!done) {
       const chunk = await reader.read();
       if (chunk.done) break;
+      if (chunk.value && chunk.value.byteLength) {
+        traceCtl.sampler.onTransportChunk(chunk.value.byteLength);
+      }
       buffer += decoder.decode(chunk.value, { stream: true });
       const parts = buffer.split("\n");
       buffer = parts.pop() || "";
@@ -992,15 +1013,20 @@ export async function chatCompletionsStream({
           obj.choices[0] &&
           obj.choices[0].delta &&
           (obj.choices[0].delta.reasoning_content || obj.choices[0].delta.reasoning);
-        if (rd && String(rd).trim()) sawReasoning = true;
+        if (rd && String(rd).trim()) {
+          sawReasoning = true;
+          traceCtl.sampler.onTokenDelta(null, rd);
+        }
         if (delta == null || delta === "") continue;
         const piece = String(delta);
         full += piece;
+        traceCtl.sampler.onTokenDelta(piece, null);
         if (typeof onDelta === "function") onDelta(full, piece);
       }
     }
 
     if (errorFrame) {
+      stopStreamTrace(traceCtl, "error");
       return {
         ok: false,
         status: errorFrame.status,
@@ -1037,6 +1063,8 @@ export async function chatCompletionsStream({
         tokenBudgetRetried = true;
         activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
         if (timer) clearTimeout(timer);
+        stopStreamTrace(traceCtl, "error");
+        traceCtl = null;
         continue;
       }
       streamOut = Object.assign({}, streamOut, {
@@ -1053,6 +1081,7 @@ export async function chatCompletionsStream({
       });
     }
     if (timer) clearTimeout(timer);
+    stopStreamTrace(traceCtl, streamOut.ok ? "done" : "error");
     return withTokenTelemetry(
       Object.assign({}, streamOut, { tokenBudgetRetried }),
       null,

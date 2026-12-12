@@ -9,7 +9,16 @@ export function publicBuildStamp(env) {
   return resolveSrvBuildStamp(env);
 }
 
+function shortCommitSha(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.length <= 12) return s;
+  return s.slice(0, 12);
+}
+
 export function resolveSrvBuildStamp(env) {
+  const cf = shortCommitSha(env && env.CF_PAGES_COMMIT_SHA);
+  if (cf) return cf;
   const fromEnv =
     env &&
     (String(env.HZDV_SRV_BUILD || "").trim() ||

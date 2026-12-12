@@ -884,6 +884,8 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
       baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
       upstreamBaseUrl: proxy ? target.baseUrl : null,
     }),
+    env,
+    streamTrace: opts && opts.streamTrace,
   });
   if (result && (result.reasoningOnly || result.skippableReason === "reasoning_only")) {
     return {
@@ -1194,8 +1196,11 @@ function packChatResult(result, model, via, langInfo, extras) {
     ? null
     : (result && result.error) ||
       (result && result.ok ? "上游返回空内容" : "调用失败");
+  const packEnv = extras && extras.env;
+  const restExtras = extras ? Object.assign({}, extras) : {};
+  delete restExtras.env;
   if (!ok && failErr != null) {
-    failErr = appendSrvBuildMark(failErr, null);
+    failErr = appendSrvBuildMark(failErr, packEnv);
   }
   return {
     success: ok,
@@ -1208,7 +1213,7 @@ function packChatResult(result, model, via, langInfo, extras) {
     // 新增可选字段（失败时才出现；成功时 undefined ⇒ 序列化被丢弃 ⇒ 旧客户端零感知）
     upstreamError: ok ? undefined : result && result.upstreamError,
     failureClass: ok ? undefined : failureClassFromResult(result),
-    ...(extras || {}),
+    ...restExtras,
   };
 }
 
@@ -1336,6 +1341,12 @@ async function streamManualGenerate(env, ctx) {
             ctx.webCtx || "",
             Object.assign({}, streamOpts, {
               signal: api.signal,
+              streamTrace: {
+                turnId,
+                attempt: 1,
+                model: (ctx.hit && ctx.hit.modelId) || "unknown",
+                startedAt: Date.now(),
+              },
               onDelta: function (full) {
                 lastPartial = full;
                 api.send("delta", { text: full });
@@ -1384,6 +1395,7 @@ async function streamManualGenerate(env, ctx) {
       notes,
       webSearch: ctx.webSearch,
       turnId,
+      env,
       persist: persistResult(ctx.persistPlan, ctx.persistInfo),
     });
     await saveAgentTurn(
@@ -1467,6 +1479,7 @@ async function streamAutoGenerate(env, ctx) {
             notes,
             webSearch: ctx.webMeta,
             turnId,
+            env,
             persist: persistResult(ctx.persistPlan, ctx.persistInfo),
           }
         );
@@ -1516,6 +1529,12 @@ async function streamAutoGenerate(env, ctx) {
               ctx.useVision,
               ctx.webCtx || "",
               Object.assign({}, streamOpts, {
+                streamTrace: {
+                  turnId,
+                  attempt: attempts.length + 1,
+                  model: (target && target.modelId) || "unknown",
+                  startedAt: tCall,
+                },
                 onDelta: function (full) {
                   lastPartial = full;
                   api.send("delta", { text: full });
@@ -1602,6 +1621,7 @@ async function streamAutoGenerate(env, ctx) {
           notes,
           webSearch: ctx.webMeta,
           turnId,
+          env,
           persist: persistResult(ctx.persistPlan, ctx.persistInfo),
         });
         await saveAgentTurn(
@@ -1674,6 +1694,7 @@ async function streamAutoGenerate(env, ctx) {
           webSearch: ctx.webMeta,
           attempts,
           turnId,
+          env,
           persist: persistResult(ctx.persistPlan, ctx.persistInfo),
         }
       );
@@ -1697,6 +1718,7 @@ async function streamAutoGenerate(env, ctx) {
           notes,
           webSearch: ctx.webMeta,
           turnId,
+          env,
           persist: persistResult(ctx.persistPlan, ctx.persistInfo),
         })
       : {
@@ -2095,6 +2117,7 @@ export async function handleLlmChat(env, body, reqOpts) {
     const bodyOut = packChatResult(result, usedHit || hit, "manual", langInfo, {
       notes,
       ...(manualAttempts && manualAttempts.length ? { attempts: manualAttempts } : {}),
+      env,
       persist: persistResult(persistPlan, persistInfo),
       webSearch: web.used
         ? {
@@ -2562,6 +2585,7 @@ export async function handleLlmChat(env, body, reqOpts) {
           notes,
           webSearch: webMeta,
           attempts,
+          env,
           persist: persistResult(persistPlan, persistInfo),
         }
       )
@@ -2678,6 +2702,7 @@ export async function handleLlmChat(env, body, reqOpts) {
               notes,
               webSearch: webMeta,
               attempts,
+              env,
               persist: persistResult(persistPlan, persistInfo),
             }
           )
@@ -2759,6 +2784,7 @@ export async function handleLlmChat(env, body, reqOpts) {
             attempts,
             notes,
             webSearch: webMeta,
+            env,
             persist: persistResult(persistPlan, persistInfo),
           }
         ),
@@ -2829,6 +2855,7 @@ export async function handleLlmChat(env, body, reqOpts) {
           attempts,
           notes,
           webSearch: webMeta,
+          env,
           persist: persistResult(persistPlan, persistInfo),
         })
       );
@@ -2864,6 +2891,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       attempts,
       notes,
       webSearch: webMeta,
+      env,
       persist: persistResult(persistPlan, persistInfo),
     });
     return jsonResponse(bodyOut, 502);
