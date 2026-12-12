@@ -2614,6 +2614,32 @@
       return fc != null && String(fc).trim() ? String(fc) : "unknown";
     }
 
+    /** FIX10：失败 HTTP status — turn.upstreamStatus → data.upstreamStatus → data.status → 502 */
+    function httpStatusFromFailurePayload(data, turn) {
+      if (turn && turn.upstreamStatus != null) {
+        var ts = Number(turn.upstreamStatus);
+        if (Number.isFinite(ts) && ts > 0) return ts;
+      }
+      data = data && typeof data === "object" ? data : {};
+      if (data.upstreamStatus != null) {
+        var us = Number(data.upstreamStatus);
+        if (Number.isFinite(us) && us > 0) return us;
+      }
+      if (data.status != null) {
+        var st = Number(data.status);
+        if (Number.isFinite(st) && st > 0) return st;
+      }
+      return 502;
+    }
+
+    function wsEventErrorPayload(data) {
+      data = data && typeof data === "object" ? data : {};
+      return Object.assign({}, data, {
+        success: false,
+        error: data.error || "ws error",
+      });
+    }
+
     /** FIX6-A：客户端失败详情（host/model/HTTP/class + message） */
     function formatFailureDetailLine(j, pack) {
       j = j || {};
@@ -2908,13 +2934,9 @@
               };
             }
             if (turn.status === "error") {
-              var errStatus =
-                turn.upstreamStatus != null
-                  ? Number(turn.upstreamStatus) || 502
-                  : 502;
               return {
                 ok: false,
-                status: errStatus,
+                status: httpStatusFromFailurePayload(null, turn),
                 j: {
                   success: false,
                   error:
@@ -3066,7 +3088,9 @@
             donePayload = data;
             finish({
               ok: !!donePayload.success,
-              status: donePayload.success ? 200 : 502,
+              status: donePayload.success
+                ? 200
+                : httpStatusFromFailurePayload(donePayload, null),
               j: donePayload,
               streamed: true,
               viaWs: true,
@@ -3075,27 +3099,19 @@
               resumed: !!(donePayload && donePayload.resumed),
             });
           } else if (ev === "error") {
-            donePayload = {
-              success: false,
-              error: (data && data.error) || "ws error",
+            donePayload = wsEventErrorPayload(data);
+            var errPack = {
+              ok: false,
+              status: httpStatusFromFailurePayload(data, null),
+              j: donePayload,
+              streamed: true,
+              viaWs: true,
+              turnId: turnId,
             };
             if (turnId) {
-              maybeResume({
-                ok: false,
-                status: 502,
-                j: donePayload,
-                streamed: true,
-                viaWs: true,
-                turnId: turnId,
-              });
+              maybeResume(errPack);
             } else {
-              finish({
-                ok: false,
-                status: 502,
-                j: donePayload,
-                streamed: true,
-                viaWs: true,
-              });
+              finish(errPack);
             }
           }
         }
@@ -3155,7 +3171,9 @@
           if (donePayload) {
             finish({
               ok: !!donePayload.success,
-              status: donePayload.success ? 200 : 502,
+              status: donePayload.success
+                ? 200
+                : httpStatusFromFailurePayload(donePayload, null),
               j: donePayload,
               streamed: true,
               viaWs: true,
@@ -3293,7 +3311,9 @@
                 var doneJ = enrichStreamFailJ(donePayload, lastStreamFail);
                 return {
                   ok: !!donePayload.success,
-                  status: donePayload.success ? 200 : 502,
+                  status: donePayload.success
+                    ? 200
+                    : httpStatusFromFailurePayload(doneJ, null),
                   j: doneJ,
                   streamed: true,
                   sawDelta: sawDelta,
