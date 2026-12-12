@@ -2583,14 +2583,23 @@ export async function handleLlmChat(env, body, reqOpts) {
           timeoutMs: roundDeadline.attemptTimeoutMs(perAttemptCap, 1000),
         }
   );
+  const displayLlmTimeoutMs = (function () {
+    if (streamMode && roundDeadline) {
+      const streamCap = proxy ? 75000 : 28000;
+      return roundDeadline.attemptTimeoutMs(streamCap, 5000);
+    }
+    const t = callOpts && Number(callOpts.timeoutMs);
+    if (Number.isFinite(t) && t > 0) return t;
+    return proxy ? 60000 : 28000;
+  })();
   notes.push(
     uiLang === "en"
       ? "③ LLM timeout budget " +
-        ((callOpts && callOpts.timeoutMs) || (proxy ? 60000 : 28000)) +
+        displayLlmTimeoutMs +
         "ms · attempts " +
         maxAttempts
       : "③ LLM 超时预算 " +
-        ((callOpts && callOpts.timeoutMs) || (proxy ? 60000 : 28000)) +
+        displayLlmTimeoutMs +
         "ms · 尝试 " +
         maxAttempts +
         " 次"
