@@ -2315,6 +2315,219 @@
     return out;
   }
 
+  function plannerEnabledSettings() {
+    var ss = {};
+    try {
+      if (typeof window.getHzdvSystemSettings === "function") {
+        ss = window.getHzdvSystemSettings() || {};
+      }
+    } catch (ePe) {}
+    return (
+      ss.plannerEnabled === 1 ||
+      ss.plannerEnabled === true ||
+      ss.plannerEnabled === "1"
+    );
+  }
+
+  function catalogDirectScoreSetting() {
+    var ss = {};
+    try {
+      if (typeof window.getHzdvSystemSettings === "function") {
+        ss = window.getHzdvSystemSettings() || {};
+      }
+    } catch (eDs) {}
+    var v = ss.catalogDirectScore;
+    if (v == null || v === "") return 0.55;
+    var n = Number(v);
+    return Number.isFinite(n) ? n : 0.55;
+  }
+
+  function packCatalogCandidates(items, directScore) {
+    var list = (items || []).slice().sort(function (a, b) {
+      return (Number(b.score) || 0) - (Number(a.score) || 0);
+    });
+    list = list.slice(0, 8);
+    return list.map(function (it, idx) {
+      var sc = Number(it.score) || 0;
+      return {
+        rank: idx + 1,
+        score: sc,
+        above_threshold: sc >= directScore,
+        id: it.id,
+        kind: it.kind,
+        name: it.name,
+        model: it.model,
+        blurb: String(it.blurb || it.description || "").slice(0, 120),
+      };
+    });
+  }
+
+  function fetchCatalogForPlan(plan) {
+    var ds = catalogDirectScoreSetting();
+    var qjson = encodeURIComponent(JSON.stringify(plan.queries || []));
+    var kindQs = plan.kind ? "&kind=" + encodeURIComponent(plan.kind) : "";
+    return fetch(
+      "/api/catalog-public?queries=" +
+        qjson +
+        "&topK=8&direct_score=" +
+        ds +
+        kindQs,
+      { cache: "no-store" }
+    ).then(function (r) {
+      return r.json();
+    });
+  }
+
+  function runPlannerAutoFlow(
+    ij,
+    reqBody,
+    thinkingIdx,
+    pipeTag,
+    allNotes,
+    clearThinkPulseFn,
+    streamChatWithUiFn,
+    postJsonFn,
+    mergeNotesFn
+  ) {
+    function reqFlowFn(fn, name) {
+      if (typeof fn !== "function") {
+        throw new Error("runPlannerAutoFlow: missing " + name);
+      }
+      return fn;
+    }
+    var clearPulse = reqFlowFn(clearThinkPulseFn, "clearThinkPulse");
+    var streamChat = reqFlowFn(streamChatWithUiFn, "streamChatWithUi");
+    var postJsonCall = reqFlowFn(postJsonFn, "postJson");
+    var mergeNotesCall = reqFlowFn(mergeNotesFn, "mergeNotes");
+    var plan = ij.plan;
+    var intentObj = ij.intent;
+    if (plan.need === "catalog") {
+      return fetchCatalogForPlan(plan).then(function (catJ) {
+        var action = (catJ && catJ.suggest_action) || "chat";
+        var ds = catalogDirectScoreSetting();
+        var candidates = packCatalogCandidates(
+          catJ && catJ.items ? catJ.items : [],
+          ds
+        );
+        var status = !candidates.length
+          ? "empty"
+          : action === "direct" || action === "gold"
+            ? "hit"
+            : "low_confidence";
+        if (action === "gold" && catJ && catJ.gold) {
+          lastCatalogMeta = { mode: "qa_gold", gold: catJ.gold };
+          if (catJ.items && catJ.items.length) {
+            try {
+              if (
+                global.SolutionShowcase &&
+                typeof global.SolutionShowcase.showHits === "function"
+              ) {
+                global.SolutionShowcase.showHits(catJ.items, reqBody.message);
+              }
+            } catch (eSh) {}
+          }
+          var goldText = String(catJ.gold.reply_text || "");
+          clearPulse();
+          messages[thinkingIdx] = {
+            role: "assistant",
+            text: goldText,
+            model: "auto",
+            modelBadge: pipeTag + " · 标准答",
+            modelNote: wantPipelineTrace()
+              ? formatPipelineNote({ notes: allNotes })
+              : "",
+          };
+          renderThread();
+          collapseAgentAfterReplyOnMobile();
+          return null;
+        }
+        if (action === "direct" && catJ && catJ.items && catJ.items.length) {
+          try {
+            if (
+              global.SolutionShowcase &&
+              typeof global.SolutionShowcase.showHits === "function"
+            ) {
+              global.SolutionShowcase.showHits(catJ.items, reqBody.message);
+            }
+          } catch (eD) {}
+          clearPulse();
+          var tipD = t(
+            "相关产品/方案已在左侧展示区列出，点击缩略图可查看详情。",
+            "Matching items are in the showcase — tap a thumbnail for details."
+          );
+          messages[thinkingIdx] = {
+            role: "assistant",
+            text: tipD,
+            model: "auto",
+            modelBadge: pipeTag + " · 目录",
+            modelNote: "",
+          };
+          renderThread();
+          collapseAgentAfterReplyOnMobile();
+          return null;
+        }
+        return streamChat(
+          Object.assign({}, reqBody, {
+            intent: intentObj,
+            plan: plan,
+            catalogCandidates: candidates,
+            candidates_status: status,
+            webProvided: true,
+            webCtx: "",
+            webSkipped: "plan_catalog",
+            catalogItems: [],
+          }),
+          allNotes
+        );
+      });
+    }
+    if (plan.need === "web") {
+      return postJsonCall(
+        "/api/llm-websearch",
+        Object.assign(
+          {},
+          {
+            phone: reqBody.phone,
+            message: reqBody.message,
+            lang: reqBody.lang,
+            intent: intentObj,
+            systemSettings: reqBody.systemSettings,
+          },
+          clientContextFields()
+        )
+      ).then(function (webPack) {
+        var wj = (webPack && webPack.j) || {};
+        allNotes = mergeNotesCall(allNotes, wj.notes || []);
+        return streamChat(
+          Object.assign({}, reqBody, {
+            intent: intentObj,
+            plan: plan,
+            webProvided: true,
+            webCtx: typeof wj.webCtx === "string" ? wj.webCtx : "",
+            webSkipped: wj.skipped || null,
+            webSearch: wj.webSearch || null,
+            webPack: wj.webPack || null,
+            catalogCandidates: [],
+            candidates_status: "empty",
+          }),
+          allNotes
+        );
+      });
+    }
+    return streamChat(
+      Object.assign({}, reqBody, {
+        intent: intentObj,
+        plan: plan,
+        webProvided: true,
+        webCtx: "",
+        webSkipped: "plan_chat",
+        catalogCandidates: [],
+        candidates_status: "empty",
+      }),
+      allNotes
+    );
+  }
+
   function clientContextFields() {
     var out = {};
     try {
@@ -3817,6 +4030,7 @@
                 lang: reqBody.lang,
                 ocr: reqBody.ocr,
                 systemSettings: reqBody.systemSettings,
+                planner: plannerEnabledSettings() ? 1 : 0,
               },
               clientContextFields()
             )).then(function (intentPack) {
@@ -3830,6 +4044,24 @@
               if (!intentPack.ok || ij.success === false) {
                 applyAssistantPack(intentPack, "");
                 return null;
+              }
+
+              if (
+                plannerEnabledSettings() &&
+                ij.plan &&
+                ij.fallback !== true
+              ) {
+                return runPlannerAutoFlow(
+                  ij,
+                  reqBody,
+                  thinkingIdx,
+                  pipeTag,
+                  allNotes,
+                  clearThinkPulse,
+                  streamChatWithUi,
+                  postJson,
+                  mergeNotes
+                );
               }
 
               var intentObj = ij.intent || null;
