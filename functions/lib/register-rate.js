@@ -9,8 +9,9 @@ import { getPhoneFromPhoneKey } from "./group-index.js";
 
 const RATE_KEY_PREFIX = "rgrl:";
 
+/** 缺省 IP 30 次 / 10 分钟（共用出口 IP）；REGISTER_RATE_IP_LIMIT 可覆盖 */
 const DEFAULTS = {
-  ipLimit: 10,
+  ipLimit: 30,
   ipWindowMs: 600000,
   phoneLimit: 3,
   phoneWindowMs: 3600000,

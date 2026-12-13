@@ -22,7 +22,11 @@ class FakeKV {
     this.store.set(key, value);
   }
 }
-const env = { HMAC_SECRET: "fix29-gate-test-secret", my_kv: new FakeKV() };
+const env = {
+  HMAC_SECRET: "fix29-gate-test-secret",
+  my_kv: new FakeKV(),
+  REGISTER_RATE_IP_LIMIT: "10",
+};
 
 function mockRequest(ip) {
   return {

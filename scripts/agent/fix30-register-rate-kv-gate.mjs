@@ -8,6 +8,7 @@ import {
   rateLimitedJsonResponse,
   registerClientIp,
   registerRateOff,
+  registerRateConfig,
 } from "../../functions/lib/register-rate.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -30,6 +31,7 @@ const sharedStore = new Map();
 const env = {
   HMAC_SECRET: "fix30-gate-test-secret",
   my_kv: new FakeKV(sharedStore),
+  REGISTER_RATE_IP_LIMIT: "10",
 };
 
 function mockRequest(ip) {
@@ -71,6 +73,7 @@ const req = mockRequest(ip);
 const envB = {
   HMAC_SECRET: env.HMAC_SECRET,
   my_kv: new FakeKV(sharedStore),
+  REGISTER_RATE_IP_LIMIT: "10",
 };
 
 for (let i = 0; i < 5; i++) {
@@ -139,6 +142,12 @@ if (!registerRateOff({ REGISTER_RATE_OFF: "1" })) {
 }
 if (registerClientIp(mockRequest("9.9.9.9")) !== "9.9.9.9") {
   throw new Error("registerClientIp");
+}
+if (registerRateConfig({}).ipLimit !== 30) {
+  throw new Error("default ipLimit should be 30");
+}
+if (registerRateConfig({ REGISTER_RATE_IP_LIMIT: "15" }).ipLimit !== 15) {
+  throw new Error("env override REGISTER_RATE_IP_LIMIT");
 }
 
 console.log("fix30-register-rate-kv-gate: ok (11th same IP 429, shared KV store)");
