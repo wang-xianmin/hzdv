@@ -89,6 +89,7 @@ import {
   recordCandidateSkipForPipeline,
 } from "../lib/generate-candidate-notes.js";
 import { classifyIntent, intentChannelSuffix } from "../lib/intent.js";
+import { decideRouteTier } from "../lib/route-policy.js";
 import {
   normalizeClientContext,
   appendClientContextToSystem,
@@ -2566,14 +2567,23 @@ export async function handleLlmChat(env, body, reqOpts) {
   // 图片 OCR：排版硬校验只做下限（不降级）。
   // PDF：提取已准备文本/渲图，对话梯队交给意图分类（文档+用户问题），
   // 可走 tier2 或无视觉的 tier3；不因「页复杂」强行抬到 3 / 跳过 2。
-  let routeTier = intent.tier || 0;
-  const routeBits = [];
-  if (web.used && routeTier < 2) {
-    routeTier = 2;
-    routeBits.push(uiLang === "en" ? "web floor" : "联网下限");
-  }
-  if (ocr.present && ocr.source !== "pdf" && ocr.floorTier > routeTier) {
-    routeTier = ocr.floorTier;
+  const ocrFloorForRoute =
+    ocr.present && ocr.source !== "pdf" ? Number(ocr.floorTier) || 0 : 0;
+  const autoRouteDecision = decideRouteTier({
+    intentTier: intent.tier || 0,
+    webUsed: web.used,
+    ocrFloor: ocrFloorForRoute,
+    message,
+    historyLen: history.length,
+  });
+  let routeTier = autoRouteDecision.routeTier;
+  const routeBits = autoRouteDecision.routeBits.slice();
+  if (
+    ocr.present &&
+    ocr.source !== "pdf" &&
+    ocr.floorTier > 0 &&
+    routeBits.indexOf("ocr floor") < 0
+  ) {
     routeBits.push(
       uiLang === "en"
         ? "layout" + (ocr.reasons.length ? ":" + ocr.reasons.join(",") : "")
