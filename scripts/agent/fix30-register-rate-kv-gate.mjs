@@ -146,8 +146,14 @@ if (registerClientIp(mockRequest("9.9.9.9")) !== "9.9.9.9") {
 if (registerRateConfig({}).ipLimit !== 30) {
   throw new Error("default ipLimit should be 30");
 }
+if (registerRateConfig({}).inviteLimit !== 30) {
+  throw new Error("default inviteLimit should follow ip (30)");
+}
 if (registerRateConfig({ REGISTER_RATE_IP_LIMIT: "15" }).ipLimit !== 15) {
   throw new Error("env override REGISTER_RATE_IP_LIMIT");
+}
+if (registerRateConfig({ REGISTER_RATE_IP_LIMIT: "15" }).inviteLimit !== 15) {
+  throw new Error("invite should follow ip when INVITE_LIMIT unset");
 }
 
 console.log("fix30-register-rate-kv-gate: ok (11th same IP 429, shared KV store)");

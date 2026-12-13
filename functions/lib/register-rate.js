@@ -15,8 +15,6 @@ const DEFAULTS = {
   ipWindowMs: 600000,
   phoneLimit: 3,
   phoneWindowMs: 3600000,
-  inviteLimit: 20,
-  inviteWindowMs: 600000,
 };
 
 export function registerRateOff(env) {
@@ -30,23 +28,32 @@ function envInt(env, key, fallback) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
+/** 未设 env 键时用 fallback；设了则 parse（邀请维默认跟随 IP） */
+function envIntIfSet(env, key, fallback) {
+  const e = env || {};
+  if (!Object.prototype.hasOwnProperty.call(e, key)) return fallback;
+  const raw = e[key];
+  if (raw == null || String(raw).trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
 export function registerRateConfig(env) {
   const e = env || {};
+  const ipLimit = envInt(e, "REGISTER_RATE_IP_LIMIT", DEFAULTS.ipLimit);
+  const ipWindowMs = envInt(e, "REGISTER_RATE_IP_WINDOW_MS", DEFAULTS.ipWindowMs);
   return {
-    ipLimit: envInt(e, "REGISTER_RATE_IP_LIMIT", DEFAULTS.ipLimit),
-    ipWindowMs: envInt(e, "REGISTER_RATE_IP_WINDOW_MS", DEFAULTS.ipWindowMs),
+    ipLimit,
+    ipWindowMs,
     phoneLimit: envInt(e, "REGISTER_RATE_PHONE_LIMIT", DEFAULTS.phoneLimit),
     phoneWindowMs: envInt(
       e,
       "REGISTER_RATE_PHONE_WINDOW_MS",
       DEFAULTS.phoneWindowMs
     ),
-    inviteLimit: envInt(e, "REGISTER_RATE_INVITE_LIMIT", DEFAULTS.inviteLimit),
-    inviteWindowMs: envInt(
-      e,
-      "REGISTER_RATE_INVITE_WINDOW_MS",
-      DEFAULTS.inviteWindowMs
-    ),
+    // 邀请码尝试默认与 IP 同限同窗；REGISTER_RATE_INVITE_* 可单独覆盖
+    inviteLimit: envIntIfSet(e, "REGISTER_RATE_INVITE_LIMIT", ipLimit),
+    inviteWindowMs: envIntIfSet(e, "REGISTER_RATE_INVITE_WINDOW_MS", ipWindowMs),
   };
 }
 
