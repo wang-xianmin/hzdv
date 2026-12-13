@@ -49,6 +49,10 @@ const DEFAULT_SETTINGS = {
    * 仍需满足门槛（typeMask & 0x40 且 uA_Tier ≥ 4）才真正落库。
    */
   agentChatRecordEnabled: 1,
+  /** Auto tier2 规划器：1开 / 0关 */
+  plannerEnabled: 0,
+  /** Auto 目录直出阈值 0–1 */
+  catalogDirectScore: 0.55,
 };
 
 function mergeSettings(saved) {
@@ -69,6 +73,14 @@ function mergeSettings(saved) {
 function clampInt(v, min, max, fallback) {
   var n = parseInt(v, 10);
   if (isNaN(n)) return fallback;
+  if (n < min) return min;
+  if (n > max) return max;
+  return n;
+}
+
+function clampFloat(v, min, max, fallback) {
+  var n = typeof v === "number" ? v : parseFloat(v);
+  if (!Number.isFinite(n)) return fallback;
   if (n < min) return min;
   if (n > max) return max;
   return n;
@@ -160,8 +172,17 @@ function sanitizeIncoming(incoming) {
       2,
       base.asrMicMode
     ),
+    plannerEnabled: clampInt(incoming.plannerEnabled, 0, 1, base.plannerEnabled),
+    catalogDirectScore: clampFloat(
+      incoming.catalogDirectScore,
+      0,
+      1,
+      base.catalogDirectScore
+    ),
   };
 }
+
+export { sanitizeIncoming, mergeSettings, clampFloat, clampInt };
 
 export async function onRequest(context) {
   var { request, env } = context;

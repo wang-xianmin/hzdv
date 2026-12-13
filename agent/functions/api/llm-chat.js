@@ -90,6 +90,11 @@ import {
 } from "../lib/generate-candidate-notes.js";
 import { classifyIntent, intentChannelSuffix } from "../lib/intent.js";
 import { decideRouteTier } from "../lib/route-policy.js";
+import { mapPlanToIntent } from "../lib/turn-plan.js";
+import {
+  shouldClearWebForPlan,
+  formatCatalogCandidatesCtx,
+} from "../lib/catalog-candidates-ctx.js";
 import {
   normalizeClientContext,
   appendClientContextToSystem,
@@ -606,6 +611,26 @@ function formatCatalogContext(items, replyLang) {
     "\n\n【本站产品目录——问我们的产品/方案时只能依据下列条目】\n" +
     lines.join("\n")
   );
+}
+
+function normalizeCatalogCandidatesBody(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 8)
+    .map((row, idx) => {
+      if (!row || typeof row !== "object") return null;
+      return {
+        rank: Number(row.rank) || idx + 1,
+        score: Number(row.score) || 0,
+        above_threshold: !!row.above_threshold,
+        id: String(row.id || "").trim(),
+        kind: String(row.kind || "product"),
+        name: String(row.name || "").trim().slice(0, 120),
+        model: String(row.model || "").trim().slice(0, 120),
+        blurb: String(row.blurb || row.description || "").trim().slice(0, 120),
+      };
+    })
+    .filter((r) => r && (r.id || r.name));
 }
 
 function normalizeCatalogItems(raw) {
@@ -2016,12 +2041,23 @@ export async function handleLlmChat(env, body, reqOpts) {
   const uiLang = normalizeUiLang(body.lang || body.locale || "zh");
   const replyLang = detectTextLang(message, uiLang);
   const langInfo = { uiLang, replyLang };
+  const planObj = body.plan && typeof body.plan === "object" ? body.plan : null;
+  const catalogCandidates = normalizeCatalogCandidatesBody(
+    body.catalogCandidates || body.catalog_candidates
+  );
+  const candidatesStatus = String(body.candidates_status || "").trim();
   const catalogItems = normalizeCatalogItems(
     body.catalogItems || body.catalog_items
   );
-  const catalogCtx =
+  let catalogCtx =
     (typeof body.catalogCtx === "string" && body.catalogCtx.trim()) ||
     formatCatalogContext(catalogItems, replyLang);
+  const ctxFromCandidates = formatCatalogCandidatesCtx(
+    catalogCandidates,
+    candidatesStatus,
+    replyLang
+  );
+  if (ctxFromCandidates) catalogCtx = ctxFromCandidates;
   const history = normalizeChatHistory(
     body.history || body.messages || body.chatHistory
   );
@@ -2402,7 +2438,40 @@ export async function handleLlmChat(env, body, reqOpts) {
 
   /** 前端可先调 /api/llm-intent，再把结果放进 body.intent，本请求跳过分类以缩短墙钟 */
   let intent;
-  if (Object.prototype.hasOwnProperty.call(body, "intent")) {
+  if (planObj) {
+    intent = mapPlanToIntent(planObj);
+    notes.push(
+      uiLang === "en"
+        ? "③ Plan need=" +
+          planObj.need +
+          " effort=" +
+          planObj.effort +
+          " queries=" +
+          (planObj.queries || []).length
+        : "③ 规划 need=" +
+          planObj.need +
+          " effort=" +
+          planObj.effort +
+          " 查询词=" +
+          (planObj.queries || []).length
+    );
+    if (catalogCandidates.length) {
+      notes.push(
+        (uiLang === "en" ? "③ Candidates " : "③ 候选 ") +
+          catalogCandidates.length +
+          (candidatesStatus
+            ? uiLang === "en"
+              ? " status=" + candidatesStatus
+              : " 状态=" + candidatesStatus
+            : "")
+      );
+    }
+    notes.push(
+      uiLang === "en"
+        ? "③ Generate: using plan from step 1"
+        : "③ 生成：沿用第①步规划"
+    );
+  } else if (Object.prototype.hasOwnProperty.call(body, "intent")) {
     const provided =
       body.intent && typeof body.intent === "object"
         ? body.intent
@@ -2515,7 +2584,24 @@ export async function handleLlmChat(env, body, reqOpts) {
 
   /** 前端可先调 /api/llm-websearch，再带 webCtx / webProvided，本请求跳过 Tavily */
   let web;
-  if (body.webProvided === true || typeof body.webCtx === "string") {
+  if (
+    planObj &&
+    planObj.need !== "web" &&
+    body.webProvided === true &&
+    typeof body.webCtx === "string" &&
+    !String(body.webCtx).trim()
+  ) {
+    web = {
+      webCtx: "",
+      pack: null,
+      used: false,
+      skipped: "plan_no_web",
+      note:
+        uiLang === "en"
+          ? "③ Generate: plan skip web (catalog/chat)"
+          : "③ 生成：规划路径跳过联网",
+    };
+  } else if (body.webProvided === true || typeof body.webCtx === "string") {
     const ctx = typeof body.webCtx === "string" ? body.webCtx : "";
     let pack =
       body.webPack && typeof body.webPack === "object" ? body.webPack : null;
@@ -2545,6 +2631,17 @@ export async function handleLlmChat(env, body, reqOpts) {
             ? "③ 生成：沿用第②步联网材料"
             : "③ 生成：第②步无联网材料"),
     };
+  } else if (planObj && planObj.need !== "web") {
+    web = {
+      webCtx: "",
+      pack: null,
+      used: false,
+      skipped: "plan_no_web",
+      note:
+        uiLang === "en"
+          ? "③ Generate: no Tavily for plan catalog/chat"
+          : "③ 生成：规划 catalog/chat 不跑 Tavily",
+    };
   } else {
     web = await resolveWebContext(env, message, replyLang, {
       force: forceWeb || (!!intent.web && !intent.catalog),
@@ -2554,13 +2651,37 @@ export async function handleLlmChat(env, body, reqOpts) {
     });
   }
   if (web.note) notes.push(web.note);
-  const webCtx = web.webCtx || "";
+  let webCtx = web.webCtx || "";
+  if (
+    shouldClearWebForPlan(planObj) &&
+    catalogCtx &&
+    String(catalogCtx).trim()
+  ) {
+    webCtx = "";
+    if (web.used) {
+      notes.push(
+        uiLang === "en"
+          ? "③ Catalog context → clear web materials"
+          : "③ 目录上下文已启用 → 清空联网材料"
+      );
+    }
+    web = {
+      ...web,
+      webCtx: "",
+      pack: web.pack,
+      used: false,
+    };
+  }
   let structuredResults = normalizeWebResults(web.pack);
   if (!structuredResults.length) {
     structuredResults = parseResultsFromWebCtx(webCtx);
   }
+  if (catalogCtx && String(catalogCtx).trim()) {
+    structuredResults = [];
+  }
 
   const phased =
+    !!planObj ||
     Object.prototype.hasOwnProperty.call(body, "intent") ||
     body.webProvided === true;
 
