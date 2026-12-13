@@ -347,6 +347,9 @@
           '<option value="high">high</option>' +
           '<option value="max">max</option>' +
           "</select></label>" +
+          '<label class="ai-models-field">' +
+          t("单次超时 ms（空=自动，5–40s）", "Per-attempt timeout ms (empty=auto, 5–40s)") +
+          '<input class="ai-models-input" data-f="attemptTimeoutMs" type="number" min="5000" max="40000" step="1000" placeholder="" /></label>' +
           '<div class="ai-models-caps">' +
           '<label><input type="checkbox" data-c="text" /> ' +
           t("文本", "Text") +
@@ -380,6 +383,10 @@
         card.querySelector('[data-f="baseUrl"]').value = m.baseUrl || "";
         card.querySelector('[data-f="apiKeyEnv"]').value = m.apiKeyEnv || "";
         card.querySelector('[data-f="effort"]').value = m.effort || "";
+        card.querySelector('[data-f="attemptTimeoutMs"]').value =
+          m.attemptTimeoutMs != null && m.attemptTimeoutMs !== ""
+            ? String(m.attemptTimeoutMs)
+            : "";
         card.querySelector('[data-c="text"]').checked = !(m.caps && m.caps.text === false);
         card.querySelector('[data-c="vision"]').checked = !!(m.caps && m.caps.vision);
         card.querySelector('[data-c="video"]').checked = !!(m.caps && m.caps.video);
@@ -452,6 +459,14 @@
         apiKeyEnv = "ARK_API_KEY";
       }
     }
+    var attemptRaw = card.querySelector('[data-f="attemptTimeoutMs"]').value.trim();
+    var attemptPatch;
+    if (attemptRaw === "") {
+      attemptPatch = null;
+    } else {
+      var attemptN = Number(attemptRaw);
+      attemptPatch = Number.isFinite(attemptN) ? Math.floor(attemptN) : attemptRaw;
+    }
     return {
       label: card.querySelector('[data-f="label"]').value.trim(),
       modelId: card.querySelector('[data-f="modelId"]').value.trim(),
@@ -460,6 +475,7 @@
       enabled: card.querySelector('[data-c="enabled"]').checked,
       // 总是带 effort 键：merge 语义下既能保留现值，也能显式清空（选回「不传」）
       effort: card.querySelector('[data-f="effort"]').value,
+      attemptTimeoutMs: attemptPatch,
       caps: {
         // 文本能力按卡片实际勾选回传（不再硬编码 true，避免把 caps.text=false 悄悄改回 true）
         text: card.querySelector('[data-c="text"]').checked,

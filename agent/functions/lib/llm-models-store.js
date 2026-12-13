@@ -8,6 +8,7 @@
  */
 
 import { normalizeEffort } from "./llm-effort.js";
+import { parseModelAttemptTimeoutMs } from "./llm-round-deadline.js";
 
 export const LLM_MODELS_KV_KEY = "hzdv:llm_models_v1";
 
@@ -199,7 +200,8 @@ export function normalizeModel(raw) {
     raw && raw.baseUrl,
     raw && raw.apiKeyEnv
   );
-  return {
+  const attemptTimeoutMs = parseModelAttemptTimeoutMs(raw);
+  const out = {
     id: String((raw && raw.id) || uid()),
     label: String((raw && (raw.label || raw.name || raw.modelId)) || "").trim() || "unnamed",
     modelId: String((raw && (raw.modelId || raw.model)) || "").trim(),
@@ -214,6 +216,10 @@ export function normalizeModel(raw) {
     // 放末尾 ⇒ 既有十项的键序不变（KV payload diff 最小）。
     effort: normalizeEffort(raw),
   };
+  if (attemptTimeoutMs != null) {
+    out.attemptTimeoutMs = attemptTimeoutMs;
+  }
+  return out;
 }
 
 export function sortModels(list) {
