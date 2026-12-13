@@ -9,13 +9,75 @@ import {
   isTransientRateLimit,
 } from "./tier2-preference.js";
 
-export function candidateFailDigestBucket(attempts) {
-  const arr = attempts;
-  if (!arr || typeof arr !== "object") {
-    return [];
+function candidateFailDigestState(attempts) {
+  if (!attempts || typeof attempts !== "object") return null;
+  if (!attempts._fix27FailByModel) {
+    attempts._fix27FailByModel = { order: [], map: {} };
   }
-  if (!arr._fix20FailDigest) arr._fix20FailDigest = [];
-  return arr._fix20FailDigest;
+  return attempts._fix27FailByModel;
+}
+
+export function candidateFailDigestBucket(attempts) {
+  return candidateFailDigestState(attempts);
+}
+
+function formatDigestEntry(rec) {
+  if (!rec) return "";
+  let line = rec.label + "（" + rec.phrase + "）";
+  if (rec.count > 1) line += "×" + rec.count;
+  return line;
+}
+
+function digestEntriesFromState(state) {
+  if (!state || !state.order || !state.map) return [];
+  const out = [];
+  for (let i = 0; i < state.order.length && out.length < 3; i++) {
+    const mid = state.order[i];
+    const rec = state.map[mid];
+    if (!rec) continue;
+    out.push(formatDigestEntry(rec));
+  }
+  return out;
+}
+
+function upsertCandidateFailRecord(state, target, result, uiLang) {
+  if (!state) return;
+  const mid =
+    String((target && target.modelId) || "").trim() ||
+    "label:" + String((target && target.label) || "?").slice(0, 32);
+  const label = String((target && (target.label || target.modelId)) || "?").slice(
+    0,
+    32
+  );
+  const phrase = candidateFailurePhrase(result, uiLang);
+  if (state.map[mid]) {
+    state.map[mid].count += 1;
+    state.map[mid].phrase = phrase;
+    return;
+  }
+  if (state.order.length >= 3) return;
+  state.order.push(mid);
+  state.map[mid] = { label, phrase, count: 1 };
+}
+
+function upsertCandidateSkipRecord(state, target, phrase) {
+  if (!state) return;
+  const mid =
+    String((target && target.modelId) || "").trim() ||
+    "label:" + String((target && target.label) || "?").slice(0, 32);
+  const label = String((target && (target.label || target.modelId)) || "?").slice(
+    0,
+    32
+  );
+  const p = String(phrase || "跳过").slice(0, 24);
+  if (state.map[mid]) {
+    state.map[mid].count += 1;
+    state.map[mid].phrase = p;
+    return;
+  }
+  if (state.order.length >= 3) return;
+  state.order.push(mid);
+  state.map[mid] = { label, phrase: p, count: 1 };
 }
 
 /** 错误摘要短语（不含密钥/正文）。 */
@@ -83,13 +145,11 @@ export function refreshCandidateFailurePipelineNote(notes, entries, uiLang) {
  * 记录一次候选失败（最多 3 条），更新 notes 中 ② 候选失败 行。
  */
 export function recordCandidateFailureForPipeline(notes, attempts, uiLang, target, result) {
-  const digest = candidateFailDigestBucket(attempts);
-  if (digest.length < 3) {
-    digest.push(formatCandidateFailEntry(target, result, uiLang || "zh"));
-  }
+  const state = candidateFailDigestState(attempts);
+  upsertCandidateFailRecord(state, target, result, uiLang || "zh");
   return refreshCandidateFailurePipelineNote(
     notes,
-    digest,
+    digestEntriesFromState(state),
     uiLang || "zh"
   );
 }
@@ -124,18 +184,11 @@ export function recordCandidateSkipForPipeline(
   target,
   phrase
 ) {
-  const digest = candidateFailDigestBucket(attempts);
-  if (digest.length < 3) {
-    const label = String((target && (target.label || target.modelId)) || "?").slice(
-      0,
-      32
-    );
-    const p = String(phrase || "跳过").slice(0, 24);
-    digest.push(label + "（" + p + "）");
-  }
+  const state = candidateFailDigestState(attempts);
+  upsertCandidateSkipRecord(state, target, phrase);
   return refreshCandidateFailurePipelineNote(
     notes,
-    digest,
+    digestEntriesFromState(state),
     uiLang || "zh"
   );
 }

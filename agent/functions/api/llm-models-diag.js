@@ -49,10 +49,12 @@ async function loadModelsList(kv, env) {
 async function buildDiagPayload(env, kv, models) {
   const tier2Pointer = await readTier2PointerDiag(kv);
   const withdrawn = new Set(tier2Pointer.withdrawnIds || []);
-  const rows = models.map(function (m) {
-    return buildModelDiagRow(env, m, withdrawn);
-  });
-  const envProbe = buildEnvProbe(env, models);
+  const rows = await Promise.all(
+    models.map(function (m) {
+      return buildModelDiagRow(env, m, withdrawn);
+    })
+  );
+  const envProbe = await buildEnvProbe(env, models);
   return {
     success: true,
     count: rows.length,

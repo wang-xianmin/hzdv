@@ -106,6 +106,7 @@ import { appendSrvBuildMark } from "../lib/build-stamp.js";
 import {
   ATTEMPT_BUDGET_MIN_MS,
   attemptBudgetMs,
+  resolvePerAttemptBudgetCap,
   createRoundDeadline,
   isSingleAttemptWallClockFailure,
   resolveGenerateBudgetMs,
@@ -1653,7 +1654,11 @@ async function streamAutoGenerate(env, ctx) {
       const via = item.via || "auto";
       const tCall = Date.now();
       const attemptsLeft = countSkippableLeft(streamQueue, qi, skippedModelIds);
-      const budgetCap = attemptBudgetMs(ctx.roundDeadline, attemptsLeft);
+      const budgetCap = resolvePerAttemptBudgetCap(
+        ctx.roundDeadline,
+        attemptsLeft,
+        target
+      );
       const effStreamTimeout = ctx.roundDeadline
         ? ctx.roundDeadline.attemptTimeoutMs(budgetCap, 1000)
         : budgetCap;
@@ -2939,7 +2944,11 @@ export async function handleLlmChat(env, body, reqOpts) {
     candidateTryIndex += 1;
     const tCall = Date.now();
     const attemptsLeft = countSkippableLeft(queueSlice, qi, skippedModelIds);
-    const budgetCap = attemptBudgetMs(roundDeadline, attemptsLeft);
+    const budgetCap = resolvePerAttemptBudgetCap(
+      roundDeadline,
+      attemptsLeft,
+      target
+    );
     const hardMs = roundDeadline.attemptTimeoutMs(budgetCap, 1000);
     notes.push(
       formatAttemptBudgetNote(

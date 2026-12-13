@@ -9,6 +9,13 @@ export const MAX_LENGTH_RETRIES_PER_CANDIDATE = 2;
 export const ATTEMPT_BUDGET_MIN_MS = 6000;
 export const ATTEMPT_BUDGET_MAX_MS = 15000;
 
+/** FIX27：模型库行 attemptTimeoutMs 合法区间（ms） */
+export const MODEL_ATTEMPT_TIMEOUT_MIN_MS = 5000;
+export const MODEL_ATTEMPT_TIMEOUT_MAX_MS = 40000;
+/** 推理型推荐单次上限（仍须在 5–40s 内） */
+export const REASONING_ATTEMPT_TIMEOUT_LO = 20000;
+export const REASONING_ATTEMPT_TIMEOUT_HI = 25000;
+
 /** FIX24：流式直连通路整轮墙钟预算 */
 export const STREAM_GENERATE_BUDGET_MS = 60000;
 
@@ -49,6 +56,35 @@ export function attemptBudgetMs(roundDeadline, attemptsLeft) {
     ATTEMPT_BUDGET_MIN_MS,
     Math.min(ATTEMPT_BUDGET_MAX_MS, share)
   );
+}
+
+/**
+ * FIX27：解析模型库行 attemptTimeoutMs（5–40s）；非法 ⇒ null（回退均分 clamp）。
+ * 推理型可在 20–25s 单独配置（仍在 5–40s 内）。
+ */
+export function parseModelAttemptTimeoutMs(target) {
+  if (!target || typeof target !== "object") return null;
+  const raw =
+    target.attemptTimeoutMs != null
+      ? target.attemptTimeoutMs
+      : target.attempt_timeout_ms;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const ms = Math.floor(n);
+  if (ms < MODEL_ATTEMPT_TIMEOUT_MIN_MS || ms > MODEL_ATTEMPT_TIMEOUT_MAX_MS) {
+    return null;
+  }
+  return ms;
+}
+
+/**
+ * FIX27：单次尝试预算上限（模型行优先，否则 FIX23 均分 clamp）。
+ */
+export function resolvePerAttemptBudgetCap(roundDeadline, attemptsLeft, target) {
+  const shared = attemptBudgetMs(roundDeadline, attemptsLeft);
+  const modelMs = parseModelAttemptTimeoutMs(target);
+  if (modelMs != null) return modelMs;
+  return shared;
 }
 
 /** 单次尝试墙钟失败（整轮未标记 wallClockRound） */

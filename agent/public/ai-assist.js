@@ -2745,6 +2745,9 @@
       clearThinkPulse();
       var j = pack.j || {};
       var badge = formatModelBadge(j.model, want);
+      if (pack && pack.resumed) {
+        badge = badge + " · " + t("已续取", "resumed");
+      }
       var latency = j.latencyMs != null ? " · " + j.latencyMs + "ms" : "";
       var note = formatPipelineNote(j);
       if (notePrefix && note) note = notePrefix + "\n" + note;
@@ -3408,12 +3411,12 @@
         onResume: function () {
           notesAcc.push(
             t(
-              "流式中断，正在续看服务端后台结果…",
-              "Stream interrupted — resuming from server background result…"
+              "连接中断，正在从服务端续取结果…",
+              "Connection lost — resuming result from server…"
             )
           );
           messages[thinkingIdx].modelBadge =
-            (pipeTag || "Auto") + " · " + t("后台续写", "resuming");
+            (pipeTag || "Auto") + " · " + t("续取中", "resuming");
           if (wantPipelineTrace()) {
             messages[thinkingIdx].modelNote = formatPipelineNote({
               notes: notesAcc,
@@ -3430,9 +3433,7 @@
           ]);
         }
         if (pack && pack.resumed) {
-          cj.notes = mergeNotes(cj.notes, [
-            t("已从服务端回合续看完成", "Resumed from server turn"),
-          ]);
+          cj.notes = mergeNotes(cj.notes, [t("已续取", "Resumed")]);
         }
         if (pack) pack.j = cj;
         return pack;

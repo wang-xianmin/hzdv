@@ -2,7 +2,7 @@ import {
   buildEnvProbe,
   buildModelDiagRow,
   hasApiKeyEnv,
-} from "./llm-models-diag-lib.js";
+} from "../../agent/functions/lib/llm-models-diag-lib.js";
 
 const env = {
   ALIYUN_MAAS_API_KEY: "sk-test",
@@ -32,17 +32,17 @@ const models = [
 ];
 
 const withdrawn = new Set(["glm-5"]);
-const row1 = buildModelDiagRow(env, models[0], withdrawn);
+const row1 = await buildModelDiagRow(env, models[0], withdrawn);
 if (!row1.hasKey || row1.withdrawn || row1.baseUrlHost.indexOf("maas.aliyuncs.com") < 0) {
   throw new Error("row1 diag");
 }
-const row2 = buildModelDiagRow(env, models[1], withdrawn);
+const row2 = await buildModelDiagRow(env, models[1], withdrawn);
 if (row2.hasKey || !row2.apiKeyEnvMisconfigured || !row2.withdrawn) {
   throw new Error("row2 diag");
 }
 
-const probe = buildEnvProbe(env, models);
-if (probe.ALIYUN_MAAS_API_KEY !== true) {
+const probe = await buildEnvProbe(env, models);
+if (!probe.ALIYUN_MAAS_API_KEY || probe.ALIYUN_MAAS_API_KEY.hasKey !== true) {
   throw new Error("envProbe ALIYUN");
 }
 if (Object.prototype.hasOwnProperty.call(probe, "https://wrong.example/key")) {
