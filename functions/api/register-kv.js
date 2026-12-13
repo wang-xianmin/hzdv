@@ -4,6 +4,7 @@
  * 默认须通过 Turnstile（与 verify-turnstile 同源 siteverify）；
  * Pages 环境变量：TURNSTILE_SECRET_KEY；可选 REGISTER_KV_SKIP_TURNSTILE=1/true/yes 跳过校验（仅本地排错）。
  * KV：仅写 uk:+HMAC（禁止新用户写明文 phone:）；ENCRYPTION_KEY / HMAC_SECRET 缺失 fail-closed。
+ * 限速（FIX29）：Turnstile 之前；REGISTER_RATE_OFF=1 紧急关闭；见 lib/register-rate.js。
  */
 import { assertPhoneKey, readKvUser, writeKvUser } from "../lib/kv-secure.js";
 import { kvBindingHint, pickKvBinding } from "../lib/kv-binding.js";
@@ -16,6 +17,10 @@ import {
   readInviteCodeFromKv,
   sanitizeGroupForInvite,
 } from "../lib/group-invite-kv.js";
+import {
+  checkRegisterRateLimits,
+  rateLimitedJsonResponse,
+} from "../lib/register-rate.js";
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -98,6 +103,11 @@ export async function onRequest(context) {
         { success: false, error: "value and metadata must be objects" },
         400
       );
+    }
+
+    const rl = await checkRegisterRateLimits(env, request, key, body);
+    if (!rl.ok) {
+      return rateLimitedJsonResponse(rl.windowMs);
     }
 
     const skipRaw = String(env.REGISTER_KV_SKIP_TURNSTILE || "").toLowerCase();
