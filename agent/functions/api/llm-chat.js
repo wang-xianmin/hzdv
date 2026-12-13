@@ -90,6 +90,11 @@ import {
 } from "../lib/generate-candidate-notes.js";
 import { classifyIntent, intentChannelSuffix } from "../lib/intent.js";
 import {
+  normalizeClientContext,
+  appendClientContextToSystem,
+  clientContextNote,
+} from "../lib/client-context.js";
+import {
   clientCountryFromRequest,
   formatRouteModeNote,
   resolveGenerateProxy,
@@ -721,6 +726,13 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
     (opts && opts.maxTokens) || (wantVision ? 2048 : 1024)
   );
   const history = normalizeChatHistory(opts && opts.history);
+  const clientContext = (opts && opts.clientContext) || null;
+  const ctxUiLang = (opts && opts.uiLang) || (replyLang === "en" ? "en" : "zh");
+  const systemContent = appendClientContextToSystem(
+    systemPrompt(replyLang, ocr, hasWeb, hasCatalog),
+    clientContext,
+    ctxUiLang
+  );
   const result = await chatCompletions({
     baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
     apiKey: proxy ? proxy.apiKey : apiKey,
@@ -730,7 +742,7 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
     messages: [
       {
         role: "system",
-        content: systemPrompt(replyLang, ocr, hasWeb, hasCatalog),
+        content: systemContent,
       },
       ...history,
       { role: "user", content: userContent },
@@ -871,6 +883,13 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
   );
   const history = normalizeChatHistory(opts && opts.history);
   const onDelta = opts && typeof opts.onDelta === "function" ? opts.onDelta : null;
+  const clientContext = (opts && opts.clientContext) || null;
+  const ctxUiLang = (opts && opts.uiLang) || (replyLang === "en" ? "en" : "zh");
+  const systemContent = appendClientContextToSystem(
+    systemPrompt(replyLang, ocr, hasWeb, hasCatalog),
+    clientContext,
+    ctxUiLang
+  );
   const result = await chatCompletionsStream({
     baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
     apiKey: proxy ? proxy.apiKey : apiKey,
@@ -880,7 +899,7 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
     messages: [
       {
         role: "system",
-        content: systemPrompt(replyLang, ocr, hasWeb, hasCatalog),
+        content: systemContent,
       },
       ...history,
       { role: "user", content: userContent },
@@ -1443,6 +1462,8 @@ async function streamManualGenerate(env, ctx) {
     country: ctx.country,
     catalogCtx: ctx.catalogCtx,
     history: ctx.history,
+    clientContext: ctx.clientContext,
+    uiLang: ctx.uiLang,
     roundDeadline: ctx.roundDeadline || null,
     perAttemptCap: ctx.callOpts && ctx.callOpts.perAttemptCap,
   });
@@ -1989,6 +2010,8 @@ export async function handleLlmChat(env, body, reqOpts) {
     return jsonResponse({ success: false, error: "缺少 message" }, 400);
   }
 
+  const clientContext = normalizeClientContext(body);
+
   const uiLang = normalizeUiLang(body.lang || body.locale || "zh");
   const replyLang = detectTextLang(message, uiLang);
   const langInfo = { uiLang, replyLang };
@@ -2132,6 +2155,8 @@ export async function handleLlmChat(env, body, reqOpts) {
     const notes = [];
     if (web.note) notes.push(web.note);
     notes.push(formatRouteModeNote(routeDecision, uiLang));
+    const ccNoteManual = clientContextNote(clientContext, uiLang);
+    if (ccNoteManual) notes.push(ccNoteManual);
     if (streamMode) {
       notes.push(
         uiLang === "en"
@@ -2160,12 +2185,15 @@ export async function handleLlmChat(env, body, reqOpts) {
             country,
             catalogCtx,
             history,
+            clientContext,
+            uiLang,
             roundDeadline,
             perAttemptCap: proxyForBudget ? 75000 : 28000,
           },
           langInfo,
           notes,
           uiLang,
+          clientContext,
           kv,
           systemSettings,
           persistPlan,
@@ -2196,6 +2224,7 @@ export async function handleLlmChat(env, body, reqOpts) {
         langInfo,
         notes,
         uiLang,
+        clientContext,
         roundDeadline,
         ...streamBridgeCtx(reqOpts),
         persistPlan,
@@ -2242,6 +2271,7 @@ export async function handleLlmChat(env, body, reqOpts) {
             country,
             catalogCtx,
             history,
+            clientContext,
             uiLang,
           }
         );
@@ -2300,6 +2330,7 @@ export async function handleLlmChat(env, body, reqOpts) {
           country,
           catalogCtx,
           history,
+          clientContext,
           uiLang,
         }
       );
@@ -2334,6 +2365,8 @@ export async function handleLlmChat(env, body, reqOpts) {
 
   const attempts = [];
   const notes = [];
+  const ccNoteAuto = clientContextNote(clientContext, uiLang);
+  if (ccNoteAuto) notes.push(ccNoteAuto);
   const proxy = proxyForBudget || resolveGenerateProxy(env, systemSettings, routeOpts);
   const budgetMs = generateBudgetMs;
 
@@ -2426,6 +2459,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       systemSettings,
       models,
       country,
+      clientContext,
     });
     if (intent.tier) {
       const ch = intentChannelSuffix(intent);
@@ -2770,6 +2804,8 @@ export async function handleLlmChat(env, body, reqOpts) {
       country,
       catalogCtx,
       history,
+      clientContext,
+      uiLang,
       roundDeadline,
       perAttemptCap,
     },

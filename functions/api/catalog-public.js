@@ -26,6 +26,14 @@ import {
   detectCatalogKind,
 } from "../lib/catalog-query-intent.js";
 import { getCatalogSynonymMap } from "../lib/catalog-synonyms.js";
+import {
+  parseQueriesParam,
+  runHybridCatalogSearch,
+  pickBestQaGoldAcrossQueries,
+  keywordSearchCatalogD1,
+  HYBRID_BUDGET_MS,
+} from "../lib/catalog-hybrid.js";
+import { attachCatalogDecision } from "../lib/catalog-decision.js";
 
 /** 黄金问答命中阈值（cosine；越高越严） */
 const QA_GOLD_SCORE_MIN = 0.72;
@@ -45,6 +53,17 @@ function jsonResponse(body, status = 200) {
 function catalogFilterKind(kind) {
   if (!kind || kind === "service") return null;
   return kind;
+}
+
+function parseDirectScore(url) {
+  const raw = url.searchParams.get("direct_score");
+  if (raw == null || String(raw).trim() === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function catalogJson(body, directScore, status) {
+  return jsonResponse(attachCatalogDecision(body, directScore), status || 200);
 }
 
 async function listActivePublic(d1, kind, limit) {
@@ -129,6 +148,7 @@ export async function onRequest(context) {
   }
 
   const url = new URL(request.url);
+  const directScore = parseDirectScore(url);
   const id = String(url.searchParams.get("id") || "").trim();
   const q = String(
     url.searchParams.get("q") || url.searchParams.get("query") || ""
@@ -142,6 +162,18 @@ export async function onRequest(context) {
     url.searchParams.get("browse") === "1" ||
     url.searchParams.get("mode") === "browse";
   const skipGold = url.searchParams.get("skip_gold") === "1";
+  const deepGold = url.searchParams.get("deep") === "1";
+  const debugHybrid = url.searchParams.get("debug") === "1";
+  const queriesRaw = url.searchParams.get("queries");
+  const modeParam = String(url.searchParams.get("mode") || "").trim();
+  let hybridQueries = parseQueriesParam(queriesRaw);
+  if (!hybridQueries.length && modeParam === "hybrid" && q) {
+    hybridQueries = [String(q).trim().slice(0, 100)];
+  }
+  const useHybrid =
+    hybridQueries.length > 0 &&
+    ((queriesRaw != null && String(queriesRaw).trim() !== "") ||
+      modeParam === "hybrid");
 
   if (url.searchParams.get("synonyms") === "1") {
     try {
@@ -172,10 +204,69 @@ export async function onRequest(context) {
     return jsonResponse({ success: true, item: catalogItemPublicView(item) });
   }
 
+  if (useHybrid && !browse) {
+    if (!kind && hybridQueries[0]) {
+      kind = detectCatalogKind(hybridQueries[0], synonymMap);
+    }
+    const filterKindHybrid = catalogFilterKind(kind);
+
+    if (!skipGold) {
+      const goldHit = await pickBestQaGoldAcrossQueries(
+        env,
+        d1,
+        hybridQueries,
+        tryQaGold,
+        { deep: deepGold }
+      );
+      if (goldHit) {
+        const body = {
+          ...goldHit,
+          queries: hybridQueries,
+          gold_query: goldHit.gold_query,
+          gold_query_index: goldHit.gold_query_index,
+        };
+        return catalogJson(body, directScore);
+      }
+    }
+
+    const startedAt = Date.now();
+    const hybrid = await runHybridCatalogSearch({
+      env,
+      d1,
+      queries: hybridQueries,
+      filterKind: filterKindHybrid,
+      topK,
+      synonymMap,
+      deep: deepGold,
+      startedAt,
+      budgetMs: HYBRID_BUDGET_MS,
+      queryVectorsFn: async (e, query, o) =>
+        queryCatalogVectors(e, query, {
+          topK: o.topK,
+          kind: o.kind,
+        }),
+      keywordFn: keywordSearchCatalogD1,
+      getCatalogItemFn: (id) => getCatalogItem(d1, id),
+    });
+
+    const payload = {
+      success: true,
+      mode: "hybrid",
+      queries: hybridQueries,
+      items: hybrid.items,
+      degraded: hybrid.degraded || undefined,
+    };
+    if (hybrid.model) payload.model = hybrid.model;
+    if (debugHybrid) {
+      payload.debug = hybrid.debug;
+    }
+    return catalogJson(payload, directScore);
+  }
+
   // 自然语言问：先查人工纠错标准答
   if (q && !browse && !skipGold) {
     const goldHit = await tryQaGold(env, d1, q);
-    if (goldHit) return jsonResponse(goldHit);
+    if (goldHit) return catalogJson(goldHit, directScore);
   }
 
   const filterKind = catalogFilterKind(kind);
@@ -213,13 +304,16 @@ export async function onRequest(context) {
           ranked.push({ score: m.score, ...catalogItemPublicView(row) });
         }
         if (ranked.length) {
-          return jsonResponse({
-            success: true,
-            query: q,
-            mode: "vector",
-            model: result.model,
-            items: ranked,
-          });
+          return catalogJson(
+            {
+              success: true,
+              query: q,
+              mode: "vector",
+              model: result.model,
+              items: ranked,
+            },
+            directScore
+          );
         }
       } catch (e) {
         // fall through to D1 browse
@@ -254,13 +348,16 @@ export async function onRequest(context) {
           ...catalogItemPublicView(row),
         });
       }
-      return jsonResponse({
-        success: true,
-        query: q,
-        mode: "vector",
-        model: result.model,
-        items,
-      });
+      return catalogJson(
+        {
+          success: true,
+          query: q,
+          mode: "vector",
+          model: result.model,
+          items,
+        },
+        directScore
+      );
     } catch (e) {
       return jsonResponse({
         success: false,

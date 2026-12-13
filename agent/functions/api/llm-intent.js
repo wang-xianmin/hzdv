@@ -19,6 +19,10 @@ import {
   resolveRouteDecision,
 } from "../lib/route-mode.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
+import {
+  normalizeClientContext,
+  clientContextNote,
+} from "../lib/client-context.js";
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -89,6 +93,7 @@ export async function onRequest(context) {
   const country = clientCountryFromRequest(request);
   const routeDecision = resolveRouteDecision(systemSettings, env, { country });
   const routeMode = routeDecision.mode;
+  const clientContext = normalizeClientContext(body);
 
   let models = [];
   if (routeMode === "cf") {
@@ -109,9 +114,12 @@ export async function onRequest(context) {
       systemSettings,
       models,
       country,
+      clientContext,
     });
     const notes = [];
     notes.push("① " + formatRouteModeNote(routeDecision, uiLang));
+    const ccNote = clientContextNote(clientContext, uiLang);
+    if (ccNote) notes.push(ccNote);
     if (intent.via || intent.label) {
       notes.push(
         uiLang === "en"

@@ -19,6 +19,10 @@ import {
   tavilyConfigured,
 } from "../lib/tavily.js";
 import { loadWebsearchRefineRules } from "../lib/websearch-refine-store.js";
+import {
+  normalizeClientContext,
+  clientContextNote,
+} from "../lib/client-context.js";
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -69,6 +73,9 @@ export async function onRequest(context) {
     !!(body.intent && body.intent.web) && !(body.intent && body.intent.catalog);
   const want = forceWeb || intentWeb || heuristicNeedsWeb(message);
   const notes = [];
+  const clientContext = normalizeClientContext(body);
+  const ccNote = clientContextNote(clientContext, uiLang);
+  if (ccNote) notes.push(ccNote);
 
   if (!want) {
     notes.push(

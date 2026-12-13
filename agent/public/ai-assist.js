@@ -2315,6 +2315,25 @@
     return out;
   }
 
+  function clientContextFields() {
+    var out = {};
+    try {
+      if (typeof Intl !== "undefined" && Intl.DateTimeFormat) {
+        var tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (tz) out.timezone = String(tz);
+      }
+      var nav =
+        typeof navigator !== "undefined" && navigator ? navigator : null;
+      if (nav && nav.language) {
+        var loc = String(nav.language || "").trim();
+        if (loc) out.locale = loc;
+        var m = loc.match(/^[A-Za-z]{2,3}[-_]([A-Za-z]{2})$/);
+        if (m && m[1]) out.locale_region = String(m[1]).toUpperCase();
+      }
+    } catch (eCc) {}
+    return out;
+  }
+
   function submitPrompt(text) {
     var q = String(text || "").trim();
     if (!q) return;
@@ -2438,6 +2457,12 @@
       try {
         reqBody.systemSettings = window.getHzdvSystemSettings();
       } catch (eSys) {}
+    }
+    var cc = clientContextFields();
+    for (var ccKey in cc) {
+      if (Object.prototype.hasOwnProperty.call(cc, ccKey)) {
+        reqBody[ccKey] = cc[ccKey];
+      }
     }
 
     /**
@@ -3642,14 +3667,18 @@
                 ),
                 badge: pipeTag + " · 恢复搜网",
               });
-              return postJson("/api/llm-websearch", {
-                phone: reqBody.phone,
-                message: step.query || reqBody.message,
-                lang: reqBody.lang,
-                intent: intentObj, // 透传 null，禁止伪造 tier/web
-                forceWeb: true,
-                systemSettings: reqBody.systemSettings,
-              }).then(function (webPack) {
+              return postJson("/api/llm-websearch", Object.assign(
+                {},
+                {
+                  phone: reqBody.phone,
+                  message: step.query || reqBody.message,
+                  lang: reqBody.lang,
+                  intent: intentObj, // 透传 null，禁止伪造 tier/web
+                  forceWeb: true,
+                  systemSettings: reqBody.systemSettings,
+                },
+                clientContextFields()
+              )).then(function (webPack) {
                 var wj = (webPack && webPack.j) || {};
                 allNotes = mergeNotes(allNotes, wj.notes);
                 if (wj.webCtx) webCtx = wj.webCtx;
@@ -3780,13 +3809,17 @@
     var chain = prepareAttachments()
       .then(function () {
         return usePipe
-          ? postJson("/api/llm-intent", {
-              phone: reqBody.phone,
-              message: reqBody.message,
-              lang: reqBody.lang,
-              ocr: reqBody.ocr,
-              systemSettings: reqBody.systemSettings,
-            }).then(function (intentPack) {
+          ? postJson("/api/llm-intent", Object.assign(
+              {},
+              {
+                phone: reqBody.phone,
+                message: reqBody.message,
+                lang: reqBody.lang,
+                ocr: reqBody.ocr,
+                systemSettings: reqBody.systemSettings,
+              },
+              clientContextFields()
+            )).then(function (intentPack) {
               var ij = intentPack.j || {};
               var allNotes = mergeNotes(ij.notes);
               if (allNotes.length && wantPipelineTrace()) {
@@ -3843,13 +3876,17 @@
               });
 
               if (needWeb) {
-                afterWeb = postJson("/api/llm-websearch", {
-                  phone: reqBody.phone,
-                  message: reqBody.message,
-                  lang: reqBody.lang,
-                  intent: intentObj,
-                  systemSettings: reqBody.systemSettings,
-                }).then(function (webPack) {
+                afterWeb = postJson("/api/llm-websearch", Object.assign(
+                  {},
+                  {
+                    phone: reqBody.phone,
+                    message: reqBody.message,
+                    lang: reqBody.lang,
+                    intent: intentObj,
+                    systemSettings: reqBody.systemSettings,
+                  },
+                  clientContextFields()
+                )).then(function (webPack) {
                   var wj = webPack.j || {};
                   allNotes = mergeNotes(allNotes, wj.notes);
                   if (wantPipelineTrace()) {

@@ -17,6 +17,7 @@ import {
 import { resolveRouteMode } from "./route-mode.js";
 import { isCompanyCatalogQuery } from "./catalog-query-intent.js";
 import { COMPANY_REF_HINT_ZH } from "./host.js";
+import { appendClientContextToSystem } from "./client-context.js";
 
 export { isCompanyCatalogQuery } from "./catalog-query-intent.js";
 
@@ -213,12 +214,18 @@ export async function classifyIntent(env, message, opts) {
     via = "vps→1.5B";
   }
 
+  const clientContext = (opts && opts.clientContext) || null;
+  const classifySystem = appendClientContextToSystem(
+    CLASSIFY_PROMPT,
+    clientContext
+  );
+
   const result = await chatCompletions({
     baseUrl: target.baseUrl,
     apiKey,
     model: target.modelId,
     messages: [
-      { role: "system", content: CLASSIFY_PROMPT },
+      { role: "system", content: classifySystem },
       ...FEW_SHOT.flatMap(([u, a]) => [
         { role: "user", content: u },
         { role: "assistant", content: a },

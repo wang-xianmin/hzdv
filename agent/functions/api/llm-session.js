@@ -20,6 +20,7 @@ import {
   startWsKeepalive,
 } from "../lib/ws-session.js";
 import { handleLlmChat } from "./llm-chat.js";
+import { normalizeClientContext } from "../lib/client-context.js";
 import { loadAgentTurn, publicTurnView } from "../lib/agent-turn-store.js";
 import { appErrorPayload } from "../lib/llm-failure.js";
 import { publicBuildStamp } from "../lib/build-stamp.js";
@@ -254,6 +255,16 @@ function bindSession(context, server) {
         delete body.type;
         delete body.action;
         delete body.body;
+
+        const cc = normalizeClientContext(body);
+        if (cc.timezone) body.timezone = cc.timezone;
+        else delete body.timezone;
+        if (cc.region) body.region = cc.region;
+        else delete body.region;
+        if (cc.locale) body.locale = cc.locale;
+        else delete body.locale;
+        if (cc.locale_region) body.locale_region = cc.locale_region;
+        else delete body.locale_region;
 
         try {
           body.phone = (await assertAnyLoginAccess(env, body.phone || "", request)).phone;
