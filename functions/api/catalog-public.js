@@ -9,12 +9,12 @@
  * 若存在人工纠错回灌的黄金答（Vectorize source=qa_gold），优先返回 mode=qa_gold。
  */
 
-import { ensureAllD1Tables } from "../lib/d1-schema.js";
 import { pickD1Binding } from "../lib/cloudflare-bindings.js";
 import {
   catalogItemPublicView,
   getCatalogItem,
-  listCatalogItems,
+  getCatalogItemsByIds,
+  listActiveCatalogPage,
 } from "../lib/catalog-d1.js";
 import {
   queryCatalogVectors,
@@ -25,7 +25,10 @@ import {
   isBrowseCatalogQuery,
   detectCatalogKind,
 } from "../lib/catalog-query-intent.js";
-import { getCatalogSynonymMap } from "../lib/catalog-synonyms.js";
+import {
+  builtInCatalogSynonymMap,
+  readCatalogSynonymMap,
+} from "../lib/catalog-synonyms-read.js";
 import {
   parseQueriesParam,
   runHybridCatalogSearch,
@@ -37,6 +40,46 @@ import { attachCatalogDecision } from "../lib/catalog-decision.js";
 
 /** 黄金问答命中阈值（cosine；越高越严） */
 const QA_GOLD_SCORE_MIN = 0.72;
+
+/** 公开 API 同义词模块缓存（读路径无 ensure） */
+const PUBLIC_SYNONYM_TTL_MS = 60_000;
+let publicSynonymCache = { map: null, at: 0 };
+
+export async function loadPublicSynonymMap(d1) {
+  const now = Date.now();
+  if (
+    publicSynonymCache.map != null &&
+    now - publicSynonymCache.at < PUBLIC_SYNONYM_TTL_MS
+  ) {
+    return { map: publicSynonymCache.map, ms: 0, cached: true };
+  }
+  const t0 = Date.now();
+  let map;
+  try {
+    map = await readCatalogSynonymMap(d1);
+  } catch (e) {
+    map = builtInCatalogSynonymMap();
+  }
+  publicSynonymCache = { map, at: now };
+  return { map, ms: Date.now() - t0, cached: false };
+}
+
+function buildPublicDebug(phases, extra) {
+  return {
+    ensureMs: 0,
+    synonymMs: phases.synonymMs || 0,
+    vectorMs: phases.vectorMs || 0,
+    keywordMs: phases.keywordMs || 0,
+    itemMs: phases.itemMs || 0,
+    totalMs: phases.totalMs || 0,
+    ...(extra || {}),
+  };
+}
+
+/** 测试用：清同义词模块缓存 */
+export function _resetPublicSynonymCacheForTests() {
+  publicSynonymCache = { map: null, at: 0 };
+}
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -66,17 +109,42 @@ function catalogJson(body, directScore, status) {
   return jsonResponse(attachCatalogDecision(body, directScore), status || 200);
 }
 
-async function listActivePublic(d1, kind, limit) {
-  let items = await listCatalogItems(d1, { includeInactive: false });
+async function listActivePublic(d1, kind, limit, phases) {
   const fk = catalogFilterKind(kind);
-  if (fk) {
-    items = items.filter((x) => x.kind === fk);
-  }
   const lim = Math.min(20, Math.max(1, Number(limit) || 10));
-  return items.slice(0, lim).map(catalogItemPublicView);
+  const t0 = Date.now();
+  const items = await listActiveCatalogPage(d1, { kind: fk, limit: lim });
+  if (phases) phases.itemMs += Date.now() - t0;
+  return items.map(catalogItemPublicView);
 }
 
-async function tryQaGold(env, d1, q) {
+async function vectorMatchesToRanked(d1, matches, filterKind, phases) {
+  const seen = new Set();
+  const ids = [];
+  const scores = new Map();
+  for (const m of matches || []) {
+    const md = m.metadata || {};
+    const itemId = String(md.item_id || "").trim();
+    if (!itemId || seen.has(itemId)) continue;
+    if (Number(md.is_active) === 0) continue;
+    if (filterKind && md.kind !== filterKind) continue;
+    seen.add(itemId);
+    ids.push(itemId);
+    scores.set(itemId, m.score);
+  }
+  const t0 = Date.now();
+  const rows = await getCatalogItemsByIds(d1, ids);
+  if (phases) phases.itemMs += Date.now() - t0;
+  const ranked = [];
+  for (const id of ids) {
+    const row = rows.find((r) => String(r.id) === id);
+    if (!row || Number(row.is_active) === 0) continue;
+    ranked.push({ score: scores.get(id), ...catalogItemPublicView(row) });
+  }
+  return ranked;
+}
+
+async function tryQaGold(env, d1, q, phases) {
   try {
     const result = await queryQaGoldVectors(env, q, { topK: 3 });
     const matches = result.matches || [];
@@ -94,12 +162,12 @@ async function tryQaGold(env, d1, q) {
     const gold = await getQaGold(d1, best.goldId);
     if (!gold || !gold.is_active) return null;
 
-    const items = [];
-    for (const itemId of gold.bind_item_ids || []) {
-      const row = await getCatalogItem(d1, itemId);
-      if (!row || Number(row.is_active) === 0) continue;
-      items.push(catalogItemPublicView(row));
-    }
+    const t0 = Date.now();
+    const loaded = await getCatalogItemsByIds(d1, gold.bind_item_ids || []);
+    const items = loaded
+      .filter((row) => Number(row.is_active) !== 0)
+      .map(catalogItemPublicView);
+    if (phases) phases.itemMs += Date.now() - t0;
 
     return {
       success: true,
@@ -141,13 +209,9 @@ export async function onRequest(context) {
   if (!d1) {
     return jsonResponse({ success: false, error: "D1 not configured" }, 500);
   }
-  try {
-    await ensureAllD1Tables(d1);
-  } catch (e) {
-    return jsonResponse({ success: false, error: String(e.message || e) }, 500);
-  }
-
   const url = new URL(request.url);
+  const reqStarted = Date.now();
+  const phases = { synonymMs: 0, vectorMs: 0, keywordMs: 0, itemMs: 0 };
   const directScore = parseDirectScore(url);
   const id = String(url.searchParams.get("id") || "").trim();
   const q = String(
@@ -163,7 +227,7 @@ export async function onRequest(context) {
     url.searchParams.get("mode") === "browse";
   const skipGold = url.searchParams.get("skip_gold") === "1";
   const deepGold = url.searchParams.get("deep") === "1";
-  const debugHybrid = url.searchParams.get("debug") === "1";
+  const wantDebug = url.searchParams.get("debug") === "1";
   const queriesRaw = url.searchParams.get("queries");
   const modeParam = String(url.searchParams.get("mode") || "").trim();
   let hybridQueries = parseQueriesParam(queriesRaw);
@@ -176,20 +240,17 @@ export async function onRequest(context) {
       modeParam === "hybrid");
 
   if (url.searchParams.get("synonyms") === "1") {
-    try {
-      const map = await getCatalogSynonymMap(d1);
-      return jsonResponse({ success: true, synonyms: map });
-    } catch (e) {
-      return jsonResponse({ success: false, error: String(e.message || e) }, 500);
-    }
+    const syn = await loadPublicSynonymMap(d1);
+    phases.synonymMs = syn.ms;
+    phases.totalMs = Date.now() - reqStarted;
+    const body = { success: true, synonyms: syn.map };
+    if (wantDebug) body.debug = buildPublicDebug(phases);
+    return jsonResponse(body);
   }
 
-  let synonymMap = null;
-  try {
-    synonymMap = await getCatalogSynonymMap(d1);
-  } catch (e) {
-    synonymMap = null;
-  }
+  const synLoad = await loadPublicSynonymMap(d1);
+  phases.synonymMs = synLoad.ms;
+  const synonymMap = synLoad.map;
 
   // 未显式传 kind 时，从问句推断（问「产品」则不混入方案/案例）
   if (!kind && q) {
@@ -215,16 +276,18 @@ export async function onRequest(context) {
         env,
         d1,
         hybridQueries,
-        tryQaGold,
+        (e, d, q) => tryQaGold(e, d, q, phases),
         { deep: deepGold }
       );
       if (goldHit) {
+        phases.totalMs = Date.now() - reqStarted;
         const body = {
           ...goldHit,
           queries: hybridQueries,
           gold_query: goldHit.gold_query,
           gold_query_index: goldHit.gold_query_index,
         };
+        if (wantDebug) body.debug = buildPublicDebug(phases);
         return catalogJson(body, directScore);
       }
     }
@@ -246,8 +309,14 @@ export async function onRequest(context) {
           kind: o.kind,
         }),
       keywordFn: keywordSearchCatalogD1,
-      getCatalogItemFn: (id) => getCatalogItem(d1, id),
+      getCatalogItemsByIdsFn: (ids) => getCatalogItemsByIds(d1, ids),
     });
+
+    phases.vectorMs += hybrid.debug && hybrid.debug.vectorMs ? hybrid.debug.vectorMs : 0;
+    phases.keywordMs +=
+      hybrid.debug && hybrid.debug.keywordMs ? hybrid.debug.keywordMs : 0;
+    phases.itemMs += hybrid.debug && hybrid.debug.itemMs ? hybrid.debug.itemMs : 0;
+    phases.totalMs = Date.now() - reqStarted;
 
     const payload = {
       success: true,
@@ -257,28 +326,35 @@ export async function onRequest(context) {
       degraded: hybrid.degraded || undefined,
     };
     if (hybrid.model) payload.model = hybrid.model;
-    if (debugHybrid) {
-      payload.debug = hybrid.debug;
+    if (wantDebug) {
+      payload.debug = buildPublicDebug(phases, hybrid.debug);
     }
     return catalogJson(payload, directScore);
   }
 
   // 自然语言问：先查人工纠错标准答
   if (q && !browse && !skipGold) {
-    const goldHit = await tryQaGold(env, d1, q);
-    if (goldHit) return catalogJson(goldHit, directScore);
+    const goldHit = await tryQaGold(env, d1, q, phases);
+    if (goldHit) {
+      phases.totalMs = Date.now() - reqStarted;
+      if (wantDebug) goldHit.debug = buildPublicDebug(phases);
+      return catalogJson(goldHit, directScore);
+    }
   }
 
   const filterKind = catalogFilterKind(kind);
 
   // 浏览模式：直接 D1 列表（「你们有什么产品」）
   if (browse) {
-    const items = await listActivePublic(d1, filterKind, topK);
-    return jsonResponse({
+    const items = await listActivePublic(d1, filterKind, topK, phases);
+    phases.totalMs = Date.now() - reqStarted;
+    const body = {
       success: true,
       mode: "browse",
       items,
-    });
+    };
+    if (wantDebug) body.debug = buildPublicDebug(phases);
+    return jsonResponse(body);
   }
 
   if (q) {
@@ -286,91 +362,87 @@ export async function onRequest(context) {
     // 泛问：优先尝试向量；空/失败则 D1 列表，避免空手
     if (wantBrowse) {
       try {
+        const v0 = Date.now();
         const result = await queryCatalogVectors(env, q, {
           topK,
           kind: filterKind,
         });
-        const seen = new Set();
-        const ranked = [];
-        for (const m of result.matches || []) {
-          const md = m.metadata || {};
-          const itemId = String(md.item_id || "").trim();
-          if (!itemId || seen.has(itemId)) continue;
-          if (Number(md.is_active) === 0) continue;
-          if (filterKind && md.kind !== filterKind) continue;
-          seen.add(itemId);
-          const row = await getCatalogItem(d1, itemId);
-          if (!row || Number(row.is_active) === 0) continue;
-          ranked.push({ score: m.score, ...catalogItemPublicView(row) });
-        }
+        phases.vectorMs += Date.now() - v0;
+        const ranked = await vectorMatchesToRanked(
+          d1,
+          result.matches || [],
+          filterKind,
+          phases
+        );
         if (ranked.length) {
-          return catalogJson(
-            {
-              success: true,
-              query: q,
-              mode: "vector",
-              model: result.model,
-              items: ranked,
-            },
-            directScore
-          );
+          phases.totalMs = Date.now() - reqStarted;
+          const body = {
+            success: true,
+            query: q,
+            mode: "vector",
+            model: result.model,
+            items: ranked,
+          };
+          if (wantDebug) body.debug = buildPublicDebug(phases);
+          return catalogJson(body, directScore);
         }
       } catch (e) {
         // fall through to D1 browse
       }
-      const items = await listActivePublic(d1, filterKind, topK);
-      return jsonResponse({
+      const items = await listActivePublic(d1, filterKind, topK, phases);
+      phases.totalMs = Date.now() - reqStarted;
+      const body = {
         success: true,
         query: q,
         mode: "browse_fallback",
         items,
-      });
+      };
+      if (wantDebug) body.debug = buildPublicDebug(phases);
+      return jsonResponse(body);
     }
 
     try {
+      const v0 = Date.now();
       const result = await queryCatalogVectors(env, q, {
         topK,
         kind: filterKind,
       });
-      const seen = new Set();
-      const items = [];
-      for (const m of result.matches || []) {
-        const md = m.metadata || {};
-        const itemId = String(md.item_id || "").trim();
-        if (!itemId || seen.has(itemId)) continue;
-        if (Number(md.is_active) === 0) continue;
-        if (filterKind && md.kind !== filterKind) continue;
-        seen.add(itemId);
-        const row = await getCatalogItem(d1, itemId);
-        if (!row || Number(row.is_active) === 0) continue;
-        items.push({
-          score: m.score,
-          ...catalogItemPublicView(row),
-        });
-      }
-      return catalogJson(
-        {
-          success: true,
-          query: q,
-          mode: "vector",
-          model: result.model,
-          items,
-        },
-        directScore
+      phases.vectorMs += Date.now() - v0;
+      const items = await vectorMatchesToRanked(
+        d1,
+        result.matches || [],
+        filterKind,
+        phases
       );
+      phases.totalMs = Date.now() - reqStarted;
+      const body = {
+        success: true,
+        query: q,
+        mode: "vector",
+        model: result.model,
+        items,
+      };
+      if (wantDebug) body.debug = buildPublicDebug(phases);
+      return catalogJson(body, directScore);
     } catch (e) {
-      return jsonResponse({
+      phases.totalMs = Date.now() - reqStarted;
+      const body = {
         success: false,
         error: String(e.message || e),
         items: [],
-      });
+      };
+      if (wantDebug) body.debug = buildPublicDebug(phases);
+      return jsonResponse(body);
     }
   }
 
-  const items = await listActivePublic(d1, filterKind, topK);
-  return jsonResponse({
+  const items = await listActivePublic(d1, filterKind, topK, phases);
+  phases.totalMs = Date.now() - reqStarted;
+  const tail = {
     success: true,
     mode: "browse",
     items,
-  });
+  };
+  if (wantDebug) tail.debug = buildPublicDebug(phases);
+  return jsonResponse(tail);
 }

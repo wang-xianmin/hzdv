@@ -2,7 +2,11 @@
  * 目录混合检索纯函数 + D1 关键词检索（LIKE name/model + description 整句）。
  */
 
-import { catalogItemPublicView, getCatalogItem } from "./catalog-d1.js";
+import {
+  catalogItemPublicView,
+  getCatalogItem,
+  getCatalogItemsByIds,
+} from "./catalog-d1.js";
 
 export const HYBRID_MAX_QUERIES = 3;
 export const HYBRID_MAX_QUERY_LEN = 100;
@@ -229,6 +233,7 @@ export async function runHybridCatalogSearch(opts) {
     deep,
     queryVectorsFn,
     getCatalogItemFn,
+    getCatalogItemsByIdsFn,
     keywordFn,
     budgetMs,
   } = opts;
@@ -237,7 +242,15 @@ export async function runHybridCatalogSearch(opts) {
   const qList = (queries || []).slice(0, HYBRID_MAX_QUERIES);
   const vectorById = new Map();
   const keywordIds = new Set();
-  const debug = { vectorHits: 0, keywordHits: 0, queries: qList.length, ms: 0 };
+  const debug = {
+    vectorHits: 0,
+    keywordHits: 0,
+    queries: qList.length,
+    ms: 0,
+    vectorMs: 0,
+    keywordMs: 0,
+    itemMs: 0,
+  };
   let degraded = false;
 
   const perQueryTasks = qList.map((query, queryIndex) => async () => {
@@ -247,7 +260,9 @@ export async function runHybridCatalogSearch(opts) {
     }
     const terms = expandQueryTerms(query, synonymMap);
     if (typeof queryVectorsFn === "function") {
+      const v0 = Date.now();
       const result = await queryVectorsFn(env, query, { topK, kind: filterKind });
+      debug.vectorMs += Date.now() - v0;
       for (const m of (result && result.matches) || []) {
         const md = m.metadata || {};
         const itemId = String(md.item_id || "").trim();
@@ -262,16 +277,17 @@ export async function runHybridCatalogSearch(opts) {
       degraded = true;
       return;
     }
-    const kw =
-      typeof keywordFn === "function"
-        ? await keywordFn(d1, {
-            terms,
-            fullQuery: query,
-            kind: filterKind,
-            limit: topK * 3,
-          })
-        : new Set();
-    for (const id of kw) keywordIds.add(id);
+    if (typeof keywordFn === "function") {
+      const k0 = Date.now();
+      const kw = await keywordFn(d1, {
+        terms,
+        fullQuery: query,
+        kind: filterKind,
+        limit: topK * 3,
+      });
+      debug.keywordMs += Date.now() - k0;
+      for (const id of kw) keywordIds.add(id);
+    }
   });
 
   await mapPool(perQueryTasks, HYBRID_CONCURRENCY, (fn) => fn());
@@ -283,13 +299,24 @@ export async function runHybridCatalogSearch(opts) {
 
   const merged = mergeHybridRanked(vectorById, keywordIds, topK);
   const items = [];
-  const getItem =
-    getCatalogItemFn ||
-    (async (id) => {
-      return getCatalogItem(d1, id);
-    });
+  const idList = merged.map((row) => row.id);
+  const itemLoad0 = Date.now();
+  let byId = new Map();
+  if (typeof getCatalogItemsByIdsFn === "function") {
+    const loaded = await getCatalogItemsByIdsFn(idList);
+    for (const r of loaded) byId.set(String(r.id), r);
+  } else if (typeof getCatalogItemFn === "function") {
+    for (const row of merged) {
+      const r = await getCatalogItemFn(row.id);
+      if (r) byId.set(String(r.id), r);
+    }
+  } else {
+    const loaded = await getCatalogItemsByIds(d1, idList);
+    for (const r of loaded) byId.set(String(r.id), r);
+  }
+  debug.itemMs += Date.now() - itemLoad0;
   for (const row of merged) {
-    const r = await getItem(row.id);
+    const r = byId.get(String(row.id));
     if (!r || Number(r.is_active) === 0) continue;
     items.push({
       score: row.score,

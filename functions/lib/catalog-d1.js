@@ -615,6 +615,8 @@ function rowToMedia(row) {
   };
 }
 
+const CATALOG_IN_CHUNK = 50;
+
 export async function listCatalogMedia(d1, itemId) {
   const rs = await d1
     .prepare(
@@ -626,6 +628,53 @@ export async function listCatalogMedia(d1, itemId) {
     .bind(String(itemId))
     .all();
   return ((rs && rs.results) || []).map(rowToMedia).filter(Boolean);
+}
+
+/** item_id → media[]（批量一条 IN，内部分块） */
+export async function listCatalogMediaForItemIds(d1, itemIds) {
+  const ids = [];
+  const seen = new Set();
+  for (const raw of itemIds || []) {
+    const id = String(raw || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  const byItem = new Map();
+  if (!ids.length) return byItem;
+  for (let i = 0; i < ids.length; i += CATALOG_IN_CHUNK) {
+    const chunk = ids.slice(i, i + CATALOG_IN_CHUNK);
+    const ph = chunk.map(() => "?").join(",");
+    const rs = await d1
+      .prepare(
+        `SELECT id, item_id, media_type, r2_key, sort_order, caption, created_at
+         FROM catalog_media
+         WHERE item_id IN (${ph})
+         ORDER BY item_id ASC, sort_order ASC, id ASC`
+      )
+      .bind(...chunk)
+      .all();
+    for (const row of (rs && rs.results) || []) {
+      const m = rowToMedia(row);
+      if (!m) continue;
+      const k = String(m.item_id);
+      if (!byItem.has(k)) byItem.set(k, []);
+      byItem.get(k).push(m);
+    }
+  }
+  return byItem;
+}
+
+function hydrateCatalogItemsMedia(items, mediaByItem) {
+  for (const item of items) {
+    item.media = mediaByItem.get(String(item.id)) || [];
+    applyFirstMediaCover(item);
+    item.media_counts = {
+      image: item.media.filter((m) => m.media_type === "image").length,
+      video: item.media.filter((m) => m.media_type === "video").length,
+    };
+  }
+  return items;
 }
 
 function applyFirstMediaCover(item) {
@@ -662,15 +711,75 @@ export async function listCatalogItems(d1, opts) {
     : `SELECT * FROM catalog_items WHERE is_active = 1 ORDER BY sort_order ASC, name ASC, id ASC`;
   const rs = await d1.prepare(sql).all();
   const items = ((rs && rs.results) || []).map(rowToItem).filter(Boolean);
-  for (const item of items) {
-    item.media = await listCatalogMedia(d1, item.id);
+  const mediaByItem = await listCatalogMediaForItemIds(
+    d1,
+    items.map((it) => it.id)
+  );
+  return hydrateCatalogItemsMedia(items, mediaByItem);
+}
+
+/** 公开读分页：仅启用条目，LIMIT；媒体批量 */
+export async function listActiveCatalogPage(d1, opts) {
+  const kind =
+    opts && opts.kind != null && String(opts.kind).trim()
+      ? String(opts.kind).trim()
+      : null;
+  const limit = Math.min(20, Math.max(1, Number(opts && opts.limit) || 10));
+  let sql = `SELECT * FROM catalog_items WHERE is_active = 1`;
+  const binds = [];
+  if (kind) {
+    sql += ` AND kind = ?`;
+    binds.push(kind);
+  }
+  sql += ` ORDER BY sort_order ASC, name ASC, id ASC LIMIT ?`;
+  binds.push(limit);
+  const rs = await d1.prepare(sql).bind(...binds).all();
+  const items = ((rs && rs.results) || []).map(rowToItem).filter(Boolean);
+  const mediaByItem = await listCatalogMediaForItemIds(
+    d1,
+    items.map((it) => it.id)
+  );
+  return hydrateCatalogItemsMedia(items, mediaByItem);
+}
+
+/** 按 ids 批量取条目+媒体，保持入参顺序、去重；空数组不发查询 */
+export async function getCatalogItemsByIds(d1, ids) {
+  const ordered = [];
+  const seen = new Set();
+  for (const raw of ids || []) {
+    const id = String(raw || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ordered.push(id);
+  }
+  if (!ordered.length) return [];
+  const byId = new Map();
+  for (let i = 0; i < ordered.length; i += CATALOG_IN_CHUNK) {
+    const chunk = ordered.slice(i, i + CATALOG_IN_CHUNK);
+    const ph = chunk.map(() => "?").join(",");
+    const rs = await d1
+      .prepare(`SELECT * FROM catalog_items WHERE id IN (${ph})`)
+      .bind(...chunk)
+      .all();
+    for (const row of (rs && rs.results) || []) {
+      const item = rowToItem(row);
+      if (item) byId.set(String(item.id), item);
+    }
+  }
+  const mediaByItem = await listCatalogMediaForItemIds(d1, ordered);
+  const out = [];
+  for (const id of ordered) {
+    const item = byId.get(id);
+    if (!item) continue;
+    item.media = mediaByItem.get(id) || [];
     applyFirstMediaCover(item);
     item.media_counts = {
       image: item.media.filter((m) => m.media_type === "image").length,
       video: item.media.filter((m) => m.media_type === "video").length,
     };
+    out.push(item);
   }
-  return items;
+  return out;
 }
 
 export async function getCatalogItem(d1, id) {
