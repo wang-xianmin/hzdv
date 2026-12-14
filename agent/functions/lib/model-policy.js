@@ -1,6 +1,6 @@
 /**
  * 模型时段策略 + 冷却运行态（P1 纯函数；KV 读写薄封装）。
- * planner 固定便宜序列、不参与 B 轮换；chat 营业/非营业优先级 + B 轮换；vision 跳过免费。
+ * 严格时段优先级序（不轮换）；planner 默认钉 minimax；vision 跳过免费。
  */
 
 import { suggestedCooldownMs } from "./model-health.js";
@@ -21,8 +21,17 @@ export const POLICY_MODEL_IDS = {
     "minimax-m3.1-flash",
     "gemini-3-flash-preview",
   ],
-  plannerBusiness: ["deepseek-flash", "qwen3.8-flash", "minimax-m3.1-flash"],
-  plannerOffHours: ["qwen3.8-flash", "deepseek-flash", "minimax-m3.1-flash"],
+  /** planner 默认首选 minimax，再按时段 fallback */
+  plannerBusiness: [
+    "minimax-m3.1-flash",
+    "deepseek-flash",
+    "qwen3.8-flash",
+  ],
+  plannerOffHours: [
+    "minimax-m3.1-flash",
+    "qwen3.8-flash",
+    "deepseek-flash",
+  ],
   free: ["nvidia/nemotron-3-ultra-550b-a55b:free", "gemma-4-26b-a4b-it"],
 };
 
@@ -34,7 +43,7 @@ function shanghaiLocal(nowMs) {
   return new Date(utc + SHANGHAI_OFFSET_MS);
 }
 
-/** 周一至周五 09:00–12:00、14:00–18:00（Asia/Shanghai，闭区间左、右用分钟判定） */
+/** 周一至周五 09:00–12:00、14:00–18:00（Asia/Shanghai） */
 export function isBusinessHours(nowMs) {
   const d = shanghaiLocal(nowMs);
   const wd = d.getDay();
@@ -75,7 +84,6 @@ export function buildCooldownEntry(result, prevEntry, nowMs) {
   };
 }
 
-/** 读一次/请求：batch 可选 */
 export async function readModelRuntimeMap(kv, modelIds) {
   const out = {};
   if (!kv || typeof kv.get !== "function" || !Array.isArray(modelIds)) return out;
@@ -111,21 +119,6 @@ function isFreeModelId(modelId) {
   return POLICY_MODEL_IDS.free.includes(String(modelId || "").trim());
 }
 
-export function rotatePriorityIds(ids, offset) {
-  const list = (ids || []).slice();
-  if (list.length <= 1) return list;
-  const o = ((Number(offset) || 0) % list.length + list.length) % list.length;
-  return list.slice(o).concat(list.slice(0, o));
-}
-
-/** B 轮换：按上海时槽分散首撞（仅 chat/background 付费序） */
-export function businessRotationOffset(nowMs, listLen) {
-  if (listLen <= 1) return 0;
-  const d = shanghaiLocal(nowMs);
-  const slot = d.getDay() * 48 + Math.floor((d.getHours() * 60 + d.getMinutes()) / 30);
-  return slot % listLen;
-}
-
 function priorityIdsForTask(task, business) {
   const t = String(task || "chat");
   if (t === "planner") {
@@ -155,22 +148,7 @@ export function pickModelQueue(opts) {
   const emergencyFallback = opts && opts.emergencyFallback !== false;
 
   const business = isBusinessHours(now);
-  let orderedIds = priorityIdsForTask(task, business);
-
-  if (task === "chat") {
-    orderedIds = rotatePriorityIds(
-      orderedIds,
-      businessRotationOffset(now, orderedIds.length)
-    );
-  }
-  if (task === "background") {
-    const freePart = POLICY_MODEL_IDS.free.slice();
-    const paidPart = rotatePriorityIds(
-      business ? POLICY_MODEL_IDS.chatBusiness : POLICY_MODEL_IDS.chatOffHours,
-      businessRotationOffset(now, 4)
-    );
-    orderedIds = freePart.concat(paidPart);
-  }
+  const orderedIds = priorityIdsForTask(task, business);
 
   const byId = new Map();
   for (const m of models) {
@@ -231,7 +209,6 @@ export function pickModelQueue(opts) {
   };
 }
 
-/** P2 后台日预算 — P1 仅暴露，不执行（Debugger NOT-ENFORCED） */
 export function backgroundBudgetReservedHint() {
   return {
     reservedPercentMin: 3,
