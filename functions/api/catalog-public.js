@@ -9,6 +9,7 @@
  * 若存在人工纠错回灌的黄金答（Vectorize source=qa_gold），优先返回 mode=qa_gold。
  */
 
+import { ensureAllD1Tables } from "../lib/d1-schema.js";
 import { pickD1Binding } from "../lib/cloudflare-bindings.js";
 import {
   catalogItemPublicView,
@@ -45,9 +46,27 @@ const QA_GOLD_SCORE_MIN = 0.72;
 const PUBLIC_SYNONYM_TTL_MS = 60_000;
 let publicSynonymCache = { map: null, at: 0 };
 
-export async function loadPublicSynonymMap(d1) {
+export function isD1SchemaMissing(err) {
+  const msg = String((err && err.message) || err || "").toLowerCase();
+  return msg.includes("no such table");
+}
+
+export function catalogSchemaNotReadyResponse() {
+  return jsonResponse(
+    {
+      success: false,
+      error: "目录数据库未初始化",
+      hint: "请先调用 GET /api/d1-init，或 GET /api/catalog-public?ensure=1 完成建表",
+    },
+    503
+  );
+}
+
+export async function loadPublicSynonymMap(d1, opts) {
+  const bypassCache = !!(opts && opts.bypassCache);
   const now = Date.now();
   if (
+    !bypassCache &&
     publicSynonymCache.map != null &&
     now - publicSynonymCache.at < PUBLIC_SYNONYM_TTL_MS
   ) {
@@ -58,15 +77,18 @@ export async function loadPublicSynonymMap(d1) {
   try {
     map = await readCatalogSynonymMap(d1);
   } catch (e) {
+    if (isD1SchemaMissing(e)) throw e;
     map = builtInCatalogSynonymMap();
   }
-  publicSynonymCache = { map, at: now };
-  return { map, ms: Date.now() - t0, cached: false };
+  if (!bypassCache) {
+    publicSynonymCache = { map, at: now };
+  }
+  return { map, ms: Date.now() - t0, cached: false, bypassed: bypassCache };
 }
 
 function buildPublicDebug(phases, extra) {
   return {
-    ensureMs: 0,
+    ensureMs: phases.ensureMs || 0,
     synonymMs: phases.synonymMs || 0,
     vectorMs: phases.vectorMs || 0,
     keywordMs: phases.keywordMs || 0,
@@ -191,6 +213,16 @@ async function tryQaGold(env, d1, q, phases) {
 
 export async function onRequest(context) {
   const { request, env } = context;
+  try {
+    return await onRequestCatalogPublic(context);
+  } catch (e) {
+    if (isD1SchemaMissing(e)) return catalogSchemaNotReadyResponse();
+    return jsonResponse({ success: false, error: String(e.message || e) }, 500);
+  }
+}
+
+async function onRequestCatalogPublic(context) {
+  const { request, env } = context;
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
@@ -211,7 +243,19 @@ export async function onRequest(context) {
   }
   const url = new URL(request.url);
   const reqStarted = Date.now();
-  const phases = { synonymMs: 0, vectorMs: 0, keywordMs: 0, itemMs: 0 };
+  const phases = {
+    ensureMs: 0,
+    synonymMs: 0,
+    vectorMs: 0,
+    keywordMs: 0,
+    itemMs: 0,
+  };
+  const wantEnsure = url.searchParams.get("ensure") === "1";
+  if (wantEnsure) {
+    const e0 = Date.now();
+    await ensureAllD1Tables(d1);
+    phases.ensureMs = Date.now() - e0;
+  }
   const directScore = parseDirectScore(url);
   const id = String(url.searchParams.get("id") || "").trim();
   const q = String(
@@ -240,7 +284,7 @@ export async function onRequest(context) {
       modeParam === "hybrid");
 
   if (url.searchParams.get("synonyms") === "1") {
-    const syn = await loadPublicSynonymMap(d1);
+    const syn = await loadPublicSynonymMap(d1, { bypassCache: true });
     phases.synonymMs = syn.ms;
     phases.totalMs = Date.now() - reqStarted;
     const body = { success: true, synonyms: syn.map };

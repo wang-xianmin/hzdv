@@ -6,6 +6,8 @@ import {
 import {
   loadPublicSynonymMap,
   _resetPublicSynonymCacheForTests,
+  isD1SchemaMissing,
+  onRequest,
 } from "../../functions/api/catalog-public.js";
 import { runHybridCatalogSearch } from "../../functions/lib/catalog-hybrid.js";
 function createCountingD1() {
@@ -128,6 +130,47 @@ d1.resetCount();
 const syn2 = await loadPublicSynonymMap(d1);
 assert.equal(syn2.cached, true);
 assert.equal(d1.queryCount, 0, "synonym second load cached");
+
+d1.resetCount();
+const synBypass = await loadPublicSynonymMap(d1, { bypassCache: true });
+assert.equal(synBypass.bypassed, true);
+assert.equal(synBypass.cached, false);
+assert(d1.queryCount >= 1, "synonyms bypassCache still hits D1");
+
+assert(isD1SchemaMissing(new Error("no such table: catalog_items")));
+
+const noTableErr = new Error("D1_ERROR: no such table: catalog_items");
+const noTableD1 = {
+  prepare() {
+    return {
+      bind() {
+        return {
+          all: async () => {
+            throw noTableErr;
+          },
+          first: async () => {
+            throw noTableErr;
+          },
+        };
+      },
+    };
+  },
+};
+const res503 = await onRequest({
+  request: new Request("https://example.com/api/catalog-public?browse=1"),
+  env: { DB: noTableD1 },
+});
+assert.equal(res503.status, 503);
+const body503 = await res503.json();
+assert.equal(body503.success, false);
+assert(body503.hint && body503.hint.includes("d1-init"));
+
+_resetPublicSynonymCacheForTests();
+const warmD1 = createCountingD1();
+await loadPublicSynonymMap(warmD1);
+warmD1.resetCount();
+await loadPublicSynonymMap(warmD1, { bypassCache: true });
+assert(warmD1.queryCount >= 1, "warm cache + bypass must re-query");
 
 const hybridD1 = createCountingD1();
 const hitIds = [];
