@@ -21,14 +21,11 @@ import {
 import { loadLlmModels } from "../lib/llm-models-store.js";
 import { effortBody } from "../lib/llm-effort.js";
 import {
-  readTier2Preference,
-  rotateTier2Queue,
-  isQuotaError,
   isModelUnavailable,
-  collectTier2Identities,
   readTier2WithdrawnIds,
   omitWithdrawnTier2FromModels,
 } from "../lib/tier2-preference.js";
+import { applyPlannerModelPolicy } from "../lib/model-policy.js";
 import {
   isPlanRetryUnavailableEnabled,
   isRecoverUseAutoEnabled,
@@ -226,16 +223,9 @@ export async function onRequest(context) {
     );
     return jsonResponse({ success: true, phase: "plan", steps, notes, fallback: true });
   }
-  // 第 2 梯队「当前首选」指针（额度耗尽跳过）：只旋转 tier2 段（裸模型行形状由 lib 兼容）
-  const tier2AdvanceState = { noted: false, enabled: true };
   const tier2Withdrawn = await readTier2WithdrawnIds(kv);
-  let cands = omitWithdrawnTier2FromModels(candsOriginal, tier2Withdrawn);
-  if (collectTier2Identities(cands).length > 1) {
-    const tier2Pref = await readTier2Preference(kv);
-    if (tier2Pref && tier2Pref.modelId) {
-      cands = rotateTier2Queue(cands, tier2Pref.modelId);
-    }
-  }
+  const baseCands = omitWithdrawnTier2FromModels(candsOriginal, tier2Withdrawn);
+  let cands = await applyPlannerModelPolicy(kv, baseCands);
 
   let target = cands[0];
   const apiKey0 = resolveApiKey(env, target.apiKeyEnv);
@@ -315,15 +305,11 @@ export async function onRequest(context) {
     });
     raw = extractAssistantText(result.data) || "";
     if (result.ok && raw.trim()) break;
-    await afterGenerateAttemptSideEffects(
-      env,
-      kv,
-      target,
-      candsOriginal,
-      tier2AdvanceState,
-      result,
-      { notes, uiLang, failedLabel: target.label || target.modelId }
-    );
+    await afterGenerateAttemptSideEffects(env, kv, target, result, {
+      notes,
+      uiLang,
+      failedLabel: target.label || target.modelId,
+    });
     if (
       isPlanRetryUnavailableEnabled(env) &&
       isModelUnavailable(result)

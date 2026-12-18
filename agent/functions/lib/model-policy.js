@@ -4,6 +4,9 @@
  */
 
 import { suggestedCooldownMs } from "./model-health.js";
+import { identOf, tierOf } from "./tier2-preference.js";
+
+const TIER2 = 2;
 
 export const MODEL_RUNTIME_KV_PREFIX = "hzdv:model_runtime_v1:";
 
@@ -216,4 +219,121 @@ export function backgroundBudgetReservedHint() {
     enforced: false,
     note: "NOT-ENFORCED in P1",
   };
+}
+
+/** 在每个 tier2 连续段内按 policy 队列顺序重排（tier1/tier3 不动） */
+export function reorderMixedQueueByPolicy(queue, policyOrderedModels) {
+  if (!Array.isArray(queue) || !queue.length) return queue || [];
+  const rank = new Map();
+  (policyOrderedModels || []).forEach(function (m, i) {
+    if (m && m.modelId) rank.set(String(m.modelId), i);
+  });
+  if (!rank.size) return queue.slice();
+
+  const out = queue.slice();
+  let i = 0;
+  while (i < out.length) {
+    if (tierOf(out[i]) !== TIER2) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < out.length && tierOf(out[j]) === TIER2) j++;
+    const seg = out.slice(i, j);
+    seg.sort(function (a, b) {
+      const ra = rank.has(identOf(a)) ? rank.get(identOf(a)) : 1e6;
+      const rb = rank.has(identOf(b)) ? rank.get(identOf(b)) : 1e6;
+      return ra - rb;
+    });
+    for (let k = 0; k < seg.length; k++) out[i + k] = seg[k];
+    i = j;
+  }
+  return out;
+}
+
+export function pushPolicyPipelineNote(notes, picked, uiLang) {
+  if (!picked || !picked.emergencyFree || !notes) return;
+  notes.push(
+    uiLang === "en"
+      ? "② Policy: emergency free fallback"
+      : "② 策略：紧急免费兜底"
+  );
+}
+
+/**
+ * chat 路径：omit withdrawn 之后按时段策略重排 tier2 段。
+ * preferVision=true 时仍走 policy（vision 跳过免费在 pickModelQueue 内）。
+ */
+export async function applyChatModelPolicy(
+  kv,
+  queue,
+  models,
+  preferVision,
+  notes,
+  uiLang
+) {
+  const enabled = (models || []).filter(function (m) {
+    return m && m.enabled !== false;
+  });
+  const idSet = new Set();
+  const modelIds = [];
+  for (const m of enabled) {
+    const id = String(m.modelId || "").trim();
+    if (id && !idSet.has(id)) {
+      idSet.add(id);
+      modelIds.push(id);
+    }
+  }
+  const runtime = await readModelRuntimeMap(kv, modelIds);
+  const picked = pickModelQueue({
+    models: enabled,
+    task: "chat",
+    now: Date.now(),
+    runtime,
+    preferVision: !!preferVision,
+  });
+  const reordered = reorderMixedQueueByPolicy(queue, picked.queue);
+  pushPolicyPipelineNote(notes, picked, uiLang);
+  return { queue: reordered, picked };
+}
+
+/** 裸模型列表（llm-plan / planner）：按 policy 排序后返回队列 */
+export async function applyPlannerModelPolicy(kv, models) {
+  const enabled = (models || []).filter(function (m) {
+    return m && m.enabled !== false;
+  });
+  const modelIds = enabled.map(function (m) {
+    return String(m.modelId || "").trim();
+  }).filter(Boolean);
+  const runtime = await readModelRuntimeMap(kv, modelIds);
+  const picked = pickModelQueue({
+    models: enabled,
+    task: "planner",
+    now: Date.now(),
+    runtime,
+  });
+  return picked.queue.length ? picked.queue : enabled;
+}
+
+export async function readModelPolicyDiag(kv, models, readWithdrawnFn) {
+  const readFn =
+    readWithdrawnFn ||
+    (await import("./tier2-preference.js")).readTier2WithdrawnIds;
+  const withdrawnIds = Array.from(await readFn(kv));
+  const modelIds = (models || [])
+    .map(function (m) {
+      return m && m.modelId;
+    })
+    .filter(Boolean);
+  const runtime = await readModelRuntimeMap(kv, modelIds);
+  const slim = {};
+  for (const id of Object.keys(runtime)) {
+    const e = runtime[id];
+    slim[id] = {
+      cooldown_until: e.cooldown_until,
+      error_count: e.error_count,
+      last_error: e.last_error,
+    };
+  }
+  return { withdrawnIds, runtime: slim };
 }

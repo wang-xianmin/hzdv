@@ -32,6 +32,7 @@ import {
   callPlanner,
   FALLBACK_INTENT,
 } from "../lib/turn-plan.js";
+import { readModelRuntimeMap } from "../lib/model-policy.js";
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -218,7 +219,15 @@ export async function onRequest(context) {
     if (ccNote) notes.push(ccNote);
 
     const started = Date.now();
-    const picked = pickPlannerModel(env, models);
+    const kvPlanner = pickKvBinding(env);
+    let plannerRuntime = {};
+    if (kvPlanner && models.length) {
+      plannerRuntime = await readModelRuntimeMap(
+        kvPlanner,
+        models.map((m) => m.modelId).filter(Boolean)
+      );
+    }
+    const picked = pickPlannerModel(env, models, plannerRuntime);
     let plannerMs = 0;
 
     if (picked) {

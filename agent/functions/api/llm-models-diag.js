@@ -1,17 +1,13 @@
 /**
- * GET  /api/llm-models-diag  维护诊断（模型密钥/指针）
- * POST /api/llm-models-diag  set-pointer | reset-pointer
+ * GET  /api/llm-models-diag  维护诊断（模型密钥 / policy 运行态）
+ * POST — 已移除 tier2 指针 set/reset
  * Header: X-Maintenance-Secret
  */
 
 import { pickKvBinding } from "../lib/host.js";
 import { loadLlmModels } from "../lib/llm-models-store.js";
-import {
-  isTier2ModelInLibrary,
-  readTier2PointerDiag,
-  resetTier2PointerManual,
-  setTier2PointerManual,
-} from "../lib/tier2-preference.js";
+import { readTier2WithdrawnIds } from "../lib/tier2-preference.js";
+import { readModelPolicyDiag } from "../lib/model-policy.js";
 import {
   isMaintenanceAuthorized,
   readMaintenanceSecret,
@@ -47,8 +43,8 @@ async function loadModelsList(kv, env) {
 }
 
 async function buildDiagPayload(env, kv, models) {
-  const tier2Pointer = await readTier2PointerDiag(kv);
-  const withdrawn = new Set(tier2Pointer.withdrawnIds || []);
+  const modelPolicy = await readModelPolicyDiag(kv, models, readTier2WithdrawnIds);
+  const withdrawn = new Set(modelPolicy.withdrawnIds || []);
   const rows = await Promise.all(
     models.map(function (m) {
       return buildModelDiagRow(env, m, withdrawn);
@@ -60,7 +56,11 @@ async function buildDiagPayload(env, kv, models) {
     count: rows.length,
     models: rows,
     envProbe,
-    tier2Pointer,
+    modelPolicy,
+    tier2Pointer: {
+      deprecated: true,
+      withdrawnIds: modelPolicy.withdrawnIds,
+    },
   };
 }
 
@@ -99,68 +99,17 @@ export async function onRequest(context) {
   if (request.method === "POST") {
     const body = await readJsonBody(request);
     const action = body && String(body.action || "").trim();
-    let models = [];
-    try {
-      models = await loadModelsList(kv, env);
-    } catch (e) {
+    if (action === "set-pointer" || action === "reset-pointer") {
       return jsonResponse(
         {
           success: false,
-          error: "load models failed: " + String((e && e.message) || e),
+          error:
+            "tier2 pointer 已移除；请依赖 model-policy 冷却与 withdrawn 列表",
+          deprecated: true,
         },
-        500
+        410
       );
     }
-
-    if (action === "set-pointer") {
-      const modelId = String((body && body.modelId) || "").trim();
-      if (!modelId) {
-        return jsonResponse(
-          { success: false, error: "缺少 modelId" },
-          400
-        );
-      }
-      if (!isTier2ModelInLibrary(models, modelId)) {
-        return jsonResponse(
-          {
-            success: false,
-            error: "modelId 不在当前第二梯队模型库中：" + modelId,
-          },
-          400
-        );
-      }
-      const wrote = await setTier2PointerManual(kv, modelId);
-      if (!wrote.ok) {
-        return jsonResponse(
-          { success: false, error: wrote.error || "写入失败" },
-          500
-        );
-      }
-      const tier2Pointer = await readTier2PointerDiag(kv);
-      return jsonResponse({
-        success: true,
-        action: "set-pointer",
-        modelId,
-        tier2Pointer,
-      });
-    }
-
-    if (action === "reset-pointer") {
-      const cleared = await resetTier2PointerManual(kv);
-      if (!cleared.ok) {
-        return jsonResponse(
-          { success: false, error: cleared.error || "删除失败" },
-          500
-        );
-      }
-      const tier2Pointer = await readTier2PointerDiag(kv);
-      return jsonResponse({
-        success: true,
-        action: "reset-pointer",
-        tier2Pointer,
-      });
-    }
-
     return jsonResponse(
       { success: false, error: "Unknown action: " + (action || "(empty)") },
       400

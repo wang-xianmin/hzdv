@@ -47,14 +47,12 @@ import { loadLlmModels } from "../lib/llm-models-store.js";
 import { effortBody } from "../lib/llm-effort.js";
 import { resolveGenerateMaxTokens } from "../lib/llm-reasoning-budget.js";
 import {
-  readTier2Preference,
-  rotateTier2Queue,
   isQuotaError,
   isTransientRateLimit,
-  collectTier2Identities,
   readTier2WithdrawnIds,
   omitWithdrawnTier2FromQueue,
 } from "../lib/tier2-preference.js";
+import { applyChatModelPolicy } from "../lib/model-policy.js";
 import {
   failureClassFromResult,
   buildGenerateAttempt,
@@ -84,7 +82,6 @@ import {
 } from "../lib/phased-web-queue.js";
 import {
   pushGenerateSuccessPipelineNote,
-  pushTier2PointerPipelineNote,
   recordCandidateFailureForPipeline,
   recordCandidateSkipForPipeline,
 } from "../lib/generate-candidate-notes.js";
@@ -1249,19 +1246,11 @@ async function handleGenerateAttemptFailure(ctx) {
     );
   }
 
-  await afterGenerateAttemptSideEffects(
-    ctx.env,
-    ctx.kv,
-    target,
-    ctx.queueOriginal,
-    ctx.tier2AdvanceState,
-    result,
-    {
-      notes: ctx.notes,
-      uiLang: ctx.uiLang,
-      failedLabel: target && (target.label || target.modelId),
-    }
-  );
+  await afterGenerateAttemptSideEffects(ctx.env, ctx.kv, target, result, {
+    notes: ctx.notes,
+    uiLang: ctx.uiLang,
+    failedLabel: target && (target.label || target.modelId),
+  });
 
   if (ctx.pinnedT1Fail) {
     ctx.notes.push(
@@ -1874,8 +1863,6 @@ async function streamAutoGenerate(env, ctx) {
         notes,
         env,
         kv: ctx.kv,
-        queueOriginal: ctx.queueOriginal || queue,
-        tier2AdvanceState: ctx.tier2AdvanceState,
         skippedModelIds,
         bizSkipState,
         systemSettings: ctx.systemSettings || {},
@@ -2209,8 +2196,6 @@ export async function handleLlmChat(env, body, reqOpts) {
         );
         return streamAutoGenerate(env, {
           queue: manualQueue,
-          queueOriginal: manualQueue,
-          tier2AdvanceState: { noted: false, enabled: true },
           message,
           replyLang,
           ocr,
@@ -2286,7 +2271,6 @@ export async function handleLlmChat(env, body, reqOpts) {
       );
       const mSkipped = new Set();
       const manualBizSkip = { lastSigByModel: new Map() };
-      const manualTier2Advance = { noted: false, enabled: true };
       manualAttempts = [];
       let lastManualFail = null;
       let manualCandidateIdx = 0;
@@ -2333,8 +2317,6 @@ export async function handleLlmChat(env, body, reqOpts) {
           notes,
           env,
           kv,
-          queueOriginal: manualQueue.map((x) => x.target),
-          tier2AdvanceState: manualTier2Advance,
           skippedModelIds: mSkipped,
           bizSkipState: manualBizSkip,
           systemSettings,
@@ -2807,25 +2789,17 @@ export async function handleLlmChat(env, body, reqOpts) {
   if (pinnedT1) {
     queue = prependPinnedT1(queue, pinnedT1, "pin→t1");
   }
-  // 第 2 梯队「当前首选」指针（额度耗尽跳过）：
-  //   - 只在组装后的队列上旋转 tier2 连续段（tier1 / tier3 / pinnedT1 一律不动）
-  //   - preferVision=true 忽略指针（图片场景；vision 件在 tier2 尾部，混排会破坏 vision 优先）
-  //   - 指针读放在组装之后按需进行：队列里没有可旋转的 tier2 段就不读 KV
-  //   - tier2AdvanceState 请求级 ⇒ 每请求 ≤1 put（quota/unavail 共用）
-  const queueOriginal = queue;
-  const tier2AdvanceState = { noted: false, enabled: !preferVision };
   const tier2Withdrawn = await readTier2WithdrawnIds(kv);
   queue = omitWithdrawnTier2FromQueue(queue, tier2Withdrawn);
-  if (!preferVision && collectTier2Identities(queue).length > 1) {
-    const tier2Pref = await readTier2Preference(kv);
-    if (tier2Pref && tier2Pref.modelId) {
-      const queueBeforePref = queue;
-      queue = rotateTier2Queue(queue, tier2Pref.modelId);
-      if (queue !== queueBeforePref) {
-        pushTier2PointerPipelineNote(notes, tier2Pref, models, uiLang);
-      }
-    }
-  }
+  const policyApplied = await applyChatModelPolicy(
+    kv,
+    queue,
+    models,
+    preferVision,
+    notes,
+    uiLang
+  );
+  queue = policyApplied.queue;
   if (!queue.length) {
     notes.push(
       uiLang === "en"
@@ -3014,8 +2988,6 @@ export async function handleLlmChat(env, body, reqOpts) {
     return streamAutoGenerate(env, {
       queue: queue.slice(0, maxAttempts),
       body,
-      queueOriginal,
-      tier2AdvanceState,
       kv,
       message,
       replyLang,
@@ -3197,8 +3169,6 @@ export async function handleLlmChat(env, body, reqOpts) {
       notes,
       env,
       kv,
-      queueOriginal,
-      tier2AdvanceState,
       skippedModelIds,
       bizSkipState,
       systemSettings,

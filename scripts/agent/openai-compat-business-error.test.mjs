@@ -41,7 +41,7 @@ const ROOT = process.env.HZDV_TEST_ROOT
 
 const P_COMPAT = path.resolve(ROOT, "agent/functions/lib/openai-compat.js");
 const P_ASSIST = path.resolve(ROOT, "agent/public/ai-assist.js");
-const P_TIER2 = path.resolve(ROOT, "agent/functions/lib/tier2-preference.js");
+const P_HEALTH = path.resolve(ROOT, "agent/functions/lib/model-health.js");
 
 const SRC_COMPAT = fs.readFileSync(P_COMPAT, "utf8");
 const SRC_ASSIST = fs.readFileSync(P_ASSIST, "utf8");
@@ -439,9 +439,9 @@ console.log("  ✅ T27");
 
 /* ============================ T28 额度指针语义（tier2-preference.js 真身判定） */
 
-console.log("T28 额度指针语义三态（抽取 tier2-preference.js 真身 isQuotaError）");
+console.log("T28 额度语义三态（抽取 model-health.js 真身 isQuotaError）");
 {
-  const { isQuotaError } = await import(pathToFileURL(P_TIER2).href);
+  const { isQuotaError } = await import(pathToFileURL(P_HEALTH).href);
 
   /* ① 额度类 200 + {error} ⇒ 补丁后 isQuotaError 为 true（指针会拨动） */
   const quotaRes = await chatWith(200, { error: { message: "insufficient_quota" } });

@@ -7,6 +7,7 @@ import {
   extractAssistantText,
   resolveApiKey,
 } from "./openai-compat.js";
+import { pickModelQueue } from "./model-policy.js";
 import {
   normalizeClientContext,
   clientContextPromptLine,
@@ -151,7 +152,7 @@ export function planRouteTier(plan, floors) {
   return t;
 }
 
-export function pickPlannerModel(env, models) {
+export function pickPlannerModel(env, models, runtime) {
   const enabled = (models || []).filter((m) => m && m.enabled !== false);
   const usable = (m) => {
     if (!m || m.tier == null) return false;
@@ -159,14 +160,14 @@ export function pickPlannerModel(env, models) {
     if (String(m.baseUrl).includes("{WorkspaceId}")) return false;
     return !!resolveApiKey(env, m.apiKeyEnv);
   };
-  const sortTier2 = (a, b) => {
-    const af = /flash/i.test(String(a.modelId || "")) ? 0 : 1;
-    const bf = /flash/i.test(String(b.modelId || "")) ? 0 : 1;
-    if (af !== bf) return af - bf;
-    return (a.order || 0) - (b.order || 0);
-  };
-  const t2 = enabled.filter((m) => m.tier === 2 && usable(m)).sort(sortTier2);
-  if (t2[0]) return t2[0];
+  const candidates = enabled.filter((m) => m.tier === 2 && usable(m));
+  const picked = pickModelQueue({
+    models: candidates,
+    task: "planner",
+    now: Date.now(),
+    runtime: runtime || {},
+  });
+  if (picked.queue[0]) return picked.queue[0];
   const t1 = enabled
     .filter((m) => m.tier === 1 && usable(m))
     .sort((a, b) => (a.order || 0) - (b.order || 0));

@@ -144,3 +144,28 @@ export function suggestedCooldownMs(result, nowMs) {
   if (hay.includes("timeout") || hay.includes("超时")) return TIMEOUT_COOLDOWN_MS;
   return TRANSIENT_COOLDOWN_MS;
 }
+
+const UNAVAILABLE_404_MARKERS = [
+  "model not found",
+  "does not exist",
+  "invalid model",
+  "no endpoints",
+  "model_not_found",
+];
+
+export function isModelUnavailable(result) {
+  if (!result || typeof result !== "object") return false;
+  const status = Number(result.status);
+  if (status === 429) return false;
+  if (!Number.isFinite(status) || status === 0) return false;
+  if (status === 401 || status === 403) return false;
+  if (status === 200) return false;
+  if (status !== 404) return false;
+
+  const hay = collectHaystack(result).toLowerCase();
+  if (!hay) return true;
+  for (const marker of UNAVAILABLE_404_MARKERS) {
+    if (hay.indexOf(marker) >= 0) return true;
+  }
+  return true;
+}

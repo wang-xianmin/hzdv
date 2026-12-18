@@ -9,10 +9,16 @@ import {
   isQuotaError,
   isTransientRateLimit,
   isModelUnavailable,
-  advanceTier2Preference,
-  formatTier2AdvanceNote,
+} from "./model-health.js";
+import {
   formatThrottledNote,
+  noteTier2ModelWithdrawn,
+  tierOf,
 } from "./tier2-preference.js";
+import {
+  markModelCooldown,
+  readModelRuntimeMap,
+} from "./model-policy.js";
 
 export const REASONING_ONLY_ERROR_ZH =
   "模型仅返回思考内容（未输出可见正文，如 particle-ai/particle-1）";
@@ -328,51 +334,65 @@ export function warnUpstream(kind, status, modelId, bodySnippet, phone) {
   }
 }
 
+export function formatCooldownNote(uiLang, failedLabel, untilMs) {
+  const name = failedLabel || "?";
+  const mins = Math.max(1, Math.ceil((Number(untilMs) - Date.now()) / 60000));
+  return uiLang === "en"
+    ? "Model cooldown: " + name + " (~" + mins + " min)"
+    : "模型冷却：" + name + "（约 " + mins + " 分钟）";
+}
+
 /**
- * quota / unavailable 统一推进 tier2 指针（每请求 ≤1 put；reason 区分 quota: / unavail:）。
+ * quota / unavailable / 瞬时限流：写入 runtime 冷却；404 tier2 另记 withdrawn。
  */
 export async function afterGenerateAttemptSideEffects(
   env,
   kv,
   target,
-  queueOriginal,
-  tier2AdvanceState,
   result,
   noteOpts
 ) {
   if (!result || typeof result !== "object") return null;
+  const row = target && target.target ? target.target : target;
+  const modelId = row && row.modelId ? String(row.modelId).trim() : "";
+  const label =
+    noteOpts && noteOpts.failedLabel
+      ? noteOpts.failedLabel
+      : row && (row.label || row.modelId);
+
+  if (env && String(env.MODEL_POLICY_COOLDOWN_OFF || "") === "1") {
+    return { wrote: false };
+  }
+
   if (isTransientRateLimit(result)) {
     if (noteOpts && noteOpts.notes) {
-      noteOpts.notes.push(
-        formatThrottledNote(
-          noteOpts.uiLang,
-          noteOpts.failedLabel || (target && (target.label || target.modelId))
-        )
-      );
+      noteOpts.notes.push(formatThrottledNote(noteOpts.uiLang, label));
     }
     return { wrote: false, transient: true };
   }
+
   let kind = null;
   if (isQuotaError(result)) kind = "quota";
   else if (isModelUnavailable(result)) kind = "unavail";
-  if (!kind) return null;
-  const adv = await advanceTier2Preference(
-    env,
-    kv,
-    target,
-    queueOriginal,
-    tier2AdvanceState,
-    kind
-  );
-  if (adv && adv.wrote && noteOpts && noteOpts.notes) {
-    const line = formatTier2AdvanceNote(
-      adv,
-      noteOpts.uiLang,
-      noteOpts.failedLabel || (target && (target.label || target.modelId))
-    );
-    if (line) noteOpts.notes.push(line);
+  if (!kind || !modelId || !kv) return null;
+
+  if (
+    kind === "unavail" &&
+    row &&
+    tierOf(row) === 2 &&
+    !(env && String(env.TIER2_UNAVAIL_PREF_OFF || "") === "1")
+  ) {
+    await noteTier2ModelWithdrawn(kv, modelId);
   }
-  return adv;
+
+  const runtime = await readModelRuntimeMap(kv, [modelId]);
+  const entry = await markModelCooldown(kv, modelId, result, runtime[modelId]);
+  if (entry && noteOpts && noteOpts.notes) {
+    noteOpts.notes.push(
+      formatCooldownNote(noteOpts.uiLang, label, entry.cooldown_until)
+    );
+  }
+  return { wrote: !!entry, kind, cooldown_until: entry && entry.cooldown_until };
 }
 
 export function reasoningOnlyUserError(uiLang) {

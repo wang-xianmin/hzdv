@@ -7,7 +7,7 @@ import {
   isModelUnavailable,
   isQuotaError,
   isTransientRateLimit,
-} from "./tier2-preference.js";
+} from "./model-health.js";
 
 function candidateFailDigestState(attempts) {
   if (!attempts || typeof attempts !== "object") return null;
@@ -163,18 +163,6 @@ export function resolveModelLabel(models, modelId, fallback) {
     }
   }
   return mid.slice(0, 40);
-}
-
-export function pushTier2PointerPipelineNote(notes, tier2Pref, models, uiLang) {
-  if (!tier2Pref || !tier2Pref.modelId) return null;
-  const label = resolveModelLabel(models, tier2Pref.modelId, tier2Pref.modelId);
-  const reason = String(tier2Pref.reason || "").slice(0, 40);
-  const line =
-    uiLang === "en"
-      ? "② Tier2 pointer → " + label + (reason ? " (" + reason + ")" : "")
-      : "② 第二梯队指针 → " + label + (reason ? "（" + reason + "）" : "");
-  (notes || []).push(line);
-  return line;
 }
 
 export function recordCandidateSkipForPipeline(

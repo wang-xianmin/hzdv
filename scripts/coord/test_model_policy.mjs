@@ -9,6 +9,7 @@ import {
   POLICY_MODEL_IDS,
   buildCooldownEntry,
   backgroundBudgetReservedHint,
+  reorderMixedQueueByPolicy,
 } from "../../agent/functions/lib/model-policy.js";
 
 function shanghaiTime(y, mo, d, h, mi) {
@@ -87,5 +88,18 @@ const cd = buildCooldownEntry({ status: 429, error: "rate limited" }, null, biz)
 assert(cd.cooldown_until > biz);
 
 assert.equal(backgroundBudgetReservedHint().enforced, false);
+
+const mixQueue = [
+  { target: { tier: 1, modelId: "t1" }, via: "t1" },
+  { target: { tier: 2, modelId: "qwen3.8-flash" }, via: "t2" },
+  { target: { tier: 2, modelId: "deepseek-flash" }, via: "t2" },
+  { target: { tier: 3, modelId: "t3" }, via: "t3" },
+];
+const chatPick = pickModelQueue({ models, task: "chat", now: biz });
+const reordered = reorderMixedQueueByPolicy(mixQueue, chatPick.queue);
+assert.equal(reordered[0].target.modelId, "t1");
+assert.equal(reordered[1].target.modelId, "deepseek-flash");
+assert.equal(reordered[2].target.modelId, "qwen3.8-flash");
+assert.equal(reordered[3].target.modelId, "t3");
 
 console.log("test_model_policy.mjs OK");

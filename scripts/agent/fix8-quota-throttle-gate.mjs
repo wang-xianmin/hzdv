@@ -2,8 +2,8 @@ import {
   isTransientRateLimit,
   isQuotaError,
   hasQuotaHardMarker,
-} from "./tier2-preference.js";
-import { afterGenerateAttemptSideEffects } from "./llm-failure.js";
+} from "../../agent/functions/lib/model-health.js";
+import { afterGenerateAttemptSideEffects } from "../../agent/functions/lib/llm-failure.js";
 
 const transient = { status: 429, error: "rate limit exceeded" };
 if (!isTransientRateLimit(transient)) {
@@ -51,8 +51,6 @@ await afterGenerateAttemptSideEffects(
   {},
   kv,
   { modelId: "m-free", tier: 2 },
-  [{ modelId: "m-free", tier: 2 }],
-  { noted: false, enabled: true },
   transient,
   { notes, uiLang: "zh", failedLabel: "free" }
 );

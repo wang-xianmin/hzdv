@@ -25,7 +25,7 @@ const P_CHAT = path.resolve(ROOT, "agent/functions/api/llm-chat.js");
 const P_PLAN = path.resolve(ROOT, "agent/functions/api/llm-plan.js");
 const P_ASSIST = path.resolve(ROOT, "agent/public/ai-assist.js");
 const P_HTML = path.resolve(ROOT, "index.html");
-const P_TIER2 = path.resolve(ROOT, "agent/functions/lib/tier2-preference.js");
+const P_HEALTH = path.resolve(ROOT, "agent/functions/lib/model-health.js");
 
 const SRC_CHAT = fs.readFileSync(P_CHAT, "utf8");
 const SRC_PLAN = fs.readFileSync(P_PLAN, "utf8");
@@ -166,7 +166,7 @@ console.log("T14 硬超时合成路径带 upstreamError（运行时，源码抽�
   assert.equal(res.data, null, "T14: data 仍是 null");
   assert.equal(res.reply, "", "T14: reply 仍是空串");
 
-  const { isQuotaError } = await import(pathToFileURL(P_TIER2).href);
+  const { isQuotaError } = await import(pathToFileURL(P_HEALTH).href);
   assert.equal(
     isQuotaError(res),
     false,
