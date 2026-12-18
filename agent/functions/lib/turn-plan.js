@@ -183,6 +183,66 @@ export function plannerEnabled(body) {
   return !!(p && en);
 }
 
+export const PLANNER_ROLLOUT_DEFAULT_PERCENT = 5;
+
+function parseRolloutPercent(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(100, Math.max(0, Math.trunc(n)));
+}
+
+/** env.PLANNER_CANARY_PERCENT > settings.plannerRolloutPercent > default 5; env 非法 → 0 */
+export function resolvePlannerRolloutPercent(env, systemSettings) {
+  const e = env || {};
+  const ss = systemSettings || {};
+  if (
+    e.PLANNER_CANARY_PERCENT != null &&
+    String(e.PLANNER_CANARY_PERCENT).trim() !== ""
+  ) {
+    const p = parseRolloutPercent(e.PLANNER_CANARY_PERCENT);
+    return p === null ? 0 : p;
+  }
+  const fromSettings = parseRolloutPercent(ss.plannerRolloutPercent);
+  if (fromSettings !== null) return fromSettings;
+  return PLANNER_ROLLOUT_DEFAULT_PERCENT;
+}
+
+/** FNV-1a 32-bit → 0..9999 */
+export function plannerCanaryBucket(key) {
+  const s = String(key ?? "");
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) % 10000;
+}
+
+export function plannerCanarySelected({
+  env,
+  body,
+  phone,
+  message,
+  systemSettings,
+} = {}) {
+  const p =
+    body &&
+    (body.planner === 1 || body.planner === true || body.planner === "1");
+  if (!p) return false;
+  const percent = resolvePlannerRolloutPercent(env, systemSettings);
+  if (percent <= 0) return false;
+  if (percent >= 100) return true;
+  const key =
+    String(phone || "") +
+    "|" +
+    String(body.message_id || body.conversation_id || "") +
+    "|" +
+    String(message || "");
+  return plannerCanaryBucket(key) < percent * 100;
+}
+
+
 export async function callPlanner(env, model, prompt, timeoutMs) {
   const apiKey = resolveApiKey(env, model.apiKeyEnv);
   const result = await chatCompletions({

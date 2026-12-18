@@ -51,6 +51,8 @@ const DEFAULT_SETTINGS = {
   agentChatRecordEnabled: 1,
   /** Auto tier2 规划器：1开 / 0关 */
   plannerEnabled: 0,
+  /** P2 小流量比例 0–100，仅 plannerEnabled=0 时由服务端 canary 生效 */
+  plannerRolloutPercent: 5,
   /** Auto 目录直出阈值 0–1 */
   catalogDirectScore: 0.55,
 };
@@ -173,6 +175,12 @@ function sanitizeIncoming(incoming) {
       base.asrMicMode
     ),
     plannerEnabled: clampInt(incoming.plannerEnabled, 0, 1, base.plannerEnabled),
+    plannerRolloutPercent: clampInt(
+      incoming.plannerRolloutPercent,
+      0,
+      100,
+      base.plannerRolloutPercent
+    ),
     catalogDirectScore: clampFloat(
       incoming.catalogDirectScore,
       0,

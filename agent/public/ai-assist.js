@@ -4030,7 +4030,8 @@
                 lang: reqBody.lang,
                 ocr: reqBody.ocr,
                 systemSettings: reqBody.systemSettings,
-                planner: plannerEnabledSettings() ? 1 : 0,
+                // P2：小流量由服务端 rollout / plannerEnabled 决定
+                planner: 1,
               },
               clientContextFields()
             )).then(function (intentPack) {
@@ -4046,11 +4047,7 @@
                 return null;
               }
 
-              if (
-                plannerEnabledSettings() &&
-                ij.plan &&
-                ij.fallback !== true
-              ) {
+              if (ij.plan && ij.fallback !== true) {
                 return runPlannerAutoFlow(
                   ij,
                   reqBody,

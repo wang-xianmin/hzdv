@@ -15,4 +15,10 @@ assert(
   ) < 1e-9
 );
 
+assert(sanitizeIncoming({ plannerRolloutPercent: 5 }).plannerRolloutPercent === 5);
+assert(sanitizeIncoming({ plannerRolloutPercent: -1 }).plannerRolloutPercent === 0);
+assert(sanitizeIncoming({ plannerRolloutPercent: 150 }).plannerRolloutPercent === 100);
+assert(sanitizeIncoming({ plannerEnabled: 0 }).plannerEnabled === 0);
+assert(sanitizeIncoming({ plannerEnabled: 2 }).plannerEnabled === 1);
+
 console.log("test_system_settings_keys.mjs OK");

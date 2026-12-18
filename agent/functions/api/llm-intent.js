@@ -29,6 +29,7 @@ import {
   mapPlanToIntent,
   pickPlannerModel,
   plannerEnabled,
+  plannerCanarySelected,
   callPlanner,
   FALLBACK_INTENT,
 } from "../lib/turn-plan.js";
@@ -205,7 +206,15 @@ export async function onRequest(context) {
   const routeMode = routeDecision.mode;
   const clientContext = normalizeClientContext(body);
 
-  const usePlanner = plannerEnabled(body);
+  const usePlanner =
+    plannerEnabled(body) ||
+    plannerCanarySelected({
+      env,
+      body,
+      phone: body.phone,
+      message,
+      systemSettings,
+    });
 
   let models = [];
   if (usePlanner || routeMode === "cf") {
