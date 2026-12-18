@@ -259,6 +259,82 @@ assert.ok(streamBytes <= MAX_BYTES + STREAM_CHUNK);
 assert.ok(streamBytes < hugeBuf.length);
 assert.ok(!/ZZZZZZ/.test(streamRes.text));
 
+const jsonSmall = JSON.stringify({
+  data: [
+    {
+      id: "particle-1",
+      name: "Particle 1",
+      pricing: { free: true, context: "1M tokens", details: "x".repeat(120) },
+    },
+  ],
+});
+const smallJsonFetch = async (url, init) => {
+  if (String(url).includes("dns-query")) return dohOk(url);
+  if (init && init.redirect === "manual") {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k === "content-type" ? "application/json" : null) },
+      arrayBuffer: async () => new TextEncoder().encode(jsonSmall).buffer,
+    };
+  }
+  return { ok: false };
+};
+const smallJsonRes = await fetchOfficialPage(
+  "https://api.example.com/v1/models",
+  "example.com",
+  { fetchImpl: smallJsonFetch }
+);
+assert.equal(smallJsonRes.ok, true);
+assert.ok(smallJsonRes.text.includes("particle-1"));
+
+const jsonTruncBody = new TextEncoder().encode(
+  '{"data":[{"id":"model-a"},' + '"pad":"' + "y".repeat(400 * 1024)
+);
+let jsonCancelled = false;
+let jsonCancelCount = 0;
+let jsonStreamBytes = 0;
+const jsonTruncFetch = async (url, init) => {
+  if (String(url).includes("dns-query")) return dohOk(url);
+  if (init && init.redirect === "manual") {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k === "content-type" ? "application/json" : null) },
+      body: {
+        getReader() {
+          let off = 0;
+          return {
+            async read() {
+              if (jsonCancelled) return { done: true, value: undefined };
+              if (off >= jsonTruncBody.length) return { done: true, value: undefined };
+              const end = Math.min(off + 48 * 1024, jsonTruncBody.length);
+              const value = jsonTruncBody.slice(off, end);
+              off = end;
+              jsonStreamBytes = off;
+              return { done: false, value };
+            },
+            async cancel() {
+              jsonCancelCount += 1;
+              jsonCancelled = true;
+            },
+          };
+        },
+      },
+    };
+  }
+  return { ok: false };
+};
+const jsonTruncRes = await fetchOfficialPage(
+  "https://api.example.com/v1/models",
+  "example.com",
+  { fetchImpl: jsonTruncFetch }
+);
+assert.equal(jsonTruncRes.ok, false);
+assert.equal(jsonTruncRes.error, "json_truncated");
+assert.equal(jsonCancelCount, 1);
+assert.ok(jsonStreamBytes <= MAX_BYTES + 48 * 1024);
+
 const shellFetch = async (url, init) => {
   if (String(url).includes("dns-query")) return dohOk(url);
   if (init && init.redirect === "manual") {

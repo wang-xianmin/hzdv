@@ -128,6 +128,8 @@ const planSrc = fs.readFileSync(
 assert.ok(!planSrc.includes("plannerEnabled"));
 assert.ok(planSrc.includes("PLANNER_RETRY_MIN_MS"));
 assert.ok(planSrc.includes("max_tokens: 480"));
+assert.ok(/docs|FAQ|limits/i.test(planSrc));
+assert.ok(planSrc.includes("超大 JSON") || planSrc.toLowerCase().includes("bulk json"));
 
 let chatCalls = 0;
 const goodLine = JSON.stringify(basePlan);

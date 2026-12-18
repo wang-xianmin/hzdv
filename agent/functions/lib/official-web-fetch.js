@@ -183,8 +183,16 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         raw = trimIncompleteHtml(raw);
       }
       let text = "";
-      if (/json/i.test(ct)) text = summarizeJsonText(raw);
-      else text = stripHtmlToText(raw);
+      if (/json/i.test(ct)) {
+        if (truncated) {
+          try {
+            JSON.parse(raw);
+          } catch (e) {
+            return { ok: false, error: "json_truncated", url: current.url };
+          }
+        }
+        text = summarizeJsonText(raw);
+      } else text = stripHtmlToText(raw);
       if (isJsShellText(text)) return { ok: false, error: "js_shell", url: current.url };
       return {
         ok: true,

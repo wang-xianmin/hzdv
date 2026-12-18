@@ -194,8 +194,8 @@ function plannerSystemPrompt(uiLang) {
       : "只输出一行纯 JSON，不要 Markdown 代码块、不要解释、不要换行。";
   const extra =
     uiLang === "en"
-      ? " Leave official_domain/urls empty if unsure. queries are on-site search terms only — no site: or external domains. Known public JSON/API URLs may go in official_urls."
-      : " official_domain/urls 不确定则留空；queries 为官网站内检索词，禁止 site: 或外站域名；已知官方 JSON/API URL 可放 official_urls。";
+      ? " Prefer official_urls as specific docs/FAQ/product pages, not site home. Avoid putting huge bulk JSON/model-list APIs first—only small/targeted public JSON when clearly needed. For quota/rate-limit/pricing questions, include docs limits FAQ style terms in queries. Leave official_domain/urls empty if unsure. queries are on-site search terms only — no site: or external domains."
+      : " official_urls 优先具体文档/FAQ/产品页，勿把全量模型列表等超大 JSON API 放在首位，仅确需且端点较小时再放公开 JSON/API。额度/限流/价格类问题 queries 请加官方 docs limits FAQ 等检索词。official_domain/urls 不确定则留空；queries 为官网站内检索词，禁止 site: 或外站域名。";
   if (uiLang === "en") {
     return (
       "You are a web research planner. " +
