@@ -219,7 +219,8 @@ export function reindexRefineOrders(rules) {
   return sortRefineRules(rules).map((r, i) => ({ ...r, order: i }));
 }
 
-export async function loadWebsearchRefineRules(kv) {
+export async function loadWebsearchRefineRules(kv, options) {
+  const readOnly = !!(options && options.readOnly);
   if (!kv || typeof kv.get !== "function") {
     return { rules: defaultWebsearchRefineSeed(), seeded: true, updatedAt: 0 };
   }
@@ -231,18 +232,20 @@ export async function loadWebsearchRefineRules(kv) {
   }
   if (!raw || !Array.isArray(raw.rules) || !raw.rules.length) {
     const rules = defaultWebsearchRefineSeed();
-    try {
-      await kv.put(
-        WEBSEARCH_REFINE_KV_KEY,
-        JSON.stringify({ rules, updatedAt: Date.now() })
-      );
-    } catch (e2) {}
-    return { rules, seeded: true, updatedAt: Date.now() };
+    if (!readOnly) {
+      try {
+        await kv.put(
+          WEBSEARCH_REFINE_KV_KEY,
+          JSON.stringify({ rules, updatedAt: Date.now() })
+        );
+      } catch (e2) {}
+    }
+    return { rules, seeded: !readOnly, updatedAt: Date.now() };
   }
   const rules = ensureDefaultSiteRefineRules(
     reindexRefineOrders(raw.rules.map((r, i) => normalizeRefineRule(r, i)))
   );
-  if (rules.length !== raw.rules.length) {
+  if (!readOnly && rules.length !== raw.rules.length) {
     try {
       await kv.put(
         WEBSEARCH_REFINE_KV_KEY,

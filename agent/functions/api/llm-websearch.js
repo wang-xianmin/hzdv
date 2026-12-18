@@ -1,9 +1,6 @@
 /**
  * POST /api/llm-websearch
- * 仅 Tavily 搜网（短请求），供 Auto 在意图之后、生成之前单独调用。
- *
- * Body: { phone, message, lang?, intent?, systemSettings?, forceWeb? }
- * Returns: { success, webCtx, webSearch, notes, skipped? }
+ * Tavily + tier2 官网直查（official/general）
  */
 
 import {
@@ -12,17 +9,26 @@ import {
   pickKvBinding,
 } from "../lib/host.js";
 import { detectTextLang, normalizeUiLang } from "../lib/tier1.js";
-import {
-  formatWebContext,
-  heuristicNeedsWeb,
-  searchTavily,
-  tavilyConfigured,
-} from "../lib/tavily.js";
+import { heuristicNeedsWeb, searchTavily, tavilyConfigured } from "../lib/tavily.js";
 import { loadWebsearchRefineRules } from "../lib/websearch-refine-store.js";
 import {
   normalizeClientContext,
   clientContextNote,
 } from "../lib/client-context.js";
+import {
+  isOfficialWebPlannerEnabled,
+  runWebResearchPlanner,
+} from "../lib/web-research-plan.js";
+import {
+  WebsearchBudget,
+  runOfficialWebPath,
+  runGeneralTavily,
+  buildWebCtxFromParts,
+} from "../lib/official-web-run.js";
+import { WEB_CTX_HARD_CAP } from "../lib/official-web-ctx.js";
+import { clientCountryFromRequest } from "../lib/route-mode.js";
+
+const WEBSEARCH_TOTAL_MS = 28000;
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -40,6 +46,76 @@ function clampInt(v, min, max, fallback) {
   if (n < min) return min;
   if (n > max) return max;
   return n;
+}
+
+function appendTavilyNotes(pack, uiLang, searchDepth, notes) {
+  if (!pack || !pack.ok) return;
+  if (pack.source === "hn") {
+    notes.push(
+      uiLang === "en"
+        ? "② HN API: " + pack.results.length + " stories (" + pack.latencyMs + "ms)"
+        : "② HN 官方 API：" + pack.results.length + " 条（" + pack.latencyMs + "ms）"
+    );
+  } else if (pack.source === "economist") {
+    notes.push(
+      uiLang === "en"
+        ? "② Economist RSS: " + pack.results.length + " items"
+        : "② 经济学人 RSS：" + pack.results.length + " 条"
+    );
+  } else if (pack.source === "bloomberg") {
+    notes.push(
+      uiLang === "en"
+        ? "② Bloomberg RSS: " + pack.results.length + " items"
+        : "② 彭博 RSS：" + pack.results.length + " 条"
+    );
+  } else {
+    notes.push(
+      uiLang === "en"
+        ? "② Tavily: " + pack.results.length + " sources · " + searchDepth
+        : "② Tavily：" + pack.results.length + " 条 · " + searchDepth
+    );
+  }
+}
+
+async function executeGeneralOnly(env, message, ctx) {
+  const pack = await runGeneralTavily(env, message, ctx);
+  if (!pack.ok) {
+    ctx.notes.push(
+      ctx.uiLang === "en"
+        ? "② Tavily failed: " + (pack.error || "error")
+        : "② Tavily 失败：" + (pack.error || "错误")
+    );
+    return {
+      success: true,
+      skipped: "search_failed",
+      webCtx: "",
+      webSearch: { query: pack.query, count: 0, latencyMs: pack.latencyMs, error: pack.error },
+      webPlan: null,
+      official: null,
+      latencyMs: pack.latencyMs,
+    };
+  }
+  appendTavilyNotes(pack, ctx.uiLang, ctx.searchDepth, ctx.notes);
+  const webCtx = buildWebCtxFromParts(null, pack, ctx.replyLang, ctx.uiLang);
+  return {
+    success: true,
+    webCtx,
+    webSearch: {
+      query: pack.query,
+      count: pack.results.length,
+      latencyMs: pack.latencyMs,
+      source: pack.source || "tavily",
+    },
+    webPack: {
+      query: pack.query,
+      source: pack.source || "tavily",
+      results: (pack.results || []).map((r) => ({
+        title: String((r && r.title) || "").slice(0, 300),
+        url: String((r && r.url) || "").slice(0, 500),
+      })),
+    },
+    latencyMs: pack.latencyMs,
+  };
 }
 
 export async function onRequest(context) {
@@ -111,161 +187,149 @@ export async function onRequest(context) {
   const maxResults = clampInt(ss.tavilyMaxResults, 1, 10, 5);
   const depthFlag = ss.tavilySearchDepth;
   const searchDepth =
-    depthFlag === 1 || depthFlag === "1" || depthFlag === true
-      ? "advanced"
-      : "basic";
+    depthFlag === 1 || depthFlag === "1" || depthFlag === true ? "advanced" : "basic";
+
+  const budget = new WebsearchBudget(WEBSEARCH_TOTAL_MS);
+  let refineRules = null;
+  try {
+    const kv = pickKvBinding(env);
+    if (kv) {
+      const loaded = await loadWebsearchRefineRules(kv, { readOnly: true });
+      refineRules = loaded.rules || null;
+    }
+  } catch (eRules) {
+    refineRules = null;
+  }
+
+  const runCtx = {
+    uiLang,
+    replyLang,
+    notes,
+    budget,
+    maxResults: Math.min(maxResults, 5),
+    searchDepth,
+    refineRules,
+    clientContextLine: ccNote || "",
+    systemSettings: ss,
+    country: clientCountryFromRequest(request),
+  };
 
   try {
-    let refineRules = null;
-    try {
-      const kv = pickKvBinding(env);
-      if (kv) {
-        const loaded = await loadWebsearchRefineRules(kv);
-        refineRules = loaded.rules || null;
-      }
-    } catch (eRules) {
-      refineRules = null;
-    }
+    let webPlan = null;
+    let officialMeta = null;
+    let plan = { strategy: "general" };
 
-    const pack = await searchTavily(env, message, {
-      maxResults: Math.min(maxResults, 5),
-      searchDepth,
-      timeoutMs: 10000,
-      rules: refineRules,
-    });
-    if (!pack.ok) {
-      notes.push(
-        uiLang === "en"
-          ? "② Tavily failed: " + (pack.error || "error") + " (" + pack.latencyMs + "ms)"
-          : "② Tavily 失败：" + (pack.error || "错误") + "（" + pack.latencyMs + "ms）"
-      );
-      return jsonResponse({
-        success: true,
-        phase: "websearch",
-        skipped: "search_failed",
-        webCtx: "",
-        webSearch: {
-          query: pack.query,
-          count: 0,
-          latencyMs: pack.latencyMs,
-          error: pack.error || null,
-        },
-        notes,
+    if (isOfficialWebPlannerEnabled(env) && budget.canSpend(9000)) {
+      const planned = await runWebResearchPlanner(env, {
+        message,
+        uiLang,
+        systemSettings: ss,
+        country: runCtx.country,
+        clientContextLine: ccNote || "",
       });
+      if (planned.ok && planned.plan) {
+        plan = planned.plan;
+        webPlan = planned.plan;
+        if (planned.plan.reason) {
+          notes.push(
+            (uiLang === "en" ? "② Web plan: " : "② 联网规划：") + planned.plan.reason
+          );
+        }
+        notes.push(
+          uiLang === "en"
+            ? "② Web plan strategy=" + plan.strategy + (planned.model ? " · " + planned.model : "")
+            : "② 联网规划 → " +
+              (plan.strategy === "official" ? "官网直查" : "全站检索") +
+              (planned.model ? " · " + planned.model : "")
+        );
+      } else {
+        notes.push(
+          uiLang === "en"
+            ? "② Web planner fallback → general Tavily"
+            : "② 联网规划失败 → 回落 Tavily 全站"
+        );
+      }
     }
 
-    const webCtx = formatWebContext(pack, replyLang);
-    if (pack.refine && pack.refine.refined) {
+    if (plan.strategy === "official" && budget.canSpend(5000)) {
+      const off = await runOfficialWebPath(env, plan, runCtx);
+      officialMeta = off.official;
+      if (off.ok && off.partialSections) {
+        let generalPack = null;
+        if (budget.canSpend(6000)) {
+          generalPack = await runGeneralTavily(env, message, runCtx);
+        }
+        const webCtx = buildWebCtxFromParts(
+          {
+            directSection: off.partialSections.directSection,
+            searchSection: off.partialSections.searchSection,
+          },
+          generalPack && generalPack.ok ? generalPack : null,
+          replyLang,
+          uiLang
+        );
+        if (generalPack && generalPack.ok) {
+          appendTavilyNotes(generalPack, uiLang, searchDepth, notes);
+        }
+        notes.push(
+          uiLang === "en"
+            ? "Step 2/3 web search done → next: generate"
+            : "② 搜网完成 → 下一步：生成回答"
+        );
+        return jsonResponse({
+          success: true,
+          phase: "websearch",
+          webCtx,
+          webPlan,
+          official: officialMeta,
+          webSearch: generalPack && generalPack.ok
+            ? {
+                query: generalPack.query,
+                count: generalPack.results.length,
+                latencyMs: generalPack.latencyMs,
+                source: generalPack.source || "tavily",
+              }
+            : { query: message, count: 0, latencyMs: 0, source: "official" },
+          notes,
+          latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
+        });
+      }
       notes.push(
-        uiLang === "en"
-          ? "② Query refined → \"" +
-            pack.query +
-            "\"" +
-            (pack.refine.hint ? " (" + pack.refine.hint + ")" : "")
-          : "② 检索式改写 → 「" +
-            pack.query +
-            "」" +
-            (pack.refine.hint ? "（" + pack.refine.hint + "）" : "")
+        uiLang === "en" ? "② Official path empty → general Tavily" : "② 官网路径无材料 → 回落 Tavily"
       );
+      if (officialMeta) officialMeta.fallback = true;
     }
-    if (pack.source === "hn") {
-      notes.push(
-        uiLang === "en"
-          ? "② HN API: " +
-            pack.results.length +
-            " stories (" +
-            pack.latencyMs +
-            "ms)"
-          : "② HN 官方 API：" +
-            pack.results.length +
-            " 条（" +
-            pack.latencyMs +
-            "ms）"
-      );
-    } else if (pack.source === "economist") {
-      notes.push(
-        uiLang === "en"
-          ? "② Economist RSS: " +
-            pack.results.length +
-            " items (" +
-            pack.latencyMs +
-            "ms)"
-          : "② 经济学人 RSS：" +
-            pack.results.length +
-            " 条（" +
-            pack.latencyMs +
-            "ms）"
-      );
-    } else if (pack.source === "bloomberg") {
-      notes.push(
-        uiLang === "en"
-          ? "② Bloomberg RSS: " +
-            pack.results.length +
-            " items (" +
-            pack.latencyMs +
-            "ms)"
-          : "② 彭博 RSS：" +
-            pack.results.length +
-            " 条（" +
-            pack.latencyMs +
-            "ms）"
-      );
-    } else {
-      notes.push(
-        uiLang === "en"
-          ? "② Tavily: " +
-            pack.results.length +
-            " sources · " +
-            searchDepth +
-            " (" +
-            pack.latencyMs +
-            "ms)"
-          : "② Tavily：" +
-            pack.results.length +
-            " 条 · " +
-            searchDepth +
-            "（" +
-            pack.latencyMs +
-            "ms）"
-      );
-    }
+
+    const general = await executeGeneralOnly(env, message, runCtx);
     notes.push(
       uiLang === "en"
         ? "Step 2/3 web search done → next: generate"
         : "② 搜网完成 → 下一步：生成回答"
     );
-
+    const webCtx = general.webCtx || "";
     return jsonResponse({
       success: true,
       phase: "websearch",
-      webCtx,
-      webPack: {
-        query: pack.query,
-        source: pack.source || "tavily",
-        results: (pack.results || []).map((r) => ({
-          title: String((r && r.title) || "").slice(0, 300),
-          url: String((r && r.url) || "").slice(0, 500),
-        })),
-      },
-      webSearch: {
-        query: pack.query,
-        count: pack.results.length,
-        latencyMs: pack.latencyMs,
-        source: pack.source || "tavily",
-      },
+      skipped: general.skipped,
+      webCtx: webCtx.length > WEB_CTX_HARD_CAP ? webCtx.slice(0, WEB_CTX_HARD_CAP) : webCtx,
+      webPlan,
+      official: officialMeta,
+      webPack: general.webPack,
+      webSearch: general.webSearch,
       notes,
-      latencyMs: pack.latencyMs,
+      latencyMs: general.latencyMs,
     });
   } catch (e) {
     console.error("llm-websearch:", e);
-    return jsonResponse(
-      {
-        success: false,
-        phase: "websearch",
-        error: String((e && e.message) || e || "websearch failed"),
-        notes,
-      },
-      500
-    );
+    notes.push(uiLang === "en" ? "② Websearch error → retry skipped" : "② 联网异常，已安全跳过");
+    return jsonResponse({
+      success: true,
+      phase: "websearch",
+      skipped: "error",
+      webCtx: "",
+      webSearch: null,
+      notes,
+      error: String((e && e.message) || e),
+    });
   }
 }

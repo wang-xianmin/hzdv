@@ -1,0 +1,144 @@
+import {
+  hostMatchesOfficialDomain,
+  normalizeHostname,
+  parseHttpUrl,
+  validatePublicHostname,
+} from "./official-web-guard.js";
+
+const MAX_BYTES = 300 * 1024;
+const ALLOWED_CT =
+  /^(text\/html|application\/json|text\/plain|application\/xml|text\/xml|application\/xhtml\+xml)/i;
+
+export function stripHtmlToText(html) {
+  let s = String(html || "");
+  s = s.replace(/<script[\s\S]*?<\/script>/gi, " ");
+  s = s.replace(/<style[\s\S]*?<\/style>/gi, " ");
+  const titleM = s.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleM ? titleM[1].replace(/<[^>]+>/g, " ").trim() : "";
+  s = s.replace(/<[^>]+>/g, " ");
+  s = s
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+  const body = s.slice(0, 12000);
+  const out = (title ? "Title: " + title + "\n" : "") + body;
+  return out.trim();
+}
+
+export function summarizeJsonText(raw) {
+  const t = String(raw || "").trim();
+  if (!t) return "";
+  try {
+    const j = JSON.parse(t);
+    return JSON.stringify(j, null, 0).slice(0, 12000);
+  } catch (e) {
+    return t.slice(0, 12000);
+  }
+}
+
+export function isJsShellText(text) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  if (s.length < 100) return true;
+  if (/enable javascript|requires javascript|document\.cookie/i.test(s) && s.length < 800)
+    return true;
+  return false;
+}
+
+/**
+ * redirect manual，最多 maxRedirects 跳；每跳 DoH + https 子域校验。
+ */
+export async function fetchOfficialPage(startUrl, officialDomain, opts) {
+  const domain = normalizeHostname(officialDomain);
+  const maxRedirects = (opts && opts.maxRedirects) != null ? opts.maxRedirects : 2;
+  const timeoutMs = (opts && opts.timeoutMs) || 7000;
+  const fetchFn = (opts && opts.fetchImpl) || fetch;
+  let current = parseHttpUrl(startUrl, domain);
+  if (!current) return { ok: false, error: "bad_url" };
+
+  const doh = await validatePublicHostname(current.host, { fetchImpl: fetchFn, timeoutMs: 3000 });
+  if (!doh.ok) return { ok: false, error: "doh_" + (doh.error || "fail") };
+
+  let redirects = 0;
+  while (true) {
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const res = await fetchFn(current.url, {
+        method: "GET",
+        redirect: "manual",
+        headers: {
+          Accept:
+            "text/html,application/json,text/plain,application/xhtml+xml;q=0.9,*/*;q=0.5",
+          "User-Agent": "hzdv-official-fetch/1.0",
+        },
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      const status = res.status;
+      if (status >= 300 && status < 400) {
+        const loc = res.headers.get("Location") || res.headers.get("location");
+        if (!loc || redirects >= maxRedirects) {
+          return { ok: false, error: "redirect_limit" };
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(loc, current.url).href;
+        } catch (e) {
+          return { ok: false, error: "bad_redirect" };
+        }
+        current = parseHttpUrl(nextUrl, domain);
+        if (!current) return { ok: false, error: "redirect_host" };
+        const d2 = await validatePublicHostname(current.host, {
+          fetchImpl: fetchFn,
+          timeoutMs: 3000,
+        });
+        if (!d2.ok) return { ok: false, error: "redirect_doh" };
+        redirects += 1;
+        continue;
+      }
+      if (!res.ok) return { ok: false, error: "http_" + status };
+      const ct = String(res.headers.get("content-type") || "").split(";")[0].trim();
+      if (!ALLOWED_CT.test(ct)) return { ok: false, error: "content_type" };
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength > MAX_BYTES) return { ok: false, error: "too_large" };
+      const raw = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+      let text = "";
+      if (/json/i.test(ct)) text = summarizeJsonText(raw);
+      else text = stripHtmlToText(raw);
+      if (isJsShellText(text)) return { ok: false, error: "js_shell", url: current.url };
+      return {
+        ok: true,
+        url: current.url,
+        fetchedAt: Date.now(),
+        text: text.slice(0, 3000),
+        contentType: ct,
+      };
+    } catch (e) {
+      if (e && e.name === "AbortError") return { ok: false, error: "timeout" };
+      return { ok: false, error: String((e && e.message) || e) };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+}
+
+export function pickFirstOfficialUrl(planUrls, searchResults, officialDomain) {
+  const domain = normalizeHostname(officialDomain);
+  const list = Array.isArray(planUrls) ? planUrls : [];
+  for (const u of list) {
+    if (parseHttpUrl(u, domain)) return String(u).trim();
+  }
+  const results = Array.isArray(searchResults) ? searchResults : [];
+  for (const r of results) {
+    const u = r && r.url;
+    if (parseHttpUrl(u, domain)) return String(u).trim();
+  }
+  return null;
+}
+
+export function extractPublicHttpsHost(url) {
+  const parsed = parseHttpUrl(url, null);
+  return parsed ? parsed.host : "";
+}
