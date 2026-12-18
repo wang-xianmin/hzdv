@@ -125,9 +125,10 @@ export function ttlToUtcMidnight(nowMs) {
 
 const TRANSIENT_COOLDOWN_MS = 15 * 60 * 1000;
 const TIMEOUT_COOLDOWN_MS = 10 * 60 * 1000;
+const UNAVAILABLE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 /**
- * 建议冷却毫秒数：瞬时限流 10–15min；硬额度至 UTC 日切；超时 10min。
+ * 建议冷却毫秒数：404 unavailable 24h；瞬时限流 15min；硬额度至 UTC 日切；超时 10min。
  */
 export function suggestedCooldownMs(result, nowMs) {
   const now = Number(nowMs) || Date.now();
@@ -138,6 +139,7 @@ export function suggestedCooldownMs(result, nowMs) {
     return ttlToUtcMidnight(now) * 1000;
   }
   if (isTransientRateLimit(result)) return TRANSIENT_COOLDOWN_MS;
+  if (isModelUnavailable(result)) return UNAVAILABLE_COOLDOWN_MS;
   const status = Number(result && result.status);
   if (status === 408 || status === 504) return TIMEOUT_COOLDOWN_MS;
   const hay = collectHaystack(result || {}).toLowerCase();
