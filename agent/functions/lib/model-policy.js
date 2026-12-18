@@ -278,15 +278,12 @@ export function filterQueueByCooldown(queue, runtime, nowMs) {
   });
 }
 
-/** emergency 时把 policy 选中的免费模型真正追加进 chat 队列 */
+/** 仅当过滤+重排后整队为空且 policy 触发 emergency 时，追加免费模型 */
 export function appendEmergencyFreeToQueue(queue, picked) {
-  if (!picked || !picked.emergencyFree) return queue || [];
   const q = (queue || []).slice();
+  if (q.length > 0) return q;
+  if (!picked || !picked.emergencyFree) return q;
   const seen = new Set();
-  for (const item of q) {
-    const id = identOf(item);
-    if (id) seen.add(id);
-  }
   for (const m of picked.queue || []) {
     const id = String(m.modelId || "").trim();
     if (!id || seen.has(id)) continue;
@@ -332,8 +329,11 @@ export async function applyChatModelPolicy(
   });
   let q = filterQueueByCooldown(queue, runtime, now);
   q = reorderMixedQueueByPolicy(q, picked.queue);
+  const lenBeforeEmergency = q.length;
   q = appendEmergencyFreeToQueue(q, picked);
-  pushPolicyPipelineNote(notes, picked, uiLang);
+  if (q.length > lenBeforeEmergency && picked.emergencyFree) {
+    pushPolicyPipelineNote(notes, picked, uiLang);
+  }
   return { queue: q, picked };
 }
 

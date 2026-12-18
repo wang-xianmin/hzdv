@@ -168,10 +168,7 @@ export function pickPlannerModel(env, models, runtime) {
     runtime: runtime || {},
   });
   if (picked.queue[0]) return picked.queue[0];
-  const t1 = enabled
-    .filter((m) => m.tier === 1 && usable(m))
-    .sort((a, b) => (a.order || 0) - (b.order || 0));
-  return t1[0] || null;
+  return null;
 }
 
 export function plannerEnabled(body) {

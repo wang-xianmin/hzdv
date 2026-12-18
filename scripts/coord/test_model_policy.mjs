@@ -15,10 +15,9 @@ import {
   applyPlannerModelPolicy,
 } from "../../agent/functions/lib/model-policy.js";
 import { identOf } from "../../agent/functions/lib/tier2-preference.js";
-import {
-  TIER2_PREF_KV_KEY,
-  readTier2WithdrawnIds,
-} from "../../agent/functions/lib/tier2-preference.js";
+import { readTier2WithdrawnIds } from "../../agent/functions/lib/tier2-preference.js";
+
+const LEGACY_PREF_KV = "hzdv:llm_tier2_pref_v1";
 
 function shanghaiTime(y, mo, d, h, mi) {
   return Date.UTC(y, mo - 1, d, h - 8, mi, 0);
@@ -141,6 +140,13 @@ assert.equal(appended.length, 1);
 assert.equal(identOf(appended[0]), POLICY_MODEL_IDS.free[1]);
 assert.equal(appended[0].via, "auto→emergency_free");
 
+const tier1Only = [
+  { target: { tier: 1, modelId: "gemma-4-26b-a4b-it", enabled: true }, via: "t1" },
+];
+const noAppend = appendEmergencyFreeToQueue(tier1Only, allPaidCooled);
+assert.equal(noAppend.length, 1);
+assert.equal(noAppend[0].via, "t1");
+
 const planEmpty = await applyPlannerModelPolicy(
   { async get() { return null; } },
   []
@@ -164,7 +170,7 @@ assert.equal(planAllCold.length, 0);
 
 const legacyKv = {
   store: {
-    [TIER2_PREF_KV_KEY]: JSON.stringify({
+    [LEGACY_PREF_KV]: JSON.stringify({
       modelId: "old-pointer",
       withdrawnIds: ["m-legacy"],
     }),
@@ -181,6 +187,23 @@ const legacyKv = {
 };
 const withdrawn = await readTier2WithdrawnIds(legacyKv);
 assert.ok(withdrawn.has("m-legacy"));
-assert.equal(legacyKv.store[TIER2_PREF_KV_KEY], undefined);
+assert.equal(legacyKv.store[LEGACY_PREF_KV], undefined);
+
+const purgeOnlyKv = {
+  store: {
+    [LEGACY_PREF_KV]: JSON.stringify({ modelId: "x", withdrawnIds: [] }),
+  },
+  async get(k) {
+    return this.store[k] || null;
+  },
+  async put(k, v) {
+    this.store[k] = v;
+  },
+  async delete(k) {
+    delete this.store[k];
+  },
+};
+await readTier2WithdrawnIds(purgeOnlyKv);
+assert.equal(purgeOnlyKv.store[LEGACY_PREF_KV], undefined);
 
 console.log("test_model_policy.mjs OK");

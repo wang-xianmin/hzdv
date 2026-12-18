@@ -79,9 +79,7 @@ const models = [
   { id: "1a", tier: 1, modelId: "small", enabled: true, baseUrl: "https://x", apiKeyEnv: "K", order: 1 },
 ];
 assert(pickPlannerModel(env, models).modelId === "minimax-m3.1-flash");
-assert(
-  pickPlannerModel(env, models.filter((x) => x.tier !== 2)).modelId === "small"
-);
+assert(pickPlannerModel(env, models.filter((x) => x.tier !== 2)) === null);
 assert(pickPlannerModel(env, [{ tier: 2, modelId: "x", enabled: true, baseUrl: "u", apiKeyEnv: "MISSING" }]) === null);
 
 assert(!plannerEnabled({ planner: 1 }));

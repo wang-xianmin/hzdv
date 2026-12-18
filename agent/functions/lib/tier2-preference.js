@@ -2,8 +2,8 @@
  * 第二梯队撤档（withdrawn）与队列工具；额度/不可用判别见 model-health.js。
  */
 
-/** 旧键：仅用于读取 legacy withdrawnIds */
-export const TIER2_PREF_KV_KEY = "hzdv:llm_tier2_pref_v1";
+/** 已废弃指针键（仅迁移/删除，不再读写 modelId 指针） */
+const LEGACY_TIER2_PREF_KV_KEY = "hzdv:llm_tier2_pref_v1";
 
 export const TIER2_WITHDRAWN_KV_KEY = "hzdv:llm_tier2_withdrawn_v1";
 
@@ -65,7 +65,7 @@ function trimWithdrawnIds(ids, addId) {
 export async function purgeLegacyTier2PrefKv(kv) {
   if (!kv || typeof kv.delete !== "function") return false;
   try {
-    await kv.delete(TIER2_PREF_KV_KEY);
+    await kv.delete(LEGACY_TIER2_PREF_KV_KEY);
     return true;
   } catch (e) {
     return false;
@@ -82,17 +82,17 @@ async function readWithdrawnIdsArray(kv) {
       const obj = JSON.parse(String(rawNew));
       fromNew = normalizeWithdrawnIds(obj && obj.withdrawnIds);
     }
-    const rawLegacy = await kv.get(TIER2_PREF_KV_KEY);
+    const rawLegacy = await kv.get(LEGACY_TIER2_PREF_KV_KEY);
     if (rawLegacy) {
       const legacy = JSON.parse(String(rawLegacy));
       const legacyIds = normalizeWithdrawnIds(legacy && legacy.withdrawnIds);
       if (legacyIds.length) {
         const merged = normalizeWithdrawnIds(fromNew.concat(legacyIds));
-        await writeWithdrawnIds(kv, merged);
+        await writeWithdrawnIds(kv, merged, { skipPurge: true });
         fromNew = merged;
       }
-      await purgeLegacyTier2PrefKv(kv);
     }
+    await purgeLegacyTier2PrefKv(kv);
     return fromNew;
   } catch (e) {
     /* fail-open */
@@ -100,12 +100,15 @@ async function readWithdrawnIdsArray(kv) {
   return empty;
 }
 
-async function writeWithdrawnIds(kv, withdrawnIds) {
+async function writeWithdrawnIds(kv, withdrawnIds, opts) {
   if (!kv || typeof kv.put !== "function") return false;
   const payload = { withdrawnIds: normalizeWithdrawnIds(withdrawnIds), ts: Date.now() };
   await kv.put(TIER2_WITHDRAWN_KV_KEY, JSON.stringify(payload), {
     expirationTtl: TIER2_WITHDRAWN_TTL_SEC,
   });
+  if (!opts || !opts.skipPurge) {
+    await purgeLegacyTier2PrefKv(kv);
+  }
   return true;
 }
 
