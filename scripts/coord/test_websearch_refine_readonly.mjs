@@ -18,7 +18,7 @@ const kv = {
   },
 };
 
-const loaded = await loadWebsearchRefineRules(kv, { readOnly: true });
+const loaded = await loadWebsearchRefineRules(kv);
 assert.ok(Array.isArray(loaded.rules) && loaded.rules.length > 0);
 assert.equal(puts, 0);
 assert.equal(dels, 0);

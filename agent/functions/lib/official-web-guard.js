@@ -9,6 +9,7 @@ export function normalizeHostname(host) {
     .trim()
     .toLowerCase();
   if (!h) return "";
+  if (h.includes("%")) h = h.split("%")[0];
   if (h.startsWith("[")) {
     const end = h.indexOf("]");
     if (end > 0) h = h.slice(1, end);
@@ -67,22 +68,32 @@ export function isPrivateIpv4(ip) {
 }
 
 export function isPrivateIpv6(ip) {
-  const s = String(ip || "").trim().toLowerCase();
+  let s = String(ip || "").trim().toLowerCase();
   if (!s) return false;
+  if (s.includes("%")) s = s.split("%")[0];
   if (s === "::1" || s === "::") return true;
   if (s.startsWith("fc") || s.startsWith("fd")) return true;
-  if (s.startsWith("fe8") || s.startsWith("fe9") || s.startsWith("fea") || s.startsWith("feb"))
-    return true;
-  if (s.startsWith("::ffff:")) {
-    const v4 = s.slice(7);
-    return isPrivateIpv4(v4);
-  }
+  if (/^fe[89ab]/.test(s)) return true;
+  if (s.startsWith("::ffff:")) return true;
   return false;
+}
+
+function expandDnsAnswers(json) {
+  const out = [];
+  const answers = Array.isArray(json && json.Answer) ? json.Answer : [];
+  for (const ans of answers) {
+    out.push(ans);
+    if (ans && ans.type === 5 && ans.data) {
+      out.push({ type: 1, data: "__cname__", cname: String(ans.data).toLowerCase() });
+    }
+  }
+  return out;
 }
 
 function answerLooksPrivate(ans) {
   const data = String((ans && ans.data) || "").trim();
   if (!data) return true;
+  if (ans.type === 5) return false;
   if (ans.type === 1 || ans.type === 28) {
     if (data.includes(":")) return isPrivateIpv6(data);
     return isPrivateIpv4(data);
@@ -90,55 +101,76 @@ function answerLooksPrivate(ans) {
   return false;
 }
 
+async function dohQueryType(name, qtype, fetchFn, signal) {
+  const res = await fetchFn(
+    DOH_URL + "?name=" + encodeURIComponent(name) + "&type=" + qtype,
+    {
+      headers: { Accept: "application/dns-json" },
+      signal,
+    }
+  );
+  if (!res.ok) return { ok: false, error: "doh_http_" + res.status };
+  const json = await res.json();
+  const answers = expandDnsAnswers(json);
+  if (!answers.length) return { ok: false, error: "doh_empty" };
+  for (const ans of answers) {
+    if (answerLooksPrivate(ans)) return { ok: false, error: "private_dns" };
+  }
+  return { ok: true };
+}
+
 export async function resolveHostViaDoh(host, opts) {
   const name = normalizeHostname(host);
   if (!name) return { ok: false, error: "bad_host" };
   const timeoutMs = (opts && opts.timeoutMs) || 2500;
   const fetchFn = (opts && opts.fetchImpl) || fetch;
+  const deadline =
+    opts && opts.deadlineMs != null ? Number(opts.deadlineMs) : Date.now() + timeoutMs;
+
+  function remaining() {
+    return Math.max(0, deadline - Date.now());
+  }
+
   const types = [1, 28];
   for (const qtype of types) {
-    const ctrl =
-      typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    const rem = remaining();
+    if (rem < 200) return { ok: false, error: "doh_timeout" };
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), rem) : null;
     try {
-      const res = await fetchFn(
-        DOH_URL + "?name=" + encodeURIComponent(name) + "&type=" + qtype,
-        {
-          headers: { Accept: "application/dns-json" },
-          signal: ctrl ? ctrl.signal : undefined,
-        }
-      );
-      if (!res.ok) continue;
-      const json = await res.json();
-      const answers = Array.isArray(json.Answer) ? json.Answer : [];
-      if (!answers.length) continue;
-      for (const ans of answers) {
-        if (answerLooksPrivate(ans)) {
-          return { ok: false, error: "private_dns" };
-        }
-      }
-      return { ok: true };
+      const r = await dohQueryType(name, qtype, fetchFn, ctrl ? ctrl.signal : undefined);
+      if (!r.ok) return r;
     } catch (e) {
       if (e && e.name === "AbortError") return { ok: false, error: "doh_timeout" };
+      return { ok: false, error: "doh_fail" };
     } finally {
       if (timer) clearTimeout(timer);
     }
   }
-  return { ok: false, error: "doh_nxdomain" };
+  return { ok: true };
 }
 
 export async function validatePublicHostname(host, opts) {
   const h = normalizeHostname(host);
   if (!h || h === "localhost") return { ok: false, error: "localhost" };
   if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return { ok: false, error: "ip_literal" };
-  if (h.endsWith(".local") || h.endsWith(".internal")) return { ok: false, error: "local_suffix" };
-  if (/metadata|169\.254|\.arpa$/i.test(h)) return { ok: false, error: "metadata" };
+  if (h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".arpa"))
+    return { ok: false, error: "local_suffix" };
+  if (/metadata|169\.254/i.test(h)) return { ok: false, error: "metadata" };
+  const parts = h.split(".");
+  if (parts.length < 2) return { ok: false, error: "single_label" };
   return resolveHostViaDoh(h, opts);
 }
 
 export function normalizeOfficialDomain(raw) {
-  let d = normalizeHostname(String(raw || "").replace(/^https?:\/\//i, "").split("/")[0]);
+  let d = normalizeHostname(
+    String(raw || "")
+      .replace(/^https?:\/\//i, "")
+      .split("/")[0]
+  );
   if (!d || d.includes("/")) return "";
+  if (d === "localhost" || /^\d+\.\d+\.\d+\.\d+$/.test(d)) return "";
+  if (d.endsWith(".local") || d.endsWith(".internal") || d.endsWith(".arpa")) return "";
   if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(d))
     return "";
   return d.slice(0, 120);

@@ -25,10 +25,14 @@ import {
   runGeneralTavily,
   buildWebCtxFromParts,
 } from "../lib/official-web-run.js";
-import { WEB_CTX_HARD_CAP } from "../lib/official-web-ctx.js";
+import {
+  WEB_CTX_HARD_CAP,
+  clampWebCtx,
+  buildOfficialWebPack,
+} from "../lib/official-web-ctx.js";
 import { clientCountryFromRequest } from "../lib/route-mode.js";
 
-const WEBSEARCH_TOTAL_MS = 28000;
+export const WEBSEARCH_TOTAL_MS = 28000;
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -96,7 +100,9 @@ async function executeGeneralOnly(env, message, ctx) {
     };
   }
   appendTavilyNotes(pack, ctx.uiLang, ctx.searchDepth, ctx.notes);
-  const webCtx = buildWebCtxFromParts(null, pack, ctx.replyLang, ctx.uiLang);
+  const webCtx = clampWebCtx(
+    buildWebCtxFromParts(null, pack, ctx.replyLang, ctx.uiLang)
+  );
   return {
     success: true,
     webCtx,
@@ -194,7 +200,7 @@ export async function onRequest(context) {
   try {
     const kv = pickKvBinding(env);
     if (kv) {
-      const loaded = await loadWebsearchRefineRules(kv, { readOnly: true });
+      const loaded = await loadWebsearchRefineRules(kv);
       refineRules = loaded.rules || null;
     }
   } catch (eRules) {
@@ -252,25 +258,31 @@ export async function onRequest(context) {
     }
 
     if (plan.strategy === "official" && budget.canSpend(5000)) {
-      const off = await runOfficialWebPath(env, plan, runCtx);
+      let off;
+      try {
+        off = await runOfficialWebPath(env, plan, runCtx);
+      } catch (eOff) {
+        off = { ok: false, official: { strategy: "official", fallback: true } };
+        notes.push(
+          uiLang === "en"
+            ? "② Official path error → general Tavily"
+            : "② 官网路径异常 → 回落 Tavily"
+        );
+      }
       officialMeta = off.official;
       if (off.ok && off.partialSections) {
-        let generalPack = null;
-        if (budget.canSpend(6000)) {
-          generalPack = await runGeneralTavily(env, message, runCtx);
-        }
-        const webCtx = buildWebCtxFromParts(
-          {
-            directSection: off.partialSections.directSection,
-            searchSection: off.partialSections.searchSection,
-          },
-          generalPack && generalPack.ok ? generalPack : null,
-          replyLang,
-          uiLang
+        const webCtx = clampWebCtx(
+          buildWebCtxFromParts(
+            {
+              directSection: off.partialSections.directSection,
+              searchSection: off.partialSections.searchSection,
+            },
+            null,
+            replyLang,
+            uiLang
+          )
         );
-        if (generalPack && generalPack.ok) {
-          appendTavilyNotes(generalPack, uiLang, searchDepth, notes);
-        }
+        const webPack = buildOfficialWebPack(off.direct, off.officialSearchPacks);
         notes.push(
           uiLang === "en"
             ? "Step 2/3 web search done → next: generate"
@@ -282,14 +294,13 @@ export async function onRequest(context) {
           webCtx,
           webPlan,
           official: officialMeta,
-          webSearch: generalPack && generalPack.ok
-            ? {
-                query: generalPack.query,
-                count: generalPack.results.length,
-                latencyMs: generalPack.latencyMs,
-                source: generalPack.source || "tavily",
-              }
-            : { query: message, count: 0, latencyMs: 0, source: "official" },
+          webPack,
+          webSearch: {
+            query: message,
+            count: webPack.results.length,
+            latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
+            source: "official",
+          },
           notes,
           latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
         });
@@ -306,12 +317,12 @@ export async function onRequest(context) {
         ? "Step 2/3 web search done → next: generate"
         : "② 搜网完成 → 下一步：生成回答"
     );
-    const webCtx = general.webCtx || "";
+    const webCtx = clampWebCtx(general.webCtx || "");
     return jsonResponse({
       success: true,
       phase: "websearch",
       skipped: general.skipped,
-      webCtx: webCtx.length > WEB_CTX_HARD_CAP ? webCtx.slice(0, WEB_CTX_HARD_CAP) : webCtx,
+      webCtx,
       webPlan,
       official: officialMeta,
       webPack: general.webPack,
@@ -321,7 +332,32 @@ export async function onRequest(context) {
     });
   } catch (e) {
     console.error("llm-websearch:", e);
-    notes.push(uiLang === "en" ? "② Websearch error → retry skipped" : "② 联网异常，已安全跳过");
+    notes.push(
+      uiLang === "en"
+        ? "② Websearch error → fallback general Tavily"
+        : "② 联网异常 → 尝试回落 Tavily"
+    );
+  try {
+    if (budget.canSpend(3000)) {
+      const general = await executeGeneralOnly(env, message, runCtx);
+      notes.push(
+        uiLang === "en"
+          ? "Step 2/3 web search done → next: generate"
+          : "② 搜网完成 → 下一步：生成回答"
+      );
+      return jsonResponse({
+        success: true,
+        phase: "websearch",
+        skipped: general.skipped || "recovered",
+        webCtx: clampWebCtx(general.webCtx || ""),
+        webPack: general.webPack,
+        webSearch: general.webSearch,
+        notes,
+        latencyMs: general.latencyMs,
+        error: String((e && e.message) || e),
+      });
+    }
+  } catch (e2) {}
     return jsonResponse({
       success: true,
       phase: "websearch",

@@ -49,5 +49,42 @@ export function assembleWebCtxHardCap(sections, cap) {
   if (!parts.length) return "";
   let text = parts.join("\n\n");
   if (text.length <= limit) return text;
-  return text.slice(0, limit) + "\n…";
+  if (limit <= 1) return text.slice(0, limit);
+  return text.slice(0, limit - 1) + "…";
+}
+
+export function clampWebCtx(text, cap) {
+  const limit = cap != null ? cap : WEB_CTX_HARD_CAP;
+  const s = String(text || "");
+  if (s.length <= limit) return s;
+  if (limit <= 1) return s.slice(0, limit);
+  return s.slice(0, limit - 1) + "…";
+}
+
+export function buildOfficialWebPack(direct, searchPacks) {
+  const results = [];
+  if (direct && direct.ok && direct.url) {
+    results.push({
+      title: (direct.text || "").slice(0, 120) || "official-direct",
+      url: direct.url,
+    });
+  }
+  const packs = Array.isArray(searchPacks) ? searchPacks : [];
+  for (const p of packs) {
+    if (!p || !p.results) continue;
+    for (const r of p.results) {
+      if (!r || !r.url) continue;
+      results.push({
+        title: String(r.title || "").slice(0, 300),
+        url: String(r.url || "").slice(0, 500),
+      });
+      if (results.length >= 8) break;
+    }
+    if (results.length >= 8) break;
+  }
+  return {
+    query: "official",
+    source: "official",
+    results,
+  };
 }

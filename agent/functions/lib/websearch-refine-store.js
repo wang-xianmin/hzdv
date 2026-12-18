@@ -219,8 +219,8 @@ export function reindexRefineOrders(rules) {
   return sortRefineRules(rules).map((r, i) => ({ ...r, order: i }));
 }
 
-export async function loadWebsearchRefineRules(kv, options) {
-  const readOnly = !!(options && options.readOnly);
+/** 只读加载；写入仅通过 saveWebsearchRefineRules */
+export async function loadWebsearchRefineRules(kv) {
   if (!kv || typeof kv.get !== "function") {
     return { rules: defaultWebsearchRefineSeed(), seeded: true, updatedAt: 0 };
   }
@@ -231,28 +231,11 @@ export async function loadWebsearchRefineRules(kv, options) {
     raw = null;
   }
   if (!raw || !Array.isArray(raw.rules) || !raw.rules.length) {
-    const rules = defaultWebsearchRefineSeed();
-    if (!readOnly) {
-      try {
-        await kv.put(
-          WEBSEARCH_REFINE_KV_KEY,
-          JSON.stringify({ rules, updatedAt: Date.now() })
-        );
-      } catch (e2) {}
-    }
-    return { rules, seeded: !readOnly, updatedAt: Date.now() };
+    return { rules: defaultWebsearchRefineSeed(), seeded: true, updatedAt: 0 };
   }
   const rules = ensureDefaultSiteRefineRules(
     reindexRefineOrders(raw.rules.map((r, i) => normalizeRefineRule(r, i)))
   );
-  if (!readOnly && rules.length !== raw.rules.length) {
-    try {
-      await kv.put(
-        WEBSEARCH_REFINE_KV_KEY,
-        JSON.stringify({ rules, updatedAt: Date.now() })
-      );
-    } catch (ePut) {}
-  }
   return {
     rules,
     seeded: false,

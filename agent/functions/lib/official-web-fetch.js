@@ -1,5 +1,4 @@
 import {
-  hostMatchesOfficialDomain,
   normalizeHostname,
   parseHttpUrl,
   validatePublicHostname,
@@ -47,24 +46,72 @@ export function isJsShellText(text) {
   return false;
 }
 
+async function readBodyLimited(res, maxBytes) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > maxBytes) return { ok: false, error: "too_large" };
+    return { ok: true, bytes: new Uint8Array(buf) };
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const n = value ? value.byteLength : 0;
+    if (n <= 0) continue;
+    total += n;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch (e) {}
+      return { ok: false, error: "too_large" };
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return { ok: true, bytes: out };
+}
+
+function deadlineMs(opts) {
+  if (opts && opts.deadlineMs != null) return Number(opts.deadlineMs);
+  return Date.now() + ((opts && opts.timeoutMs) || 7000);
+}
+
+function remainingMs(deadline) {
+  return Math.max(0, deadline - Date.now());
+}
+
 /**
- * redirect manual，最多 maxRedirects 跳；每跳 DoH + https 子域校验。
+ * redirect manual；整段 DoH+fetch+redirect 共享 deadline。
  */
 export async function fetchOfficialPage(startUrl, officialDomain, opts) {
   const domain = normalizeHostname(officialDomain);
   const maxRedirects = (opts && opts.maxRedirects) != null ? opts.maxRedirects : 2;
-  const timeoutMs = (opts && opts.timeoutMs) || 7000;
   const fetchFn = (opts && opts.fetchImpl) || fetch;
+  const deadline = deadlineMs(opts);
   let current = parseHttpUrl(startUrl, domain);
   if (!current) return { ok: false, error: "bad_url" };
 
-  const doh = await validatePublicHostname(current.host, { fetchImpl: fetchFn, timeoutMs: 3000 });
+  if (remainingMs(deadline) < 300) return { ok: false, error: "timeout" };
+  const doh = await validatePublicHostname(current.host, {
+    fetchImpl: fetchFn,
+    deadlineMs: deadline,
+    timeoutMs: Math.min(2500, remainingMs(deadline)),
+  });
   if (!doh.ok) return { ok: false, error: "doh_" + (doh.error || "fail") };
 
   let redirects = 0;
   while (true) {
+    const rem = remainingMs(deadline);
+    if (rem < 300) return { ok: false, error: "timeout" };
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), rem) : null;
     try {
       const res = await fetchFn(current.url, {
         method: "GET",
@@ -92,18 +139,21 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         if (!current) return { ok: false, error: "redirect_host" };
         const d2 = await validatePublicHostname(current.host, {
           fetchImpl: fetchFn,
-          timeoutMs: 3000,
+          deadlineMs: deadline,
+          timeoutMs: Math.min(2500, remainingMs(deadline)),
         });
         if (!d2.ok) return { ok: false, error: "redirect_doh" };
         redirects += 1;
         continue;
       }
       if (!res.ok) return { ok: false, error: "http_" + status };
+      const cl = res.headers.get("content-length");
+      if (cl != null && Number(cl) > MAX_BYTES) return { ok: false, error: "too_large" };
       const ct = String(res.headers.get("content-type") || "").split(";")[0].trim();
       if (!ALLOWED_CT.test(ct)) return { ok: false, error: "content_type" };
-      const buf = await res.arrayBuffer();
-      if (buf.byteLength > MAX_BYTES) return { ok: false, error: "too_large" };
-      const raw = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+      const body = await readBodyLimited(res, MAX_BYTES);
+      if (!body.ok) return { ok: false, error: body.error || "too_large" };
+      const raw = new TextDecoder("utf-8", { fatal: false }).decode(body.bytes);
       let text = "";
       if (/json/i.test(ct)) text = summarizeJsonText(raw);
       else text = stripHtmlToText(raw);

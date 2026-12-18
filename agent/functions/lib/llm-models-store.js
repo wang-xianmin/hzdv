@@ -243,13 +243,24 @@ export function reindexTierOrders(list) {
   return sortModels(out);
 }
 
-export async function loadLlmModels(kv, env) {
+export async function loadLlmModels(kv, env, options) {
+  const readOnly = !!(options && options.readOnly);
   if (!kv) return { models: defaultLlmModelsSeed(env), seeded: true };
-  const raw = await kv.get(LLM_MODELS_KV_KEY);
+  let raw = null;
+  try {
+    raw = await kv.get(LLM_MODELS_KV_KEY);
+  } catch (e) {
+    if (readOnly) {
+      return { models: defaultLlmModelsSeed(env), seeded: true };
+    }
+    throw e;
+  }
   if (!raw) {
     const models = defaultLlmModelsSeed(env);
-    await kv.put(LLM_MODELS_KV_KEY, JSON.stringify({ models, updatedAt: Date.now() }));
-    return { models, seeded: true };
+    if (!readOnly) {
+      await kv.put(LLM_MODELS_KV_KEY, JSON.stringify({ models, updatedAt: Date.now() }));
+    }
+    return { models, seeded: !readOnly };
   }
   let parsed;
   try {
@@ -264,6 +275,9 @@ export async function loadLlmModels(kv, env) {
   // t1m 标记保证只迁移一次——之后用户删光第一梯队也不会被强行补回。
   if (env && !models.some((m) => m.tier === 1) && !(parsed && parsed.t1m)) {
     models = reindexTierOrders([...models, ...tier1DefaultModels(env)]);
+    if (readOnly) {
+      return { models, seeded: false, migrated: false, updatedAt: parsed && parsed.updatedAt };
+    }
     await kv.put(
       LLM_MODELS_KV_KEY,
       JSON.stringify({ models, updatedAt: Date.now(), t1m: true })

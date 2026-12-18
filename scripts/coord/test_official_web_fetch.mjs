@@ -17,9 +17,19 @@ let fetches = 0;
 const mockFetch = async (url, init) => {
   fetches += 1;
   if (String(url).includes("dns-query")) {
+    const u = String(url);
     return {
       ok: true,
-      json: async () => ({ Answer: [{ type: 1, data: "93.184.216.34" }] }),
+      json: async () => ({
+        Answer: [
+          {
+            type: u.includes("type=28") ? 28 : 1,
+            data: u.includes("type=28")
+              ? "2606:2800:220:1:248:1893:25c8:1946"
+              : "93.184.216.34",
+          },
+        ],
+      }),
     };
   }
   if (init && init.redirect === "manual") {
@@ -42,7 +52,7 @@ assert.equal(res.ok, true);
 assert.ok(fetches >= 1);
 
 const cap = assembleWebCtxHardCap(["【官网直查】" + "a".repeat(4000), "tail"], WEB_CTX_HARD_CAP);
-assert.ok(cap.length <= WEB_CTX_HARD_CAP + 3);
+assert.ok(cap.length <= WEB_CTX_HARD_CAP);
 assert.ok(cap.startsWith("【官网直查】"));
 
 console.log("test_official_web_fetch.mjs OK");

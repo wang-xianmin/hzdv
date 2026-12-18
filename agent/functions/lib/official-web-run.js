@@ -37,13 +37,14 @@ export async function discoverOfficialDomain(env, entity, budget, opts) {
   });
   if (!pack.ok || !pack.results.length) return { ok: false, error: "discover_empty" };
   for (const r of pack.results) {
+    if (!budget.canSpend(800)) break;
     const host = extractPublicHttpsHost(r.url);
     if (!host) continue;
     const dom = normalizeOfficialDomain(host);
     if (!dom) continue;
     const v = await validatePublicHostname(dom, {
       fetchImpl: opts && opts.fetchImpl,
-      timeoutMs: 2500,
+      deadlineMs: Date.now() + Math.min(2500, Math.max(0, budget.remaining() - 200)),
     });
     if (v.ok) return { ok: true, domain: dom, sourceUrl: r.url };
   }
@@ -107,10 +108,10 @@ export async function runOfficialWebPath(env, plan, ctx) {
   }
   const fetchUrl = pickFirstOfficialUrl(plan.official_urls, allResults, domain);
   let direct = null;
-  if (fetchUrl && budget.canSpend(8000)) {
+  if (fetchUrl && budget.canSpend(2000)) {
     const t0 = Date.now();
     direct = await fetchOfficialPage(fetchUrl, domain, {
-      timeoutMs: Math.min(7000, budget.remaining()),
+      deadlineMs: budget.deadline,
       fetchImpl: ctx.fetchImpl,
     });
     const ms = Date.now() - t0;
