@@ -135,6 +135,23 @@ const missingStatus = await resolveHostViaDoh("nostatus.test", {
 assert.equal(missingStatus.ok, false);
 assert.equal(missingStatus.error, "doh_bad_status");
 
+for (const badAaaa of [null, "", false, "0"]) {
+  const label = String(badAaaa);
+  const r = await resolveHostViaDoh("bad-aaaa-" + label + ".test", {
+    fetchImpl: async (url) => {
+      if (String(url).includes("type=28")) {
+        return { ok: true, json: async () => ({ Status: badAaaa, Answer: [] }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({ Status: 0, Answer: [{ type: 1, data: "8.8.8.8" }] }),
+      };
+    },
+  });
+  assert.equal(r.ok, false, "AAAA Status " + label);
+  assert.equal(r.error, "doh_bad_status", "AAAA Status " + label);
+}
+
 const runSrc = fs.readFileSync(
   path.join(root, "agent/functions/lib/official-web-run.js"),
   "utf8"

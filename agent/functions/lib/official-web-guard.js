@@ -104,9 +104,11 @@ async function dohQueryType(name, qtype, fetchFn, signal) {
   if (!Object.prototype.hasOwnProperty.call(json, "Status")) {
     return { ok: false, error: "doh_bad_status" };
   }
-  const status = Number(json.Status);
-  if (!Number.isFinite(status)) return { ok: false, error: "doh_bad_status" };
-  if (status !== 0) return { ok: false, error: "doh_status_" + status };
+  const st = json.Status;
+  if (typeof st !== "number" || !Number.isFinite(st)) {
+    return { ok: false, error: "doh_bad_status" };
+  }
+  if (st !== 0) return { ok: false, error: "doh_status_" + st };
   const answers = ipAnswersFromDoh(json);
   if (!answers.length) return { ok: true, hasRecords: false };
   for (const ans of answers) {
