@@ -41,8 +41,12 @@ assert.equal(parsePlannerJson(prettyJson).strategy, "general");
 const fenced = "说明：\n```json\n" + lineJson + "\n```\n";
 assert.equal(parsePlannerJson(fenced).queries.length, 2);
 
-const trailing = lineJson.replace(/"ok"$/, '"ok",');
-assert.equal(parsePlannerJson(trailing).reason, "ok");
+const trailingCommaJson =
+  '{"strategy":"general","entity":"","official_domain":"","official_urls":[],"queries":["a","b"],"steps":[],"reason":"ok",}';
+const trailingParsed = parsePlannerJson(trailingCommaJson);
+assert.equal(trailingParsed.strategy, "general");
+assert.equal(trailingParsed.reason, "ok");
+assert.equal(trailingParsed.queries.length, 2);
 
 const nested = JSON.stringify({
   ...basePlan,
