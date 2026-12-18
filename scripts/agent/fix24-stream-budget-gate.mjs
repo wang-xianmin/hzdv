@@ -24,21 +24,24 @@ if (resolveGenerateBudgetMs(bodyWeb, true, false) !== 90000) {
   throw new Error("proxy sync web budget");
 }
 
+/** 固定剩余毫秒，避免 createRoundDeadline + Date.now() 间隙导致 off-by-1 */
+function fakeDeadline(remainingMs) {
+  return { remainingMs: () => remainingMs };
+}
+
 // FIX23 协同：60s、4 候选 → 首候选 30s，均分 15s
-const d = createRoundDeadline(60000, Date.now());
-const capFirst = attemptBudgetMs(d, 4, { isFirst: true });
+const capFirst = attemptBudgetMs(fakeDeadline(60000), 4, { isFirst: true });
 if (capFirst !== 30000) {
   throw new Error("60s/4 first expected 30000 got " + capFirst);
 }
-const cap4 = attemptBudgetMs(d, 4);
+const cap4 = attemptBudgetMs(fakeDeadline(60000), 4);
 if (cap4 !== 15000) {
   throw new Error("60s/4 cap expected 15000 got " + cap4);
 }
 
 // 15s 超时后余 45s、3 候选 → 仍可换下一个
-const d2 = createRoundDeadline(60000, Date.now() - 15000);
-const capAfter = attemptBudgetMs(d2, 3);
-if (capAfter < 14000 || capAfter > 15000) {
+const capAfter = attemptBudgetMs(fakeDeadline(45000), 3);
+if (capAfter !== 15000) {
   throw new Error("after 15s timeout cap " + capAfter);
 }
 
