@@ -26,6 +26,7 @@ function dohOk(url) {
   return {
     ok: true,
     json: async () => ({
+      Status: 0,
       Answer: [
         {
           type: u.includes("type=28") ? 28 : 1,
@@ -122,7 +123,7 @@ const redirectPrivDoh = async (url, init) => {
   if (u.includes("dns-query") && u.includes("hop.")) {
     return {
       ok: true,
-      json: async () => ({ Answer: [{ type: 1, data: "127.0.0.1" }] }),
+      json: async () => ({ Status: 0, Answer: [{ type: 1, data: "127.0.0.1" }] }),
     };
   }
   if (u.includes("dns-query")) return dohOk(url);

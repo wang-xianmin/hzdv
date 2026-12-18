@@ -40,11 +40,14 @@ assert.equal(meta.ok, false);
 const mockAOnly = async (url) => {
   const u = String(url);
   if (u.includes("type=28")) {
-    return { ok: true, json: async () => ({ Answer: [] }) };
+    return { ok: true, json: async () => ({ Status: 0, Answer: [] }) };
   }
   return {
     ok: true,
-    json: async () => ({ Answer: [{ type: 1, data: "93.184.216.34" }] }),
+    json: async () => ({
+      Status: 0,
+      Answer: [{ type: 1, data: "93.184.216.34" }],
+    }),
   };
 };
 assert.equal((await resolveHostViaDoh("a-only.example", { fetchImpl: mockAOnly, timeoutMs: 3000 })).ok, true);
@@ -52,25 +55,35 @@ assert.equal((await resolveHostViaDoh("a-only.example", { fetchImpl: mockAOnly, 
 const mockAaaaOnly = async (url) => {
   const u = String(url);
   if (u.includes("type=1")) {
-    return { ok: true, json: async () => ({ Answer: [] }) };
+    return { ok: true, json: async () => ({ Status: 0, Answer: [] }) };
   }
   return {
     ok: true,
     json: async () => ({
+      Status: 0,
       Answer: [{ type: 28, data: "2606:2800:220:1:248:1893:25c8:1946" }],
     }),
   };
 };
 assert.equal((await resolveHostViaDoh("aaaa-only.example", { fetchImpl: mockAaaaOnly })).ok, true);
 
-const mockBothEmpty = async () => ({ ok: true, json: async () => ({ Answer: [] }) });
+const mockBothEmpty = async () => ({
+  ok: true,
+  json: async () => ({ Status: 0, Answer: [] }),
+});
 assert.equal((await resolveHostViaDoh("empty.example", { fetchImpl: mockBothEmpty })).error, "doh_empty");
 
 const aPubAaaaPriv = await resolveHostViaDoh("mix.test", {
   fetchImpl: async (url) => {
     if (String(url).includes("type=28"))
-      return { ok: true, json: async () => ({ Answer: [{ type: 28, data: "::1" }] }) };
-    return { ok: true, json: async () => ({ Answer: [{ type: 1, data: "8.8.8.8" }] }) };
+      return {
+        ok: true,
+        json: async () => ({ Status: 0, Answer: [{ type: 28, data: "::1" }] }),
+      };
+    return {
+      ok: true,
+      json: async () => ({ Status: 0, Answer: [{ type: 1, data: "8.8.8.8" }] }),
+    };
   },
 });
 assert.equal(aPubAaaaPriv.ok, false);
@@ -78,10 +91,11 @@ assert.equal(aPubAaaaPriv.ok, false);
 const cnamePrivA = await resolveHostViaDoh("cname.test", {
   fetchImpl: async (url) => {
     if (String(url).includes("type=28"))
-      return { ok: true, json: async () => ({ Answer: [] }) };
+      return { ok: true, json: async () => ({ Status: 0, Answer: [] }) };
     return {
       ok: true,
       json: async () => ({
+        Status: 0,
         Answer: [
           { type: 5, data: "evil.example.com" },
           { type: 1, data: "10.0.0.5" },
@@ -97,6 +111,29 @@ const doh500 = await resolveHostViaDoh("fail.example", {
   fetchImpl: async () => ({ ok: false, status: 500 }),
 });
 assert.equal(doh500.ok, false);
+
+const aPubAaaaServfail = await resolveHostViaDoh("servfail.test", {
+  fetchImpl: async (url) => {
+    if (String(url).includes("type=28")) {
+      return { ok: true, json: async () => ({ Status: 2, Answer: [] }) };
+    }
+    return {
+      ok: true,
+      json: async () => ({ Status: 0, Answer: [{ type: 1, data: "8.8.8.8" }] }),
+    };
+  },
+});
+assert.equal(aPubAaaaServfail.ok, false);
+assert.equal(aPubAaaaServfail.error, "doh_status_2");
+
+const missingStatus = await resolveHostViaDoh("nostatus.test", {
+  fetchImpl: async () => ({
+    ok: true,
+    json: async () => ({ Answer: [{ type: 1, data: "8.8.8.8" }] }),
+  }),
+});
+assert.equal(missingStatus.ok, false);
+assert.equal(missingStatus.error, "doh_bad_status");
 
 const runSrc = fs.readFileSync(
   path.join(root, "agent/functions/lib/official-web-run.js"),

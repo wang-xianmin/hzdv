@@ -100,6 +100,13 @@ async function dohQueryType(name, qtype, fetchFn, signal) {
   );
   if (!res.ok) return { ok: false, error: "doh_http_" + res.status };
   const json = await res.json();
+  if (json == null || typeof json !== "object") return { ok: false, error: "doh_bad_status" };
+  if (!Object.prototype.hasOwnProperty.call(json, "Status")) {
+    return { ok: false, error: "doh_bad_status" };
+  }
+  const status = Number(json.Status);
+  if (!Number.isFinite(status)) return { ok: false, error: "doh_bad_status" };
+  if (status !== 0) return { ok: false, error: "doh_status_" + status };
   const answers = ipAnswersFromDoh(json);
   if (!answers.length) return { ok: true, hasRecords: false };
   for (const ans of answers) {
