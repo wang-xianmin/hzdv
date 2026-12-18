@@ -231,6 +231,18 @@ export function finishLengthReasoningOnly(data) {
   }
 }
 
+export function finishLengthWithContent(data) {
+  try {
+    const ch = data && data.choices && data.choices[0];
+    if (!ch) return false;
+    const fr = String(ch.finish_reason || ch.finishReason || "");
+    if (fr !== "length") return false;
+    return !!String(extractAssistantTextContentOnly(data) || "").trim();
+  } catch (e) {
+    return false;
+  }
+}
+
 function withTokenTelemetry(result, data, requestedMaxTokens) {
   const out = result && typeof result === "object" ? Object.assign({}, result) : {};
   if (requestedMaxTokens != null) {
@@ -612,6 +624,33 @@ export async function chatCompletions({
             data,
             latencyMs,
             error: "finish=length · 预算不足无法扩大 max_tokens",
+            tokenBudgetRetried,
+            upstreamError: buildUpstreamError({
+              host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+              status: res.status,
+              body: "",
+              kind: "timeout",
+            }),
+          },
+          data,
+          activeMax
+        );
+      }
+      if (finishLengthWithContent(data)) {
+        if (canStreamLengthContentRetry(roundDeadline, lengthRetryCount)) {
+          lengthRetryCount += 1;
+          tokenBudgetRetried = true;
+          activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
+          continue;
+        }
+        return withTokenTelemetry(
+          {
+            ok: false,
+            status: res.status,
+            data: null,
+            latencyMs,
+            error: "finish=length · 内容被截断",
+            skippableReason: "length_truncated",
             tokenBudgetRetried,
             upstreamError: buildUpstreamError({
               host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
