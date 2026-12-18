@@ -572,6 +572,27 @@ function systemPrompt(replyLang, ocr, hasWeb, hasCatalog) {
   );
 }
 
+/** 联网材料 user 段说明（与 systemPrompt 第 7 条一致） */
+function webMaterialsUserBridge(replyLang) {
+  if (replyLang === "en") {
+    return (
+      "\n\nUse the materials below. " +
+      "Start with 1–2 sentences giving a direct answer, then list only the 2–3 most relevant sources if needed; use plain-text numbering only—no Markdown bold or asterisks (**). " +
+      "Only enumerate every item when the user explicitly asks for news, a list, or all items. " +
+      "If the materials already contain numbered items [1][2]… and the user asks for news/front page/HN/hot topics, you MUST list those items—never say the materials are empty or that there is no news today. " +
+      "Copy each URL exactly from the materials.\n\n"
+    );
+  }
+  return (
+    "\n\n请根据下列材料用中文回答。" +
+    "先 1–2 句给出直接结论，再按需列 2–3 条最相关来源；用纯文本编号，禁止 Markdown 加粗/星号（**）。" +
+    "仅当用户明确要求新闻/列表/全部时才逐条罗列。" +
+    "若材料已有 [1][2]… 编号条目且用户在问新闻/热门/HN/今日，必须逐条列出：" +
+    "每条给出【中文译名】、原文标题、以及材料中的原样 URL（禁止改 URL）。" +
+    "禁止说「材料里没有」或「没有今天的新闻」。\n\n"
+  );
+}
+
 function formatCatalogContext(items, replyLang) {
   const list = Array.isArray(items) ? items : [];
   if (!list.length) return "";
@@ -720,13 +741,7 @@ async function callModel(env, target, message, replyLang, ocr, useVision, webCtx
   }
   // 小模型对 user 里的材料更听话；有列表时避免误报「材料里没有」
   if (hasWeb) {
-    const bridge =
-      replyLang === "en"
-        ? "\n\nUse the materials below. If they contain numbered items, list them — do not say the materials are empty or that there is no news today. Copy URLs exactly.\n\n"
-        : "\n\n请根据下列材料用中文回答。若已有编号条目，必须逐条汇报：" +
-          "每条给出【中文译名】、原文标题、以及材料中的原样 URL（禁止改 URL）。" +
-          "禁止说「材料里没有」或「没有今天的新闻」。\n\n";
-    const block = bridge + String(effectiveWeb).trim();
+    const block = webMaterialsUserBridge(replyLang) + String(effectiveWeb).trim();
     if (typeof userContent === "string") {
       userContent = userContent + block;
     } else if (Array.isArray(userContent)) {
@@ -875,13 +890,7 @@ async function callModelStream(env, target, message, replyLang, ocr, useVision, 
     }
   }
   if (hasWeb) {
-    const bridge =
-      replyLang === "en"
-        ? "\n\nUse the materials below. If they contain numbered items, list them — do not say the materials are empty or that there is no news today. Copy URLs exactly.\n\n"
-        : "\n\n请根据下列材料用中文回答。若已有编号条目，必须逐条汇报：" +
-          "每条给出【中文译名】、原文标题、以及材料中的原样 URL（禁止改 URL）。" +
-          "禁止说「材料里没有」或「没有今天的新闻」。\n\n";
-    const block = bridge + String(effectiveWeb).trim();
+    const block = webMaterialsUserBridge(replyLang) + String(effectiveWeb).trim();
     if (typeof userContent === "string") {
       userContent = userContent + block;
     } else if (Array.isArray(userContent)) {
