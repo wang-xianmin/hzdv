@@ -6,12 +6,12 @@ import {
   llmDebugProgressIntervalMs,
   LLM_DBG_MAX_EVENTS,
   LLM_DBG_PROGRESS_MS_DEFAULT,
-} from "./llm-debug-log.js";
+} from "../../agent/functions/lib/llm-debug-log.js";
 import {
   appendSrvBuildMark,
   resolveSrvBuildStamp,
   SRV_BUILD_STAMP_DEFAULT,
-} from "./build-stamp.js";
+} from "../../agent/functions/lib/build-stamp.js";
 
 if (resolveSrvBuildStamp({ CF_PAGES_COMMIT_SHA: "abc123def456789" }) !== "abc123def456") {
   throw new Error("CF_PAGES_COMMIT_SHA priority");
@@ -27,11 +27,14 @@ if (!marked.includes("[srv:deadbeef0000]")) {
   throw new Error("appendSrvBuildMark uses CF commit");
 }
 
+if (isLlmDebugLogEnabled({})) {
+  throw new Error("default KV disabled");
+}
+if (!isLlmDebugLogEnabled({ LLM_DEBUG_LOG: "1" })) {
+  throw new Error("LLM_DEBUG_LOG=1 should enable KV");
+}
 if (isLlmDebugLogEnabled({ LLM_DEBUG_LOG: "0" })) {
   throw new Error("LLM_DEBUG_LOG=0 should disable KV");
-}
-if (!isLlmDebugLogEnabled({})) {
-  throw new Error("default KV enabled");
 }
 
 if (llmDebugProgressIntervalMs(null) !== LLM_DBG_PROGRESS_MS_DEFAULT) {
@@ -65,6 +68,9 @@ const kv = {
   async get() {
     return null;
   },
+  async getWithMetadata() {
+    return { value: null };
+  },
   async put() {
     puts += 1;
   },
@@ -82,12 +88,15 @@ const kv2 = {
   async get(k) {
     return store.get(k) || null;
   },
+  async getWithMetadata(k) {
+    return { value: store.get(k) || null };
+  },
   async put(k, v) {
     store.set(k, v);
     puts += 1;
   },
 };
-const envOn = { KV: kv2 };
+const envOn = { KV: kv2, LLM_DEBUG_LOG: "1" };
 for (let i = 0; i < LLM_DBG_MAX_EVENTS + 5; i++) {
   await appendLlmDebugEvent(envOn, "turn-ring", {
     chars: i,
@@ -106,8 +115,15 @@ if (arr.some((e) => e.reply || e.phone)) {
   throw new Error("no body fields");
 }
 
-// mock 慢流：进度间隔可配 15s（门禁用常量校验，集成靠 trace 行格式）
-if (!formatLlmTraceLine("x", "slow", 1, { elapsed_ms: 60001, chunks: 3, chars: 0, reasoning_chars: 0, status: "running" }).includes("elapsed_ms=60001")) {
+if (
+  !formatLlmTraceLine("x", "slow", 1, {
+    elapsed_ms: 60001,
+    chunks: 3,
+    chars: 0,
+    reasoning_chars: 0,
+    status: "running",
+  }).includes("elapsed_ms=60001")
+) {
   throw new Error("slow progress line");
 }
 

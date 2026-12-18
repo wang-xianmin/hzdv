@@ -10,7 +10,7 @@ export const AGENT_TURN_PREFIX = "hzdv:agent_turn:";
 const TURN_TTL_SEC = 900;
 
 /** 流式 delta 写 KV 节流间隔（ms） */
-export const TURN_SAVE_THROTTLE_MS = 500;
+export const TURN_SAVE_THROTTLE_MS = 10000;
 
 export function newTurnId() {
   if (typeof crypto !== "undefined" && crypto.randomUUID) {
@@ -26,10 +26,16 @@ export async function saveAgentTurn(env, turn) {
     ...turn,
     updatedAt: Date.now(),
   };
-  await kv.put(AGENT_TURN_PREFIX + turn.id, JSON.stringify(row), {
-    expirationTtl: TURN_TTL_SEC,
-  });
-  return true;
+  try {
+    await kv.put(AGENT_TURN_PREFIX + turn.id, JSON.stringify(row), {
+      expirationTtl: TURN_TTL_SEC,
+    });
+    return true;
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    console.warn("[agent-turn] kv.put failed:", msg);
+    return false;
+  }
 }
 
 /**

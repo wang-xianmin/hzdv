@@ -10,8 +10,11 @@ export const LLM_DBG_MAX_EVENTS = 30;
 export const LLM_DBG_PROGRESS_MS_DEFAULT = 60000;
 
 export function isLlmDebugLogEnabled(env) {
-  if (!env) return true;
-  return String(env.LLM_DEBUG_LOG || "").trim() !== "0";
+  if (!env) return false;
+  const v = String(env.LLM_DEBUG_LOG || "")
+    .trim()
+    .toLowerCase();
+  return v === "1" || v === "true";
 }
 
 export function llmDebugProgressIntervalMs(env) {
@@ -130,15 +133,21 @@ export async function appendLlmDebugEvent(env, turnId, event) {
   const kv = pickKvBinding(env);
   const id = String(turnId || "").trim();
   if (!kv || !id) return false;
-  const row = sanitizeDebugEvent(event);
-  const key = LLM_DBG_KV_PREFIX + id;
-  const list = await readLlmDebugLog(env, id);
-  list.push(row);
-  while (list.length > LLM_DBG_MAX_EVENTS) list.shift();
-  await kv.put(key, JSON.stringify(list), {
-    expirationTtl: LLM_DBG_TTL_SEC,
-  });
-  return true;
+  try {
+    const row = sanitizeDebugEvent(event);
+    const key = LLM_DBG_KV_PREFIX + id;
+    const list = await readLlmDebugLog(env, id);
+    list.push(row);
+    while (list.length > LLM_DBG_MAX_EVENTS) list.shift();
+    await kv.put(key, JSON.stringify(list), {
+      expirationTtl: LLM_DBG_TTL_SEC,
+    });
+    return true;
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    console.warn("[llm-debug] kv append failed:", msg);
+    return false;
+  }
 }
 
 /** @returns {{ stop: function }} */

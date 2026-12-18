@@ -128,6 +128,7 @@ import {
 } from "../lib/generate-observe.js";
 import {
   newTurnId,
+  createThrottledTurnSaver,
   saveAgentTurn,
   turnFailureMetaFromChatBody,
 } from "../lib/agent-turn-store.js";
@@ -1477,13 +1478,13 @@ function mergeAttachmentVision(ocr, attachVision) {
 async function streamManualGenerate(env, ctx) {
   const turnId = newTurnId();
   const createdAt = Date.now();
-  await saveAgentTurn(env, {
+  const turnSaver = createThrottledTurnSaver(env, {
     id: turnId,
-    status: "running",
     partialReply: "",
     notes: ctx.notes || [],
     createdAt,
   });
+  await turnSaver.flush({ status: "running" });
 
   const streamOpts = Object.assign({}, ctx.callOpts || {}, {
     systemSettings: ctx.systemSettings,
@@ -1533,13 +1534,11 @@ async function streamManualGenerate(env, ctx) {
               onDelta: function (full) {
                 lastPartial = full;
                 api.send("delta", { text: full });
-                saveAgentTurn(env, {
-                  id: turnId,
+                turnSaver.update({
                   status: "streaming",
                   partialReply: full,
                   notes: notes,
-                  createdAt,
-                }).catch(function () {});
+                });
               },
             })
           );
@@ -1552,12 +1551,10 @@ async function streamManualGenerate(env, ctx) {
         turnId,
         notes,
       });
-      await saveAgentTurn(env, {
-        id: turnId,
+      await turnSaver.flush({
         status: "error",
         error: bodyErr.error || null,
         notes,
-        createdAt,
         doneAt: Date.now(),
       });
       api.send("done", bodyErr);
@@ -1587,18 +1584,15 @@ async function streamManualGenerate(env, ctx) {
       env,
       persist: persistResult(ctx.persistPlan, ctx.persistInfo),
     });
-    await saveAgentTurn(
-      env,
+    await turnSaver.flush(
       Object.assign(
         {
-          id: turnId,
           status: bodyOut.success ? "done" : "error",
           partialReply: lastPartial || bodyOut.reply || "",
           reply: bodyOut.reply || "",
           error: bodyOut.error || null,
           model: bodyOut.model || null,
           notes,
-          createdAt,
           doneAt: Date.now(),
         },
         turnFailureMetaFromChatBody(bodyOut)
@@ -1613,14 +1607,14 @@ async function streamAutoGenerate(env, ctx) {
   const createdAt = Date.now();
   const notes = (ctx.notes || []).slice();
   const attempts = Array.isArray(ctx.attempts) ? ctx.attempts.slice() : [];
-  await saveAgentTurn(env, {
+  const turnSaver = createThrottledTurnSaver(env, {
     id: turnId,
-    status: "running",
     partialReply: "",
     notes,
     attempts,
     createdAt,
   });
+  await turnSaver.flush({ status: "running" });
 
   return beginStreamTransport(env, ctx, async function (api) {
     api.send("meta", { turnId, via: "auto" });
@@ -1676,17 +1670,14 @@ async function streamAutoGenerate(env, ctx) {
             persist: persistResult(ctx.persistPlan, ctx.persistInfo),
           }
         );
-        await saveAgentTurn(
-          env,
+        await turnSaver.flush(
           Object.assign(
             {
-              id: turnId,
               status: "error",
               error: bodyOut.error || null,
               model: bodyOut.model || null,
               notes,
               attempts,
-              createdAt,
               doneAt: Date.now(),
             },
             turnFailureMetaFromChatBody(bodyOut)
@@ -1756,15 +1747,13 @@ async function streamAutoGenerate(env, ctx) {
                 onDelta: function (full) {
                   lastPartial = full;
                   api.send("delta", { text: full });
-                  saveAgentTurn(env, {
-                    id: turnId,
+                  turnSaver.update({
                     status: "streaming",
                     partialReply: full,
                     notes,
                     attempts,
                     model: modelMeta(target, via, ctx.langInfo),
-                    createdAt,
-                  }).catch(function () {});
+                  });
                 },
               })
             );
@@ -1778,16 +1767,13 @@ async function streamAutoGenerate(env, ctx) {
           notes,
           attempts,
         });
-        await saveAgentTurn(
-          env,
+        await turnSaver.flush(
           Object.assign(
             {
-              id: turnId,
               status: "error",
               error: bodyErr.error || null,
               notes,
               attempts,
-              createdAt,
               doneAt: Date.now(),
             },
             turnFailureMetaFromChatBody(bodyErr)
@@ -1849,18 +1835,15 @@ async function streamAutoGenerate(env, ctx) {
           env,
           persist: persistResult(ctx.persistPlan, ctx.persistInfo),
         });
-        await saveAgentTurn(
-          env,
+        await turnSaver.flush(
           Object.assign(
             {
-              id: turnId,
               status: "done",
               partialReply: lastPartial || bodyOut.reply || "",
               reply: bodyOut.reply || "",
               model: bodyOut.model || null,
               notes,
               attempts,
-              createdAt,
               doneAt: Date.now(),
             },
             turnFailureMetaFromChatBody(bodyOut)
@@ -1935,14 +1918,12 @@ async function streamAutoGenerate(env, ctx) {
           persist: persistResult(ctx.persistPlan, ctx.persistInfo),
         }
       );
-      await saveAgentTurn(env, {
-        id: turnId,
+      await turnSaver.flush({
         status: "done",
         reply: listReply,
         partialReply: listReply,
         notes,
         attempts,
-        createdAt,
         doneAt: Date.now(),
       });
       api.send("done", bodyOut);
@@ -1978,11 +1959,9 @@ async function streamAutoGenerate(env, ctx) {
           turnId,
           persist: persistResult(ctx.persistPlan, ctx.persistInfo),
         };
-    await saveAgentTurn(
-      env,
+    await turnSaver.flush(
       Object.assign(
         {
-          id: turnId,
           status: "error",
           partialReply: "",
           reply: "",
@@ -1990,7 +1969,6 @@ async function streamAutoGenerate(env, ctx) {
           model: bodyOut.model || null,
           notes,
           attempts,
-          createdAt,
           doneAt: Date.now(),
         },
         turnFailureMetaFromChatBody(bodyOut)
