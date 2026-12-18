@@ -15,6 +15,10 @@ import {
   WEB_CTX_HARD_CAP,
 } from "./official-web-ctx.js";
 
+export const GENERAL_FALLBACK_RESERVE_MS = 4000;
+export const OFFICIAL_MIN_STEP_MS = 1500;
+export const OFFICIAL_FETCH_MAX_MS = 7000;
+
 export class WebsearchBudget {
   constructor(totalMs) {
     this.deadline = Date.now() + totalMs;
@@ -27,24 +31,49 @@ export class WebsearchBudget {
   }
 }
 
+export function officialHasMaterial(searchPacks, direct) {
+  if (direct && direct.ok && direct.text) return true;
+  const packs = Array.isArray(searchPacks) ? searchPacks : [];
+  for (const p of packs) {
+    if (p && p.ok && Array.isArray(p.results) && p.results.length > 0) return true;
+  }
+  return false;
+}
+
+export function officialOpDeadlineMs(budget, hasMaterial) {
+  if (hasMaterial) return budget.deadline;
+  const rem = budget.remaining() - GENERAL_FALLBACK_RESERVE_MS;
+  if (rem < OFFICIAL_MIN_STEP_MS) return 0;
+  return Date.now() + rem;
+}
+
+export function officialStepTimeoutMs(budget, hasMaterial, maxMs = 8000) {
+  const ddl = officialOpDeadlineMs(budget, hasMaterial);
+  if (!ddl) return 0;
+  return Math.min(maxMs, Math.max(0, ddl - Date.now()));
+}
+
 export async function discoverOfficialDomain(env, entity, budget, opts) {
   const ent = String(entity || "").trim().slice(0, 80);
-  if (!ent || !budget.canSpend(6000)) return { ok: false, error: "budget" };
+  const searchTmo = officialStepTimeoutMs(budget, false, 8000);
+  if (!ent || searchTmo < OFFICIAL_MIN_STEP_MS) return { ok: false, error: "budget" };
   const pack = await searchTavily(env, ent + " official website", {
     skipRefine: true,
     maxResults: 5,
-    timeoutMs: Math.min(8000, budget.remaining()),
+    timeoutMs: searchTmo,
   });
   if (!pack.ok || !pack.results.length) return { ok: false, error: "discover_empty" };
   for (const r of pack.results) {
-    if (!budget.canSpend(800)) break;
     const host = extractPublicHttpsHost(r.url);
     if (!host) continue;
     const dom = normalizeOfficialDomain(host);
     if (!dom) continue;
+    const dohTmo = officialStepTimeoutMs(budget, false, 2500);
+    if (dohTmo < 400) break;
     const v = await validatePublicHostname(dom, {
       fetchImpl: opts && opts.fetchImpl,
-      deadlineMs: Date.now() + Math.min(2500, Math.max(0, budget.remaining() - 200)),
+      deadlineMs: officialOpDeadlineMs(budget, false) || budget.deadline,
+      timeoutMs: dohTmo,
     });
     if (v.ok) return { ok: true, domain: dom, sourceUrl: r.url };
   }
@@ -64,7 +93,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
     fallback: false,
   };
   let domain = normalizeOfficialDomain(plan.official_domain);
-  if (!domain && plan.entity && budget.canSpend(7000)) {
+  if (!domain && plan.entity && officialStepTimeoutMs(budget, false, 8000) >= OFFICIAL_MIN_STEP_MS) {
     const disc = await discoverOfficialDomain(env, plan.entity, budget, ctx);
     if (disc.ok) {
       domain = disc.domain;
@@ -83,16 +112,19 @@ export async function runOfficialWebPath(env, plan, ctx) {
 
   const searchPacks = [];
   const queries = (plan.queries || []).slice(0, 2);
+  let hasMaterial = false;
   for (const q of queries) {
-    if (!budget.canSpend(5000)) break;
+    const tmo = officialStepTimeoutMs(budget, hasMaterial, 8000);
+    if (tmo < OFFICIAL_MIN_STEP_MS) break;
     const pack = await searchTavily(env, q, {
       skipRefine: true,
       includeDomains: [domain],
       maxResults: Math.min(ctx.maxResults || 5, 5),
       searchDepth: ctx.searchDepth || "basic",
-      timeoutMs: Math.min(8000, budget.remaining()),
+      timeoutMs: tmo,
     });
     searchPacks.push(pack);
+    if (officialHasMaterial([pack], null)) hasMaterial = true;
   }
   if (searchPacks.some((p) => p.ok && p.results && p.results.length)) {
     notes.push(
@@ -106,30 +138,38 @@ export async function runOfficialWebPath(env, plan, ctx) {
   for (const p of searchPacks) {
     if (p && p.results) allResults.push(...p.results);
   }
+  hasMaterial = officialHasMaterial(searchPacks, null);
   const fetchUrl = pickFirstOfficialUrl(plan.official_urls, allResults, domain);
   let direct = null;
-  if (fetchUrl && budget.canSpend(2000)) {
-    const t0 = Date.now();
-    direct = await fetchOfficialPage(fetchUrl, domain, {
-      deadlineMs: budget.deadline,
-      fetchImpl: ctx.fetchImpl,
-    });
-    const ms = Date.now() - t0;
-    if (direct.ok) {
-      official.urls = [direct.url];
-      official.fetched = { url: direct.url, fetchedAt: direct.fetchedAt, ms };
-      notes.push(
-        uiLang === "en"
-          ? "② Official direct read: 1 page (" + ms + "ms)"
-          : "② 官网直读：1 页（" + ms + "ms）"
-      );
-    } else {
-      notes.push(
-        uiLang === "en"
-          ? "② Official direct read skipped: " + (direct.error || "fail")
-          : "② 官网直读跳过：" + (direct.error || "失败")
-      );
-      direct = null;
+  const fetchDeadline = officialOpDeadlineMs(budget, hasMaterial);
+  if (fetchUrl && fetchDeadline) {
+    const fetchCap = Math.min(
+      OFFICIAL_FETCH_MAX_MS,
+      Math.max(0, Math.min(budget.deadline, fetchDeadline) - Date.now())
+    );
+    if (fetchCap >= OFFICIAL_MIN_STEP_MS) {
+      const t0 = Date.now();
+      direct = await fetchOfficialPage(fetchUrl, domain, {
+        deadlineMs: Date.now() + fetchCap,
+        fetchImpl: ctx.fetchImpl,
+      });
+      const ms = Date.now() - t0;
+      if (direct.ok) {
+        official.urls = [direct.url];
+        official.fetched = { url: direct.url, fetchedAt: direct.fetchedAt, ms };
+        notes.push(
+          uiLang === "en"
+            ? "② Official direct read: 1 page (" + ms + "ms)"
+            : "② 官网直读：1 页（" + ms + "ms）"
+        );
+      } else {
+        notes.push(
+          uiLang === "en"
+            ? "② Official direct read skipped: " + (direct.error || "fail")
+            : "② 官网直读跳过：" + (direct.error || "失败")
+        );
+        direct = null;
+      }
     }
   }
 

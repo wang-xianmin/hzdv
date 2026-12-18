@@ -78,27 +78,16 @@ export function isPrivateIpv6(ip) {
   return false;
 }
 
-function expandDnsAnswers(json) {
-  const out = [];
+function ipAnswersFromDoh(json) {
   const answers = Array.isArray(json && json.Answer) ? json.Answer : [];
-  for (const ans of answers) {
-    out.push(ans);
-    if (ans && ans.type === 5 && ans.data) {
-      out.push({ type: 1, data: "__cname__", cname: String(ans.data).toLowerCase() });
-    }
-  }
-  return out;
+  return answers.filter((ans) => ans && (ans.type === 1 || ans.type === 28));
 }
 
 function answerLooksPrivate(ans) {
   const data = String((ans && ans.data) || "").trim();
   if (!data) return true;
-  if (ans.type === 5) return false;
-  if (ans.type === 1 || ans.type === 28) {
-    if (data.includes(":")) return isPrivateIpv6(data);
-    return isPrivateIpv4(data);
-  }
-  return false;
+  if (data.includes(":")) return isPrivateIpv6(data);
+  return isPrivateIpv4(data);
 }
 
 async function dohQueryType(name, qtype, fetchFn, signal) {
@@ -111,12 +100,12 @@ async function dohQueryType(name, qtype, fetchFn, signal) {
   );
   if (!res.ok) return { ok: false, error: "doh_http_" + res.status };
   const json = await res.json();
-  const answers = expandDnsAnswers(json);
-  if (!answers.length) return { ok: false, error: "doh_empty" };
+  const answers = ipAnswersFromDoh(json);
+  if (!answers.length) return { ok: true, hasRecords: false };
   for (const ans of answers) {
     if (answerLooksPrivate(ans)) return { ok: false, error: "private_dns" };
   }
-  return { ok: true };
+  return { ok: true, hasRecords: true };
 }
 
 export async function resolveHostViaDoh(host, opts) {
@@ -131,6 +120,7 @@ export async function resolveHostViaDoh(host, opts) {
     return Math.max(0, deadline - Date.now());
   }
 
+  let sawPublic = false;
   const types = [1, 28];
   for (const qtype of types) {
     const rem = remaining();
@@ -140,6 +130,7 @@ export async function resolveHostViaDoh(host, opts) {
     try {
       const r = await dohQueryType(name, qtype, fetchFn, ctrl ? ctrl.signal : undefined);
       if (!r.ok) return r;
+      if (r.hasRecords) sawPublic = true;
     } catch (e) {
       if (e && e.name === "AbortError") return { ok: false, error: "doh_timeout" };
       return { ok: false, error: "doh_fail" };
@@ -147,6 +138,7 @@ export async function resolveHostViaDoh(host, opts) {
       if (timer) clearTimeout(timer);
     }
   }
+  if (!sawPublic) return { ok: false, error: "doh_empty" };
   return { ok: true };
 }
 

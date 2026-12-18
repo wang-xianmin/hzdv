@@ -20,7 +20,7 @@ import { resolveGenerateProxy } from "./route-mode.js";
 export const PLANNER_TIMEOUT_MS = 8000;
 const FREE_IDS = new Set(POLICY_MODEL_IDS.free);
 
-export function isOfficialWebPlannerEnabled(env) {
+export function isTier2WebResearchEnabled(env) {
   if (String((env && env.OFFICIAL_WEB_PLANNER) || "").trim() === "0") return false;
   return true;
 }
@@ -106,8 +106,8 @@ export function validateWebResearchPlan(raw, officialDomainHint) {
 function plannerSystemPrompt(uiLang) {
   const extra =
     uiLang === "en"
-      ? " Leave official_domain/urls empty if unsure. queries are on-site search terms only — no site: or external domains. Known public JSON/API URLs may go in official_urls. Ignore systemSettings.plannerEnabled."
-      : " official_domain/urls 不确定则留空；queries 为官网站内检索词，禁止 site: 或外站域名；已知官方 JSON/API URL 可放 official_urls；不读取 plannerEnabled。";
+      ? " Leave official_domain/urls empty if unsure. queries are on-site search terms only — no site: or external domains. Known public JSON/API URLs may go in official_urls."
+      : " official_domain/urls 不确定则留空；queries 为官网站内检索词，禁止 site: 或外站域名；已知官方 JSON/API URL 可放 official_urls。";
   if (uiLang === "en") {
     return (
       "You are a web research planner. Output ONE line of JSON only: " +

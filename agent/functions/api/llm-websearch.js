@@ -16,7 +16,7 @@ import {
   clientContextNote,
 } from "../lib/client-context.js";
 import {
-  isOfficialWebPlannerEnabled,
+  isTier2WebResearchEnabled,
   runWebResearchPlanner,
 } from "../lib/web-research-plan.js";
 import {
@@ -225,7 +225,7 @@ export async function onRequest(context) {
     let officialMeta = null;
     let plan = { strategy: "general" };
 
-    if (isOfficialWebPlannerEnabled(env) && budget.canSpend(9000)) {
+    if (isTier2WebResearchEnabled(env) && budget.canSpend(9000)) {
       const planned = await runWebResearchPlanner(env, {
         message,
         uiLang,
@@ -337,27 +337,27 @@ export async function onRequest(context) {
         ? "② Websearch error → fallback general Tavily"
         : "② 联网异常 → 尝试回落 Tavily"
     );
-  try {
-    if (budget.canSpend(3000)) {
-      const general = await executeGeneralOnly(env, message, runCtx);
-      notes.push(
-        uiLang === "en"
-          ? "Step 2/3 web search done → next: generate"
-          : "② 搜网完成 → 下一步：生成回答"
-      );
-      return jsonResponse({
-        success: true,
-        phase: "websearch",
-        skipped: general.skipped || "recovered",
-        webCtx: clampWebCtx(general.webCtx || ""),
-        webPack: general.webPack,
-        webSearch: general.webSearch,
-        notes,
-        latencyMs: general.latencyMs,
-        error: String((e && e.message) || e),
-      });
-    }
-  } catch (e2) {}
+    try {
+      if (budget.canSpend(3000)) {
+        const general = await executeGeneralOnly(env, message, runCtx);
+        notes.push(
+          uiLang === "en"
+            ? "Step 2/3 web search done → next: generate"
+            : "② 搜网完成 → 下一步：生成回答"
+        );
+        return jsonResponse({
+          success: true,
+          phase: "websearch",
+          skipped: general.skipped || "recovered",
+          webCtx: clampWebCtx(general.webCtx || ""),
+          webPack: general.webPack,
+          webSearch: general.webSearch,
+          notes,
+          latencyMs: general.latencyMs,
+          error: String((e && e.message) || e),
+        });
+      }
+    } catch (e2) {}
     return jsonResponse({
       success: true,
       phase: "websearch",
