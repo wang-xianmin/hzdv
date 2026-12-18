@@ -13,6 +13,7 @@ import {
   filterQueueByCooldown,
   appendEmergencyFreeToQueue,
   applyPlannerModelPolicy,
+  shouldAppendEmergencyFree,
 } from "../../agent/functions/lib/model-policy.js";
 import { identOf } from "../../agent/functions/lib/tier2-preference.js";
 import { readTier2WithdrawnIds } from "../../agent/functions/lib/tier2-preference.js";
@@ -141,11 +142,42 @@ assert.equal(identOf(appended[0]), POLICY_MODEL_IDS.free[1]);
 assert.equal(appended[0].via, "auto→emergency_free");
 
 const tier1Only = [
-  { target: { tier: 1, modelId: "gemma-4-26b-a4b-it", enabled: true }, via: "t1" },
+  { target: { tier: 1, modelId: "small-t1", enabled: true }, via: "t1" },
 ];
-const noAppend = appendEmergencyFreeToQueue(tier1Only, allPaidCooled);
+assert.equal(
+  shouldAppendEmergencyFree(tier1Only, [], allPaidCooled, false),
+  false
+);
+const noAppend = appendEmergencyFreeToQueue([], allPaidCooled);
+assert.equal(
+  shouldAppendEmergencyFree([], [], allPaidCooled, false),
+  true
+);
 assert.equal(noAppend.length, 1);
-assert.equal(noAppend[0].via, "t1");
+
+assert.equal(
+  shouldAppendEmergencyFree([], [], allPaidCooled, true),
+  false
+);
+
+const tier2OnlyCooled = [
+  { target: { tier: 2, modelId: "deepseek-flash", enabled: true }, via: "t2" },
+];
+assert.equal(
+  shouldAppendEmergencyFree(tier2OnlyCooled, [], allPaidCooled, false),
+  true
+);
+
+const tier1CooledStillBlocks = [
+  { target: { tier: 1, modelId: "small-t1", enabled: true }, via: "t1" },
+  { target: { tier: 2, modelId: "deepseek-flash", enabled: true }, via: "t2" },
+];
+const tier1Filtered = filterQueueByCooldown(tier1CooledStillBlocks, coolRt, biz);
+assert.equal(tier1Filtered.length, 1);
+assert.equal(
+  shouldAppendEmergencyFree(tier1CooledStillBlocks, tier1Filtered, allPaidCooled, false),
+  false
+);
 
 const planEmpty = await applyPlannerModelPolicy(
   { async get() { return null; } },
