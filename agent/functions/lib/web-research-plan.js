@@ -26,11 +26,40 @@ export function isTier2WebResearchEnabled(env) {
   return true;
 }
 
+function stripTrailingCommasOutsideStrings(str) {
+  const s = String(str);
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      out += c;
+      continue;
+    }
+    if (c === ",") {
+      let j = i + 1;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (j < s.length && (s[j] === "}" || s[j] === "]")) continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
 function tryParsePlannerJsonString(str) {
   try {
     return JSON.parse(str);
   } catch (e) {
-    const fixed = str.replace(/,(\s*[}\]])/g, "$1");
+    const fixed = stripTrailingCommasOutsideStrings(str);
     try {
       return JSON.parse(fixed);
     } catch (e2) {

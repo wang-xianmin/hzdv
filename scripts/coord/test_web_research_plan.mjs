@@ -48,6 +48,16 @@ assert.equal(trailingParsed.strategy, "general");
 assert.equal(trailingParsed.reason, "ok");
 assert.equal(trailingParsed.queries.length, 2);
 
+const commaInString = parsePlannerJson(
+  '{"strategy":"general","entity":"","official_domain":"","official_urls":[],"queries":["a","b"],"steps":[],"reason":"a,}",}'
+);
+assert.equal(commaInString.reason, "a,}");
+
+const bracketInString = parsePlannerJson(
+  '{"strategy":"general","entity":"","official_domain":"","official_urls":[],"queries":["a,]"],"steps":[],"reason":"ok",}'
+);
+assert.equal(bracketInString.queries[0], "a,]");
+
 const nested = JSON.stringify({
   ...basePlan,
   entity: 'brace { in string } still',

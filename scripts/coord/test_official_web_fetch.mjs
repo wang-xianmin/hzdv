@@ -205,8 +205,12 @@ const tailBytes = new TextEncoder().encode("<script>" + "Z".repeat(400 * 1024));
 const hugeBuf = new Uint8Array(headBytes.length + tailBytes.length);
 hugeBuf.set(headBytes, 0);
 hugeBuf.set(tailBytes, headBytes.length);
+const STREAM_CHUNK = 40 * 1024;
 let streamChunks = 0;
 let streamBytes = 0;
+let streamCancelled = false;
+let streamCancelCount = 0;
+let streamReadAfterCancel = false;
 const streamFetch = async (url, init) => {
   if (String(url).includes("dns-query")) return dohOk(url);
   if (init && init.redirect === "manual") {
@@ -219,15 +223,22 @@ const streamFetch = async (url, init) => {
           let off = 0;
           return {
             async read() {
+              if (streamCancelled) {
+                streamReadAfterCancel = true;
+                return { done: true, value: undefined };
+              }
               if (off >= hugeBuf.length) return { done: true, value: undefined };
-              const end = Math.min(off + 40 * 1024, hugeBuf.length);
+              const end = Math.min(off + STREAM_CHUNK, hugeBuf.length);
               const value = hugeBuf.slice(off, end);
               off = end;
               streamChunks += 1;
               streamBytes = off;
               return { done: false, value };
             },
-            async cancel() {},
+            async cancel() {
+              streamCancelCount += 1;
+              streamCancelled = true;
+            },
           };
         },
       },
@@ -241,8 +252,11 @@ const streamRes = await fetchOfficialPage("https://docs.example.com/huge", "exam
 assert.equal(streamRes.ok, true);
 assert.ok(/Particle-1/.test(streamRes.text));
 assert.equal(streamRes.truncated, true);
-assert.ok(streamBytes > MAX_BYTES);
-assert.ok(streamChunks >= 2);
+assert.equal(streamCancelled, true);
+assert.equal(streamCancelCount, 1);
+assert.equal(streamReadAfterCancel, false);
+assert.ok(streamBytes <= MAX_BYTES + STREAM_CHUNK);
+assert.ok(streamBytes < hugeBuf.length);
 assert.ok(!/ZZZZZZ/.test(streamRes.text));
 
 const shellFetch = async (url, init) => {
