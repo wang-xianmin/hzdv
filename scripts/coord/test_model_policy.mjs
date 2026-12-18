@@ -10,7 +10,15 @@ import {
   buildCooldownEntry,
   backgroundBudgetReservedHint,
   reorderMixedQueueByPolicy,
+  filterQueueByCooldown,
+  appendEmergencyFreeToQueue,
+  applyPlannerModelPolicy,
 } from "../../agent/functions/lib/model-policy.js";
+import { identOf } from "../../agent/functions/lib/tier2-preference.js";
+import {
+  TIER2_PREF_KV_KEY,
+  readTier2WithdrawnIds,
+} from "../../agent/functions/lib/tier2-preference.js";
 
 function shanghaiTime(y, mo, d, h, mi) {
   return Date.UTC(y, mo - 1, d, h - 8, mi, 0);
@@ -101,5 +109,78 @@ assert.equal(reordered[0].target.modelId, "t1");
 assert.equal(reordered[1].target.modelId, "deepseek-flash");
 assert.equal(reordered[2].target.modelId, "qwen3.8-flash");
 assert.equal(reordered[3].target.modelId, "t3");
+
+const hotQueue = [
+  { target: { tier: 2, modelId: "deepseek-flash", enabled: true }, via: "t2" },
+  { target: { tier: 2, modelId: "qwen3.8-flash", enabled: true }, via: "t2" },
+];
+const coolRt = { "deepseek-flash": { cooldown_until: biz + 60000 } };
+const filtered = filterQueueByCooldown(hotQueue, coolRt, biz);
+assert.equal(filtered.length, 1);
+assert.equal(filtered[0].target.modelId, "qwen3.8-flash");
+
+const modelsWithFree = models.concat([
+  {
+    modelId: POLICY_MODEL_IDS.free[1],
+    enabled: true,
+    tier: 2,
+  },
+]);
+const paidIds = POLICY_MODEL_IDS.chatBusiness;
+const allPaidCooled = pickModelQueue({
+  models: modelsWithFree,
+  task: "chat",
+  now: biz,
+  runtime: Object.fromEntries(
+    paidIds.map((id) => [id, { cooldown_until: biz + 999999 }])
+  ),
+});
+assert.equal(allPaidCooled.emergencyFree, true);
+const appended = appendEmergencyFreeToQueue([], allPaidCooled);
+assert.equal(appended.length, 1);
+assert.equal(identOf(appended[0]), POLICY_MODEL_IDS.free[1]);
+assert.equal(appended[0].via, "auto→emergency_free");
+
+const planEmpty = await applyPlannerModelPolicy(
+  { async get() { return null; } },
+  []
+);
+assert.equal(planEmpty.length, 0);
+
+const futureCd = Date.now() + 3600_000;
+const planAllCold = await applyPlannerModelPolicy(
+  {
+    async get(_k, type) {
+      if (type === "json") return { cooldown_until: futureCd };
+      return null;
+    },
+  },
+  [
+    { modelId: "minimax-m3.1-flash", enabled: true, tier: 2 },
+    { modelId: "deepseek-flash", enabled: true, tier: 2 },
+  ]
+);
+assert.equal(planAllCold.length, 0);
+
+const legacyKv = {
+  store: {
+    [TIER2_PREF_KV_KEY]: JSON.stringify({
+      modelId: "old-pointer",
+      withdrawnIds: ["m-legacy"],
+    }),
+  },
+  async get(k) {
+    return this.store[k] || null;
+  },
+  async put(k, v) {
+    this.store[k] = v;
+  },
+  async delete(k) {
+    delete this.store[k];
+  },
+};
+const withdrawn = await readTier2WithdrawnIds(legacyKv);
+assert.ok(withdrawn.has("m-legacy"));
+assert.equal(legacyKv.store[TIER2_PREF_KV_KEY], undefined);
 
 console.log("test_model_policy.mjs OK");

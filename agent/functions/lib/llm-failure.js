@@ -368,7 +368,24 @@ export async function afterGenerateAttemptSideEffects(
     if (noteOpts && noteOpts.notes) {
       noteOpts.notes.push(formatThrottledNote(noteOpts.uiLang, label));
     }
-    return { wrote: false, transient: true };
+    if (!modelId || !kv) return { wrote: false, transient: true };
+    const runtime = await readModelRuntimeMap(kv, [modelId]);
+    const entry = await markModelCooldown(
+      kv,
+      modelId,
+      result,
+      runtime[modelId]
+    );
+    if (entry && noteOpts && noteOpts.notes) {
+      noteOpts.notes.push(
+        formatCooldownNote(noteOpts.uiLang, label, entry.cooldown_until)
+      );
+    }
+    return {
+      wrote: !!entry,
+      transient: true,
+      cooldown_until: entry && entry.cooldown_until,
+    };
   }
 
   let kind = null;

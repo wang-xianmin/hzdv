@@ -225,7 +225,22 @@ export async function onRequest(context) {
   }
   const tier2Withdrawn = await readTier2WithdrawnIds(kv);
   const baseCands = omitWithdrawnTier2FromModels(candsOriginal, tier2Withdrawn);
-  let cands = await applyPlannerModelPolicy(kv, baseCands);
+  const cands = await applyPlannerModelPolicy(kv, baseCands);
+  if (!cands.length) {
+    const steps = fallbackSteps(message, hasWebCtx, uiLang);
+    notes.push(
+      uiLang === "en"
+        ? "Plan fallback (policy queue empty): " + steps.length + " step(s)"
+        : "规划兜底（策略队列无可用模型）：" + steps.length + " 步"
+    );
+    return jsonResponse({
+      success: true,
+      phase: "plan",
+      steps,
+      notes,
+      fallback: true,
+    });
+  }
 
   let target = cands[0];
   const apiKey0 = resolveApiKey(env, target.apiKeyEnv);

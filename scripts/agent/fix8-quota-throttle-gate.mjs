@@ -54,11 +54,14 @@ await afterGenerateAttemptSideEffects(
   transient,
   { notes, uiLang: "zh", failedLabel: "free" }
 );
-if (putCalls !== 0) {
-  throw new Error("transient 429 must not KV put, got " + putCalls);
+if (putCalls !== 1) {
+  throw new Error("transient 429 should write short cooldown once, got " + putCalls);
 }
 if (!notes.some((n) => /限流|429/.test(n))) {
   throw new Error("expected throttled note");
+}
+if (!notes.some((n) => /冷却/.test(n))) {
+  throw new Error("expected cooldown note for transient 429");
 }
 
 console.log("ok fix8-quota-throttle-gate");

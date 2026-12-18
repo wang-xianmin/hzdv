@@ -260,9 +260,46 @@ export function pushPolicyPipelineNote(notes, picked, uiLang) {
   );
 }
 
+function queueItemRow(item) {
+  if (!item || typeof item !== "object") return null;
+  if (item.target && typeof item.target === "object") return item.target;
+  return item;
+}
+
+/** 去掉 runtime 冷却中的候选（与 pickModelQueue 的 effectiveEnabled 一致） */
+export function filterQueueByCooldown(queue, runtime, nowMs) {
+  const now = Number(nowMs) || Date.now();
+  const rt = runtime || {};
+  return (queue || []).filter(function (item) {
+    const row = queueItemRow(item);
+    if (!row) return false;
+    const id = String(row.modelId || "").trim();
+    return effectiveEnabled(row, id ? rt[id] : null, now);
+  });
+}
+
+/** emergency 时把 policy 选中的免费模型真正追加进 chat 队列 */
+export function appendEmergencyFreeToQueue(queue, picked) {
+  if (!picked || !picked.emergencyFree) return queue || [];
+  const q = (queue || []).slice();
+  const seen = new Set();
+  for (const item of q) {
+    const id = identOf(item);
+    if (id) seen.add(id);
+  }
+  for (const m of picked.queue || []) {
+    const id = String(m.modelId || "").trim();
+    if (!id || seen.has(id)) continue;
+    if (!POLICY_MODEL_IDS.free.includes(id)) continue;
+    const tier = Number(m.tier) || 2;
+    q.push({ target: m, via: "auto→emergency_free" });
+    seen.add(id);
+  }
+  return q;
+}
+
 /**
- * chat 路径：omit withdrawn 之后按时段策略重排 tier2 段。
- * preferVision=true 时仍走 policy（vision 跳过免费在 pickModelQueue 内）。
+ * chat 路径：过滤冷却 → 按时段策略重排 tier2 → 紧急免费追加。
  */
 export async function applyChatModelPolicy(
   kv,
@@ -272,6 +309,7 @@ export async function applyChatModelPolicy(
   notes,
   uiLang
 ) {
+  const now = Date.now();
   const enabled = (models || []).filter(function (m) {
     return m && m.enabled !== false;
   });
@@ -288,16 +326,18 @@ export async function applyChatModelPolicy(
   const picked = pickModelQueue({
     models: enabled,
     task: "chat",
-    now: Date.now(),
+    now,
     runtime,
     preferVision: !!preferVision,
   });
-  const reordered = reorderMixedQueueByPolicy(queue, picked.queue);
+  let q = filterQueueByCooldown(queue, runtime, now);
+  q = reorderMixedQueueByPolicy(q, picked.queue);
+  q = appendEmergencyFreeToQueue(q, picked);
   pushPolicyPipelineNote(notes, picked, uiLang);
-  return { queue: reordered, picked };
+  return { queue: q, picked };
 }
 
-/** 裸模型列表（llm-plan / planner）：按 policy 排序后返回队列 */
+/** 裸模型列表（llm-plan / planner）：仅 policy 可用队列，空则 [] */
 export async function applyPlannerModelPolicy(kv, models) {
   const enabled = (models || []).filter(function (m) {
     return m && m.enabled !== false;
@@ -312,7 +352,7 @@ export async function applyPlannerModelPolicy(kv, models) {
     now: Date.now(),
     runtime,
   });
-  return picked.queue.length ? picked.queue : enabled;
+  return picked.queue.slice();
 }
 
 export async function readModelPolicyDiag(kv, models, readWithdrawnFn) {

@@ -61,20 +61,39 @@ function trimWithdrawnIds(ids, addId) {
   return out;
 }
 
+/** 指针键已废弃：读后删除（含迁移 withdrawn） */
+export async function purgeLegacyTier2PrefKv(kv) {
+  if (!kv || typeof kv.delete !== "function") return false;
+  try {
+    await kv.delete(TIER2_PREF_KV_KEY);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 async function readWithdrawnIdsArray(kv) {
   const empty = [];
   try {
     if (!kv || typeof kv.get !== "function") return empty;
-    let raw = await kv.get(TIER2_WITHDRAWN_KV_KEY);
-    if (raw) {
-      const obj = JSON.parse(String(raw));
-      return normalizeWithdrawnIds(obj && obj.withdrawnIds);
+    let fromNew = [];
+    const rawNew = await kv.get(TIER2_WITHDRAWN_KV_KEY);
+    if (rawNew) {
+      const obj = JSON.parse(String(rawNew));
+      fromNew = normalizeWithdrawnIds(obj && obj.withdrawnIds);
     }
-    raw = await kv.get(TIER2_PREF_KV_KEY);
-    if (raw) {
-      const obj = JSON.parse(String(raw));
-      return normalizeWithdrawnIds(obj && obj.withdrawnIds);
+    const rawLegacy = await kv.get(TIER2_PREF_KV_KEY);
+    if (rawLegacy) {
+      const legacy = JSON.parse(String(rawLegacy));
+      const legacyIds = normalizeWithdrawnIds(legacy && legacy.withdrawnIds);
+      if (legacyIds.length) {
+        const merged = normalizeWithdrawnIds(fromNew.concat(legacyIds));
+        await writeWithdrawnIds(kv, merged);
+        fromNew = merged;
+      }
+      await purgeLegacyTier2PrefKv(kv);
     }
+    return fromNew;
   } catch (e) {
     /* fail-open */
   }
