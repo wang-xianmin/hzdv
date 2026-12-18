@@ -536,7 +536,9 @@ function systemPrompt(replyLang, ocr, hasWeb, hasCatalog) {
           "If the materials already contain numbered items [1][2]… and the user asks for news/front page/HN/hot topics, you MUST list those items — never refuse with “no news today”. " +
           "4) Copy each URL exactly from the materials (character-for-character). " +
           "5) A Hacker News / hot-list feed is current front-page news; treat it as today’s topics. " +
-          "6) When answering in English, you may keep original titles."
+          "6) When answering in English, you may keep original titles. " +
+          "7) Start with 1–2 sentences giving a direct answer, then list only the 2–3 most relevant sources if needed; use plain-text numbering only—no Markdown bold or asterisks (**). " +
+          "Only enumerate every item when the user explicitly asks for news/list/all."
         : "") +
       ocrPromptBlock(ocr, "en")
     );
@@ -562,7 +564,9 @@ function systemPrompt(replyLang, ocr, hasWeb, hasCatalog) {
         "若材料已有 [1][2]… 编号条目，且用户在问新闻/热门/HN/今日，必须逐条列出，禁止用「没有今天的新闻」拒绝；" +
         "4）每条格式：中文译名（可简短）+ 原文标题 + 原样 URL；英文标题不要擅自改写，URL 不要翻译；" +
         "5）Hacker News / 热门列表即为当前最新热帖，可当作「今天」的新闻汇报；" +
-        "6）用户用中文提问时，必须提供中文译名，不要只贴英文标题。"
+        "6）用户用中文提问时，必须提供中文译名，不要只贴英文标题；" +
+        "7）先 1–2 句给出直接结论，再按需列 2–3 条最相关来源；用纯文本编号，禁止 Markdown 加粗/星号（**）；" +
+        "仅当用户明确要求新闻/列表/全部时才逐条罗列。"
       : "") +
     ocrPromptBlock(ocr, "zh")
   );
@@ -1693,7 +1697,8 @@ async function streamAutoGenerate(env, ctx) {
       const budgetCap = resolvePerAttemptBudgetCap(
         ctx.roundDeadline,
         attemptsLeft,
-        target
+        target,
+        { isFirst: candidateTryIndex === 1 }
       );
       const effStreamTimeout = ctx.roundDeadline
         ? ctx.roundDeadline.attemptTimeoutMs(budgetCap, 1000)
@@ -2920,7 +2925,7 @@ export async function handleLlmChat(env, body, reqOpts) {
             proxy ? 75000 : routeMode === "cf" ? 10000 : 12000,
             5000
           ),
-          maxTokens: routeMode === "cf" ? 420 : 500,
+          maxTokens: routeMode === "cf" ? 700 : 1000,
         }
       : {
           timeoutMs: roundDeadline.attemptTimeoutMs(perAttemptCap, 1000),
@@ -3086,7 +3091,8 @@ export async function handleLlmChat(env, body, reqOpts) {
     const budgetCap = resolvePerAttemptBudgetCap(
       roundDeadline,
       attemptsLeft,
-      target
+      target,
+      { isFirst: candidateTryIndex === 1 }
     );
     const hardMs = roundDeadline.attemptTimeoutMs(budgetCap, 1000);
     notes.push(

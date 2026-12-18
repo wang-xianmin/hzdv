@@ -3,7 +3,10 @@
  * 供分类器、试通、后续 /api/chat 共用。
  */
 
-import { canTokenBudgetLengthRetry } from "./llm-round-deadline.js";
+import {
+  canStreamLengthContentRetry,
+  canTokenBudgetLengthRetry,
+} from "./llm-round-deadline.js";
 import { startLlmStreamTrace } from "./llm-debug-log.js";
 
 function stopStreamTrace(traceCtl, status) {
@@ -298,6 +301,63 @@ export function businessErrorFromHttp200Body(data) {
   return null;
 }
 
+/**
+ * 非空流式结束判定（finish_reason / [DONE]）；空内容返回 null 由 finalizeEmptyStreamOutcome 处理。
+ */
+export function classifyStreamOutcome(opts) {
+  const full = opts && opts.full;
+  const trimmed = String(full || "").trim();
+  if (!trimmed) return null;
+  const finishReason = String((opts && opts.finishReason) || "");
+  const sawDone = !!(opts && opts.sawDone);
+  const env = opts && opts.env;
+  const strictOff = env && String(env.STREAM_TERMINAL_STRICT_OFF || "") === "1";
+  const resStatus = opts && opts.resStatus;
+  const started = opts && opts.started;
+  const url = opts && opts.url;
+  const viaProxy = opts && opts.viaProxy;
+  const upstreamBaseUrl = opts && opts.upstreamBaseUrl;
+  const host = upstreamErrorHost(url, viaProxy, upstreamBaseUrl);
+  const base = {
+    status: resStatus,
+    latencyMs: Date.now() - (Number(started) || Date.now()),
+    viaProxy,
+  };
+  if (finishReason === "length") {
+    return Object.assign({}, base, {
+      ok: false,
+      text: "",
+      error: "finish=length · 内容被截断",
+      skippableReason: "length_truncated",
+      needsLengthRetry: true,
+      upstreamError: buildUpstreamError({
+        host,
+        status: resStatus,
+        body: "",
+        kind: "timeout",
+      }),
+    });
+  }
+  if (!strictOff && !sawDone && !finishReason) {
+    return Object.assign({}, base, {
+      ok: false,
+      text: "",
+      error: "流式响应未正常结束（无 [DONE]/finish_reason）",
+      skippableReason: "stream_truncated",
+      upstreamError: buildUpstreamError({
+        host,
+        status: resStatus,
+        body: "",
+        kind: "timeout",
+      }),
+    });
+  }
+  return Object.assign({}, base, {
+    ok: true,
+    text: trimmed,
+  });
+}
+
 export function finalizeEmptyStreamOutcome(opts) {
   const full = opts.full;
   const sawReasoning = opts.sawReasoning;
@@ -308,15 +368,7 @@ export function finalizeEmptyStreamOutcome(opts) {
   const viaProxy = opts.viaProxy;
   const upstreamBaseUrl = opts.upstreamBaseUrl;
   const trimmed = String(full || "").trim();
-  if (trimmed) {
-    return {
-      ok: true,
-      status: resStatus,
-      text: trimmed,
-      latencyMs: Date.now() - started,
-      viaProxy,
-    };
-  }
+  if (trimmed) return null;
   if (sawReasoning) {
     return {
       ok: false,
@@ -933,6 +985,43 @@ export async function chatCompletionsStream({
         );
       }
       const full = extractAssistantText(data).trim();
+      const frN =
+        data &&
+        data.choices &&
+        data.choices[0] &&
+        (data.choices[0].finish_reason || data.choices[0].finishReason);
+      if (String(frN) === "length" && full) {
+        if (canStreamLengthContentRetry(roundDeadline, lengthRetryCount)) {
+          lengthRetryCount += 1;
+          tokenBudgetRetried = true;
+          activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
+          if (timer) clearTimeout(timer);
+          stopStreamTrace(traceCtl, "error");
+          traceCtl = null;
+          continue;
+        }
+        if (timer) clearTimeout(timer);
+        return withTokenTelemetry(
+          {
+            ok: false,
+            status: res.status,
+            text: "",
+            latencyMs: Date.now() - started,
+            error: "finish=length · 内容被截断",
+            skippableReason: "length_truncated",
+            tokenBudgetRetried,
+            viaProxy,
+            upstreamError: buildUpstreamError({
+              host: upstreamErrorHost(url, viaProxy, upstreamBaseUrl),
+              status: res.status,
+              body: "",
+              kind: "timeout",
+            }),
+          },
+          data,
+          activeMax
+        );
+      }
       if (onDelta && full) onDelta(full, full);
       return withTokenTelemetry(
         {
@@ -955,6 +1044,8 @@ export async function chatCompletionsStream({
     let buffer = "";
     let full = "";
     let sawReasoning = false;
+    let finishReason = "";
+    let sawDone = false;
     let done = false;
     let errorFrame = null;
 
@@ -974,6 +1065,7 @@ export async function chatCompletionsStream({
         const payload = line.slice(5).trim();
         if (!payload) continue;
         if (payload === "[DONE]") {
+          sawDone = true;
           done = true;
           break;
         }
@@ -1001,12 +1093,11 @@ export async function chatCompletionsStream({
           done = true;
           break;
         }
+        const ch0 = obj && obj.choices && obj.choices[0];
+        const frChunk = ch0 && (ch0.finish_reason || ch0.finishReason);
+        if (frChunk) finishReason = String(frChunk);
         const delta =
-          obj &&
-          obj.choices &&
-          obj.choices[0] &&
-          obj.choices[0].delta &&
-          obj.choices[0].delta.content;
+          ch0 && ch0.delta && ch0.delta.content;
         const rd =
           obj &&
           obj.choices &&
@@ -1043,18 +1134,47 @@ export async function chatCompletionsStream({
       };
     }
 
-    let streamOut = finalizeEmptyStreamOutcome({
+    let streamOut = null;
+    const classified = classifyStreamOutcome({
       full,
-      sawReasoning,
+      finishReason,
+      sawDone,
+      env,
       resStatus: res.status,
-      buffer,
       started,
       url,
       viaProxy,
       upstreamBaseUrl,
-      model,
     });
+    if (classified) {
+      if (classified.needsLengthRetry) {
+        if (canStreamLengthContentRetry(roundDeadline, lengthRetryCount)) {
+          lengthRetryCount += 1;
+          tokenBudgetRetried = true;
+          activeMax = Math.min(8192, Math.max(activeMax * 4, 512));
+          if (timer) clearTimeout(timer);
+          stopStreamTrace(traceCtl, "error");
+          traceCtl = null;
+          continue;
+        }
+      }
+      streamOut = Object.assign({}, classified);
+    }
+    if (!streamOut) {
+      streamOut = finalizeEmptyStreamOutcome({
+        full,
+        sawReasoning,
+        resStatus: res.status,
+        buffer,
+        started,
+        url,
+        viaProxy,
+        upstreamBaseUrl,
+        model,
+      });
+    }
     if (
+      streamOut &&
       !streamOut.ok &&
       (streamOut.skippableReason === "reasoning_only" || streamOut.sawReasoning)
     ) {

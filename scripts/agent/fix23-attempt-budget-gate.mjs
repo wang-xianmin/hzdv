@@ -1,10 +1,11 @@
 import {
   ATTEMPT_BUDGET_MIN_MS,
   ATTEMPT_BUDGET_MAX_MS,
+  FIRST_ATTEMPT_BUDGET_MAX_MS,
   attemptBudgetMs,
   createRoundDeadline,
   isSingleAttemptWallClockFailure,
-} from "./llm-round-deadline.js";
+} from "../../agent/functions/lib/llm-round-deadline.js";
 
 const d = createRoundDeadline(22000, Date.now());
 // 22s / 3 候选 ≈ 7333
@@ -18,7 +19,7 @@ if (cap3 < 7000 || cap3 > 8000) {
 
 const d2 = createRoundDeadline(50000, Date.now());
 const capMax = attemptBudgetMs(d2, 1);
-if (capMax !== ATTEMPT_BUDGET_MAX_MS) {
+if (capMax !== FIRST_ATTEMPT_BUDGET_MAX_MS) {
   throw new Error("cap clamp max " + capMax);
 }
 

@@ -3,7 +3,7 @@ import {
   attemptBudgetMs,
   createRoundDeadline,
   resolveGenerateBudgetMs,
-} from "./llm-round-deadline.js";
+} from "../../agent/functions/lib/llm-round-deadline.js";
 
 const bodyWeb = { webProvided: true };
 const bodyPlain = {};
@@ -24,8 +24,12 @@ if (resolveGenerateBudgetMs(bodyWeb, true, false) !== 90000) {
   throw new Error("proxy sync web budget");
 }
 
-// FIX23 协同：60s、4 候选 → 单次 cap 15s
+// FIX23 协同：60s、4 候选 → 首候选 30s，均分 15s
 const d = createRoundDeadline(60000, Date.now());
+const capFirst = attemptBudgetMs(d, 4, { isFirst: true });
+if (capFirst !== 30000) {
+  throw new Error("60s/4 first expected 30000 got " + capFirst);
+}
 const cap4 = attemptBudgetMs(d, 4);
 if (cap4 !== 15000) {
   throw new Error("60s/4 cap expected 15000 got " + cap4);

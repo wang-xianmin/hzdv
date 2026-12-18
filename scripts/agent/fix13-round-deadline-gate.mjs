@@ -4,7 +4,7 @@ import {
   LENGTH_RETRY_MIN_REMAIN_MS,
   MAX_LENGTH_RETRIES_PER_CANDIDATE,
   wallClockRoundResult,
-} from "./llm-round-deadline.js";
+} from "../../agent/functions/lib/llm-round-deadline.js";
 
 const d = createRoundDeadline(5000, Date.now());
 const cap = d.attemptTimeoutMs(75000, 500);

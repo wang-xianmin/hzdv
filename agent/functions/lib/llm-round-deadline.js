@@ -8,6 +8,10 @@ export const MAX_LENGTH_RETRIES_PER_CANDIDATE = 2;
 /** FIX23：单次尝试预算下限/上限（ms） */
 export const ATTEMPT_BUDGET_MIN_MS = 6000;
 export const ATTEMPT_BUDGET_MAX_MS = 15000;
+export const FIRST_ATTEMPT_BUDGET_MAX_MS = 30000;
+
+/** 流式 finish=length 重试：整轮剩余须 >10s */
+export const STREAM_LENGTH_RETRY_MIN_REMAIN_MS = 10000;
 
 /** FIX27：模型库行 attemptTimeoutMs 合法区间（ms） */
 export const MODEL_ATTEMPT_TIMEOUT_MIN_MS = 5000;
@@ -44,14 +48,29 @@ export function resolveGenerateBudgetMs(body, proxy, streamMode) {
  * @param {ReturnType<createRoundDeadline>} roundDeadline
  * @param {number} attemptsLeft 含当前在内的剩余尝试数
  */
-export function attemptBudgetMs(roundDeadline, attemptsLeft) {
+export function attemptBudgetMs(roundDeadline, attemptsLeft, opts) {
   const left = Math.max(1, Number(attemptsLeft) || 1);
   const rem =
     roundDeadline && typeof roundDeadline.remainingMs === "function"
       ? roundDeadline.remainingMs()
       : 0;
   if (rem <= 0) return ATTEMPT_BUDGET_MIN_MS;
-  const share = Math.floor(rem / left);
+  const isFirst = !!(opts && opts.isFirst);
+  if (left === 1) {
+    return Math.max(
+      ATTEMPT_BUDGET_MIN_MS,
+      Math.min(FIRST_ATTEMPT_BUDGET_MAX_MS, rem)
+    );
+  }
+  let share;
+  if (isFirst && left > 1) {
+    share = Math.floor(rem * 0.5);
+    return Math.max(
+      ATTEMPT_BUDGET_MIN_MS,
+      Math.min(FIRST_ATTEMPT_BUDGET_MAX_MS, share)
+    );
+  }
+  share = Math.floor(rem / left);
   return Math.max(
     ATTEMPT_BUDGET_MIN_MS,
     Math.min(ATTEMPT_BUDGET_MAX_MS, share)
@@ -80,11 +99,23 @@ export function parseModelAttemptTimeoutMs(target) {
 /**
  * FIX27：单次尝试预算上限（模型行优先，否则 FIX23 均分 clamp）。
  */
-export function resolvePerAttemptBudgetCap(roundDeadline, attemptsLeft, target) {
-  const shared = attemptBudgetMs(roundDeadline, attemptsLeft);
+export function resolvePerAttemptBudgetCap(roundDeadline, attemptsLeft, target, opts) {
+  const shared = attemptBudgetMs(roundDeadline, attemptsLeft, opts);
   const modelMs = parseModelAttemptTimeoutMs(target);
   if (modelMs != null) return modelMs;
   return shared;
+}
+
+export function canStreamLengthContentRetry(roundDeadline, lengthRetryCount) {
+  const n = Number(lengthRetryCount) || 0;
+  if (n >= MAX_LENGTH_RETRIES_PER_CANDIDATE) return false;
+  if (
+    !roundDeadline ||
+    typeof roundDeadline.remainingMs !== "function"
+  ) {
+    return true;
+  }
+  return roundDeadline.remainingMs() > STREAM_LENGTH_RETRY_MIN_REMAIN_MS;
 }
 
 /** 单次尝试墙钟失败（整轮未标记 wallClockRound） */
