@@ -144,40 +144,29 @@ assert.equal(appended[0].via, "auto→emergency_free");
 const tier1Only = [
   { target: { tier: 1, modelId: "small-t1", enabled: true }, via: "t1" },
 ];
-assert.equal(
-  shouldAppendEmergencyFree(tier1Only, [], allPaidCooled, false),
-  false
-);
-const noAppend = appendEmergencyFreeToQueue([], allPaidCooled);
-assert.equal(
-  shouldAppendEmergencyFree([], [], allPaidCooled, false),
-  true
-);
-assert.equal(noAppend.length, 1);
+assert.equal(shouldAppendEmergencyFree(tier1Only, allPaidCooled, false), false);
 
-assert.equal(
-  shouldAppendEmergencyFree([], [], allPaidCooled, true),
-  false
-);
+assert.equal(shouldAppendEmergencyFree([], allPaidCooled, false), true);
+assert.equal(shouldAppendEmergencyFree([], allPaidCooled, true), false);
 
 const tier2OnlyCooled = [
   { target: { tier: 2, modelId: "deepseek-flash", enabled: true }, via: "t2" },
 ];
-assert.equal(
-  shouldAppendEmergencyFree(tier2OnlyCooled, [], allPaidCooled, false),
-  true
-);
+const tier2FilteredEmpty = filterQueueByCooldown(tier2OnlyCooled, coolRt, biz);
+assert.equal(tier2FilteredEmpty.length, 0);
+assert.equal(shouldAppendEmergencyFree(tier2FilteredEmpty, allPaidCooled, false), true);
 
-const tier1CooledStillBlocks = [
+const bothCooled = [
   { target: { tier: 1, modelId: "small-t1", enabled: true }, via: "t1" },
   { target: { tier: 2, modelId: "deepseek-flash", enabled: true }, via: "t2" },
 ];
-const tier1Filtered = filterQueueByCooldown(tier1CooledStillBlocks, coolRt, biz);
-assert.equal(tier1Filtered.length, 1);
-assert.equal(
-  shouldAppendEmergencyFree(tier1CooledStillBlocks, tier1Filtered, allPaidCooled, false),
-  false
-);
+const allColdRt = {
+  "small-t1": { cooldown_until: Date.now() + 3600_000 },
+  "deepseek-flash": { cooldown_until: Date.now() + 3600_000 },
+};
+const afterAllCold = filterQueueByCooldown(bothCooled, allColdRt, Date.now());
+assert.equal(afterAllCold.length, 0);
+assert.equal(shouldAppendEmergencyFree(afterAllCold, allPaidCooled, false), true);
 
 const planEmpty = await applyPlannerModelPolicy(
   { async get() { return null; } },

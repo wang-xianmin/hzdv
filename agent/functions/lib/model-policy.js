@@ -278,17 +278,11 @@ export function filterQueueByCooldown(queue, runtime, nowMs) {
   });
 }
 
-/** tier1/tier3 仍在组装队列里时禁止 emergency（即使冷却后被滤光） */
-export function shouldAppendEmergencyFree(assembledQueue, afterPolicyQueue, picked, preferVision) {
+/** policy 后候选队列为空、非 vision、且 policy 标 emergency 时才可追加免费 */
+export function shouldAppendEmergencyFree(afterPolicyQueue, picked, preferVision) {
   if (preferVision) return false;
   if (!picked || !picked.emergencyFree) return false;
-  if ((afterPolicyQueue || []).length > 0) return false;
-  const assembled = assembledQueue || [];
-  for (let i = 0; i < assembled.length; i++) {
-    const t = tierOf(assembled[i]);
-    if (t === 1 || t === 3) return false;
-  }
-  return true;
+  return !(afterPolicyQueue || []).length;
 }
 
 /** 仅当 shouldAppendEmergencyFree 为 true 时调用，向空队列追加免费模型 */
@@ -340,12 +334,9 @@ export async function applyChatModelPolicy(
     runtime,
     preferVision: !!preferVision,
   });
-  const assembledQueue = queue;
-  let q = filterQueueByCooldown(assembledQueue, runtime, now);
+  let q = filterQueueByCooldown(queue, runtime, now);
   q = reorderMixedQueueByPolicy(q, picked.queue);
-  if (
-    shouldAppendEmergencyFree(assembledQueue, q, picked, !!preferVision)
-  ) {
+  if (shouldAppendEmergencyFree(q, picked, !!preferVision)) {
     const lenBefore = q.length;
     q = appendEmergencyFreeToQueue(q, picked);
     if (q.length > lenBefore) {
