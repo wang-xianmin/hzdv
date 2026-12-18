@@ -3,6 +3,8 @@ import {
   fetchOfficialPage,
   isJsShellText,
   stripHtmlToText,
+  trimIncompleteHtml,
+  MAX_BYTES,
 } from "../../agent/functions/lib/official-web-fetch.js";
 import {
   assembleWebCtxHardCap,
@@ -20,6 +22,15 @@ assert.equal(isJsShellText("Please Enable JavaScript to view this page"), true);
 const html = "<html><title>T</title><body><p>" + "hello ".repeat(40) + "</p></body></html>";
 const text = stripHtmlToText(html);
 assert.ok(text.includes("hello"));
+
+const fullHtml = "<html><body><p>keep</p><script>ok();</script></body></html>";
+assert.equal(trimIncompleteHtml(fullHtml), fullHtml);
+const openScript = "<html><p>Particle-1 pricing visible</p><script>var junk=1;";
+const trimmed = trimIncompleteHtml(openScript);
+assert.ok(trimmed.includes("Particle-1"));
+assert.ok(!/<script/i.test(trimmed));
+const openStyle = "<html><p>x</p><style>.a{color:red";
+assert.ok(!/<style/i.test(trimIncompleteHtml(openStyle)));
 
 function dohOk(url) {
   const u = String(url);
@@ -173,16 +184,66 @@ const largeCl = async (url, init) => {
         get: (k) =>
           k === "content-type" ? "text/html" : k === "content-length" ? String(400 * 1024) : null,
       },
-      arrayBuffer: async () => new Uint8Array(10).buffer,
+      arrayBuffer: async () =>
+        new TextEncoder()
+          .encode("<html><body><p>" + "openrouter pricing ".repeat(12) + "</p></body></html>")
+          .buffer,
     };
   }
   return { ok: false };
 };
-assert.equal(
-  (await fetchOfficialPage("https://docs.example.com/big", "example.com", { fetchImpl: largeCl }))
-    .error,
-  "too_large"
+const bigRes = await fetchOfficialPage("https://docs.example.com/big", "example.com", {
+  fetchImpl: largeCl,
+});
+assert.equal(bigRes.ok, true);
+
+const marker = "Particle-1 pricing free tier visible " + "detail ".repeat(12);
+const headBytes = new TextEncoder().encode(
+  "<!DOCTYPE html><html><body><p>" + marker + "</p>"
 );
+const tailBytes = new TextEncoder().encode("<script>" + "Z".repeat(400 * 1024));
+const hugeBuf = new Uint8Array(headBytes.length + tailBytes.length);
+hugeBuf.set(headBytes, 0);
+hugeBuf.set(tailBytes, headBytes.length);
+let streamChunks = 0;
+let streamBytes = 0;
+const streamFetch = async (url, init) => {
+  if (String(url).includes("dns-query")) return dohOk(url);
+  if (init && init.redirect === "manual") {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k === "content-type" ? "text/html" : null) },
+      body: {
+        getReader() {
+          let off = 0;
+          return {
+            async read() {
+              if (off >= hugeBuf.length) return { done: true, value: undefined };
+              const end = Math.min(off + 40 * 1024, hugeBuf.length);
+              const value = hugeBuf.slice(off, end);
+              off = end;
+              streamChunks += 1;
+              streamBytes = off;
+              return { done: false, value };
+            },
+            async cancel() {},
+          };
+        },
+      },
+    };
+  }
+  return { ok: false };
+};
+const streamRes = await fetchOfficialPage("https://docs.example.com/huge", "example.com", {
+  fetchImpl: streamFetch,
+});
+assert.equal(streamRes.ok, true);
+assert.ok(/Particle-1/.test(streamRes.text));
+assert.equal(streamRes.truncated, true);
+assert.ok(streamBytes > MAX_BYTES);
+assert.ok(streamChunks >= 2);
+assert.ok(!/ZZZZZZ/.test(streamRes.text));
 
 const shellFetch = async (url, init) => {
   if (String(url).includes("dns-query")) return dohOk(url);

@@ -18,6 +18,7 @@ import {
 import { resolveGenerateProxy } from "./route-mode.js";
 
 export const PLANNER_TIMEOUT_MS = 8000;
+export const PLANNER_RETRY_MIN_MS = 1500;
 const FREE_IDS = new Set(POLICY_MODEL_IDS.free);
 
 export function isTier2WebResearchEnabled(env) {
@@ -25,17 +26,71 @@ export function isTier2WebResearchEnabled(env) {
   return true;
 }
 
-function extractJsonLine(text) {
-  const s = String(text || "").trim();
-  const line = s.split("\n").find((l) => l.trim().startsWith("{")) || s;
-  const start = line.indexOf("{");
-  const end = line.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
+function tryParsePlannerJsonString(str) {
   try {
-    return JSON.parse(line.slice(start, end + 1));
+    return JSON.parse(str);
   } catch (e) {
-    return null;
+    const fixed = str.replace(/,(\s*[}\]])/g, "$1");
+    try {
+      return JSON.parse(fixed);
+    } catch (e2) {
+      return null;
+    }
   }
+}
+
+export function parsePlannerJson(text) {
+  let s = String(text || "").trim();
+  if (!s) return null;
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) s = fence[1].trim();
+  const direct = tryParsePlannerJsonString(s);
+  if (direct && typeof direct === "object") return direct;
+  const start = s.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = start; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) {
+        const slice = s.slice(start, i + 1);
+        const obj = tryParsePlannerJsonString(slice);
+        if (obj && typeof obj === "object") return obj;
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export function sanitizePlannerError(err) {
+  let s = String(err || "unknown")
+    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (s.length > 32) s = s.slice(0, 32);
+  return s || "unknown";
+}
+
+export function isRetryablePlannerError(error) {
+  const e = String(error || "");
+  if (e === "timeout" || e === "no_model" || e === "no_key" || e === "empty") return false;
+  if (e === "parse" || e === "strategy") return true;
+  return false;
 }
 
 function cleanControl(s, max) {
@@ -104,22 +159,28 @@ export function validateWebResearchPlan(raw, officialDomainHint) {
 }
 
 function plannerSystemPrompt(uiLang) {
+  const fmt =
+    uiLang === "en"
+      ? "Output ONE line of pure JSON only — no Markdown fences, no explanation, no line breaks."
+      : "只输出一行纯 JSON，不要 Markdown 代码块、不要解释、不要换行。";
   const extra =
     uiLang === "en"
       ? " Leave official_domain/urls empty if unsure. queries are on-site search terms only — no site: or external domains. Known public JSON/API URLs may go in official_urls."
       : " official_domain/urls 不确定则留空；queries 为官网站内检索词，禁止 site: 或外站域名；已知官方 JSON/API URL 可放 official_urls。";
   if (uiLang === "en") {
     return (
-      "You are a web research planner. Output ONE line of JSON only: " +
-      '{"strategy":"official"|"general","entity":"","official_domain":"","official_urls":[],"queries":["",""],"steps":[],"reason":""}. ' +
+      "You are a web research planner. " +
+      fmt +
+      ' Schema: {"strategy":"official"|"general","entity":"","official_domain":"","official_urls":[],"queries":["",""],"steps":[],"reason":""}. ' +
       "Vendor/product/API/pricing/docs → official; news/compare/community/real-time → general. " +
       "Fill official_domain/urls only when confident. queries 2-3 short on-site phrases. reason <=40 chars (notes only)." +
       extra
     );
   }
   return (
-    "你是联网研究规划器。只输出一行 JSON：" +
-    '{"strategy":"official"|"general","entity":"","official_domain":"","official_urls":[],"queries":["",""],"steps":[],"reason":""}。' +
+    "你是联网研究规划器。" +
+    fmt +
+    ' 格式：{"strategy":"official"|"general","entity":"","official_domain":"","official_urls":[],"queries":["",""],"steps":[],"reason":""}。' +
     "厂商/产品/API/价格/文档 → official；新闻/对比/社区/实时 → general。" +
     "仅确知时填 official_domain/urls；queries 2-3 条站内短语；reason 仅 notes、≤40 字。" +
     extra
@@ -155,17 +216,70 @@ export async function pickWebPlannerTarget(env, kv) {
   }
 }
 
-export async function runWebResearchPlanner(env, ctx) {
+async function plannerOneCall({
+  target,
+  proxy,
+  apiKey,
+  uiLang,
+  userContent,
+  remainingMs,
+  signal,
+  chatFn,
+}) {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const abortOuter = signal;
+  if (abortOuter && ctrl) {
+    if (abortOuter.aborted) ctrl.abort();
+    else abortOuter.addEventListener("abort", () => ctrl.abort());
+  }
+  const ms = Math.max(500, remainingMs);
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+  try {
+    const result = await chatFn({
+      baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
+      apiKey: proxy ? proxy.apiKey : apiKey,
+      upstreamBaseUrl: proxy ? target.baseUrl : null,
+      upstreamApiKey: proxy ? apiKey : null,
+      model: target.modelId,
+      messages: [
+        { role: "system", content: plannerSystemPrompt(uiLang) },
+        { role: "user", content: userContent },
+      ],
+      temperature: 0.1,
+      max_tokens: 480,
+      timeoutMs: ms,
+      signal: ctrl ? ctrl.signal : abortOuter,
+    });
+    const raw = extractAssistantText(result.data) || "";
+    const parsed = parsePlannerJson(raw);
+    if (!parsed) return { ok: false, error: "parse" };
+    const validated = validateWebResearchPlan(parsed);
+    if (!validated.ok) return { ok: false, error: validated.error };
+    return { ok: true, plan: validated.plan };
+  } catch (e) {
+    if (e && e.name === "AbortError") return { ok: false, error: "timeout" };
+    const msg = String((e && e.message) || e || "upstream");
+    if (/timeout|timed out|abort/i.test(msg)) return { ok: false, error: "timeout" };
+    return { ok: false, error: sanitizePlannerError(msg) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function runWebResearchPlanner(env, ctx, deps) {
+  const chatFn = (deps && deps.chatCompletions) || chatCompletions;
   try {
     const kv = pickKvBinding(env);
     const uiLang = ctx.uiLang || "zh";
     const message = String(ctx.message || "").trim();
     if (!message) return { ok: false, error: "empty", fallback: true };
 
-    const target = await pickWebPlannerTarget(env, kv);
+    const target =
+      (deps && deps.plannerTarget) || (await pickWebPlannerTarget(env, kv));
     if (!target) return { ok: false, error: "no_model", fallback: true };
 
-    const apiKey = resolveApiKey(env, target.apiKeyEnv);
+    const apiKey =
+      (deps && deps.plannerApiKey) || resolveApiKey(env, target.apiKeyEnv);
     if (!apiKey) return { ok: false, error: "no_key", fallback: true };
 
     const systemSettings = ctx.systemSettings || {};
@@ -182,48 +296,65 @@ export async function runWebResearchPlanner(env, ctx) {
         ? "\n" + String(ctx.clientContextLine).slice(0, 400)
         : "";
 
-    const user =
+    const userBase =
       (uiLang === "en" ? "Question:\n" : "用户问题：\n") +
       message.slice(0, 1200) +
       ccLine;
+
+    const deadline = Date.now() + PLANNER_TIMEOUT_MS;
+    const remain = () => Math.max(0, deadline - Date.now());
 
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), PLANNER_TIMEOUT_MS) : null;
 
     try {
-      const result = await chatCompletions({
-        baseUrl: proxy ? proxy.baseUrl : target.baseUrl,
-        apiKey: proxy ? proxy.apiKey : apiKey,
-        upstreamBaseUrl: proxy ? target.baseUrl : null,
-        upstreamApiKey: proxy ? apiKey : null,
-        model: target.modelId,
-        messages: [
-          { role: "system", content: plannerSystemPrompt(uiLang) },
-          { role: "user", content: user },
-        ],
-        temperature: 0.1,
-        max_tokens: 280,
-        timeoutMs: PLANNER_TIMEOUT_MS,
+      let attempt = await plannerOneCall({
+        target,
+        proxy,
+        apiKey,
+        uiLang,
+        userContent: userBase,
+        remainingMs: remain(),
         signal: ctrl ? ctrl.signal : undefined,
+        chatFn,
       });
-      const raw = extractAssistantText(result.data) || "";
-      const parsed = extractJsonLine(raw);
-      const validated = validateWebResearchPlan(parsed);
-      if (!validated.ok) {
-        return { ok: false, error: validated.error, fallback: true, model: target.modelId };
+
+      if (
+        !attempt.ok &&
+        isRetryablePlannerError(attempt.error) &&
+        remain() >= PLANNER_RETRY_MIN_MS
+      ) {
+        const retryHint =
+          uiLang === "en"
+            ? "\n\nReply with one line of pure JSON only. No markdown or explanation."
+            : "\n\n只输出一行纯 JSON，不要 Markdown 或解释。";
+        const second = await plannerOneCall({
+          target,
+          proxy,
+          apiKey,
+          uiLang,
+          userContent: userBase + retryHint,
+          remainingMs: remain(),
+          signal: ctrl ? ctrl.signal : undefined,
+          chatFn,
+        });
+        if (second.ok) attempt = second;
+        else attempt = second;
+      }
+
+      if (!attempt.ok) {
+        return {
+          ok: false,
+          error: sanitizePlannerError(attempt.error),
+          fallback: true,
+          model: target.modelId,
+        };
       }
       return {
         ok: true,
-        plan: validated.plan,
+        plan: attempt.plan,
         model: target.modelId,
         businessHours: isBusinessHours(Date.now()),
-      };
-    } catch (e) {
-      return {
-        ok: false,
-        error: e && e.name === "AbortError" ? "timeout" : String((e && e.message) || e),
-        fallback: true,
-        model: target.modelId,
       };
     } finally {
       if (timer) clearTimeout(timer);
@@ -231,7 +362,7 @@ export async function runWebResearchPlanner(env, ctx) {
   } catch (e) {
     return {
       ok: false,
-      error: String((e && e.message) || e),
+      error: sanitizePlannerError((e && e.message) || e),
       fallback: true,
     };
   }

@@ -18,6 +18,7 @@ import {
 import {
   isTier2WebResearchEnabled,
   runWebResearchPlanner,
+  sanitizePlannerError,
 } from "../lib/web-research-plan.js";
 import {
   WebsearchBudget,
@@ -249,10 +250,11 @@ export async function onRequest(context) {
               (planned.model ? " · " + planned.model : "")
         );
       } else {
+        const perr = sanitizePlannerError(planned.error || "unknown");
         notes.push(
           uiLang === "en"
-            ? "② Web planner fallback → general Tavily"
-            : "② 联网规划失败 → 回落 Tavily 全站"
+            ? "② Web planner failed (" + perr + ") → general Tavily"
+            : "② 联网规划失败（" + perr + "）→ 回落 Tavily 全站"
         );
       }
     }

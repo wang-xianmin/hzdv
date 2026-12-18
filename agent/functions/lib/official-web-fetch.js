@@ -8,6 +8,26 @@ const MAX_BYTES = 300 * 1024;
 const ALLOWED_CT =
   /^(text\/html|application\/json|text\/plain|application\/xml|text\/xml|application\/xhtml\+xml)/i;
 
+export function trimIncompleteHtml(html) {
+  let s = String(html || "");
+  for (const tag of ["script", "style"]) {
+    const openRe = new RegExp("<" + tag + "\\b", "gi");
+    const closeRe = new RegExp("</" + tag + "\\s*>", "gi");
+    const openPositions = [];
+    let m;
+    openRe.lastIndex = 0;
+    while ((m = openRe.exec(s)) !== null) openPositions.push(m.index);
+    let closes = 0;
+    closeRe.lastIndex = 0;
+    while (closeRe.exec(s)) closes += 1;
+    const opens = openPositions.length;
+    if (opens > closes && openPositions.length > 0) {
+      s = s.slice(0, openPositions[openPositions.length - 1]);
+    }
+  }
+  return s;
+}
+
 export function stripHtmlToText(html) {
   let s = String(html || "");
   s = s.replace(/<script[\s\S]*?<\/script>/gi, " ");
@@ -46,28 +66,34 @@ export function isJsShellText(text) {
   return false;
 }
 
-async function readBodyLimited(res, maxBytes) {
+async function readBodyPrefix(res, maxBytes) {
   if (!res.body || typeof res.body.getReader !== "function") {
     const buf = await res.arrayBuffer();
-    if (buf.byteLength > maxBytes) return { ok: false, error: "too_large" };
-    return { ok: true, bytes: new Uint8Array(buf) };
+    const truncated = buf.byteLength > maxBytes;
+    const slice = truncated ? buf.slice(0, maxBytes) : buf;
+    return { ok: true, bytes: new Uint8Array(slice), truncated };
   }
   const reader = res.body.getReader();
   const chunks = [];
   let total = 0;
+  let truncated = false;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     const n = value ? value.byteLength : 0;
     if (n <= 0) continue;
-    total += n;
-    if (total > maxBytes) {
+    if (total + n > maxBytes) {
+      const need = maxBytes - total;
+      if (need > 0) chunks.push(value.slice(0, need));
+      total = maxBytes;
+      truncated = true;
       try {
         await reader.cancel();
       } catch (e) {}
-      return { ok: false, error: "too_large" };
+      break;
     }
     chunks.push(value);
+    total += n;
   }
   const out = new Uint8Array(total);
   let off = 0;
@@ -75,7 +101,7 @@ async function readBodyLimited(res, maxBytes) {
     out.set(c, off);
     off += c.byteLength;
   }
-  return { ok: true, bytes: out };
+  return { ok: true, bytes: out, truncated };
 }
 
 function deadlineMs(opts) {
@@ -147,13 +173,15 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         continue;
       }
       if (!res.ok) return { ok: false, error: "http_" + status };
-      const cl = res.headers.get("content-length");
-      if (cl != null && Number(cl) > MAX_BYTES) return { ok: false, error: "too_large" };
       const ct = String(res.headers.get("content-type") || "").split(";")[0].trim();
       if (!ALLOWED_CT.test(ct)) return { ok: false, error: "content_type" };
-      const body = await readBodyLimited(res, MAX_BYTES);
-      if (!body.ok) return { ok: false, error: body.error || "too_large" };
-      const raw = new TextDecoder("utf-8", { fatal: false }).decode(body.bytes);
+      const body = await readBodyPrefix(res, MAX_BYTES);
+      if (!body.ok) return { ok: false, error: body.error || "read_fail" };
+      let raw = new TextDecoder("utf-8", { fatal: false }).decode(body.bytes);
+      const truncated = !!body.truncated;
+      if (truncated && /html/i.test(ct)) {
+        raw = trimIncompleteHtml(raw);
+      }
       let text = "";
       if (/json/i.test(ct)) text = summarizeJsonText(raw);
       else text = stripHtmlToText(raw);
@@ -164,6 +192,7 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         fetchedAt: Date.now(),
         text: text.slice(0, 3000),
         contentType: ct,
+        truncated,
       };
     } catch (e) {
       if (e && e.name === "AbortError") return { ok: false, error: "timeout" };
@@ -192,3 +221,5 @@ export function extractPublicHttpsHost(url) {
   const parsed = parseHttpUrl(url, null);
   return parsed ? parsed.host : "";
 }
+
+export { MAX_BYTES };
