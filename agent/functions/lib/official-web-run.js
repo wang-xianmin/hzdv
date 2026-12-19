@@ -13,6 +13,7 @@ import {
   formatOfficialDirectSection,
   formatOfficialSearchSection,
   WEB_CTX_HARD_CAP,
+  balanceOfficialWebCtxSections,
 } from "./official-web-ctx.js";
 
 export const GENERAL_FALLBACK_RESERVE_MS = 4000;
@@ -267,8 +268,12 @@ export function buildWebCtxFromParts(officialParts, generalPack, replyLang, uiLa
   const generalSection = generalPack && generalPack.ok ? formatWebContext(generalPack, replyLang) : "";
   const sections = [];
   if (officialParts) {
-    if (officialParts.directSection) sections.push(officialParts.directSection);
-    if (officialParts.searchSection) sections.push(officialParts.searchSection);
+    const balanced = balanceOfficialWebCtxSections(
+      officialParts.directSection,
+      officialParts.searchSection
+    );
+    if (balanced.directSection) sections.push(balanced.directSection);
+    if (balanced.searchSection) sections.push(balanced.searchSection);
   }
   if (generalSection) sections.push(generalSection);
   return assembleWebCtxHardCap(sections, WEB_CTX_HARD_CAP);

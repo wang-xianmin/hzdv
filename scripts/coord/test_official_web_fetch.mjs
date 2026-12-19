@@ -430,4 +430,55 @@ const section = formatOfficialSearchSection([many], "zh");
 const urlCount = (section.match(/URL:/g) || []).length;
 assert.ok(urlCount <= 8);
 
+
+
+const navNoise = "NAV_ONLY_MARKER_" + "nav ".repeat(80);
+const mainReal = "REAL_MAIN_CONTENT_" + "model ".repeat(60);
+const mainHtml =
+  "<html><title>Test</title><body><nav>" +
+  navNoise +
+  "</nav><main><p>" +
+  mainReal +
+  "</p></main></body></html>";
+const mainText = stripHtmlToText(mainHtml);
+assert.ok(mainText.includes("REAL_MAIN_CONTENT"));
+assert.ok(!mainText.includes("NAV_ONLY_MARKER"));
+
+const shortMain =
+  "<html><body><nav>" +
+  navNoise +
+  "</nav><main>tiny</main><p>fallback filler " +
+  "word ".repeat(50) +
+  "</p></body></html>";
+const shortMainText = stripHtmlToText(shortMain);
+assert.ok(shortMainText.includes("fallback filler"));
+assert.ok(shortMainText.includes("NAV_ONLY_MARKER")); // fallback 整页含 nav
+
+const SEARCH_MARKER_BUDGET = "UNIQUE_SEARCH_MARKER_BUDGET";
+const longDirect = "【官网直查】" + "D".repeat(3200);
+const searchChunk = SEARCH_MARKER_BUDGET + " " + "S".repeat(500);
+const budgetCtx = buildWebCtxFromParts(
+  {
+    directSection: longDirect,
+    searchSection: "【官网搜索】\n[1] t\nURL: https://x\n" + searchChunk,
+  },
+  null,
+  "zh",
+  "zh"
+);
+assert.ok(budgetCtx.length <= WEB_CTX_HARD_CAP);
+assert.ok(budgetCtx.indexOf("【官网直查】") < budgetCtx.indexOf(SEARCH_MARKER_BUDGET));
+assert.ok(budgetCtx.includes(SEARCH_MARKER_BUDGET));
+const directPart = budgetCtx.slice(0, budgetCtx.indexOf("【官网搜索】"));
+assert.ok(directPart.length <= 2205);
+
+const directOnly = buildWebCtxFromParts(
+  { directSection: "【官网直查】" + "L".repeat(3400), searchSection: "" },
+  null,
+  "zh",
+  "zh"
+);
+assert.ok(directOnly.length <= WEB_CTX_HARD_CAP);
+assert.ok(directOnly.length > 3000);
+
 console.log("test_official_web_fetch.mjs OK");

@@ -28,24 +28,49 @@ export function trimIncompleteHtml(html) {
   return s;
 }
 
-export function stripHtmlToText(html) {
-  let s = String(html || "");
-  s = s.replace(/<script[\s\S]*?<\/script>/gi, " ");
-  s = s.replace(/<style[\s\S]*?<\/style>/gi, " ");
-  const titleM = s.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleM ? titleM[1].replace(/<[^>]+>/g, " ").trim() : "";
-  s = s.replace(/<[^>]+>/g, " ");
-  s = s
+function htmlFragmentToPlain(fragment) {
+  let t = String(fragment || "");
+  t = t.replace(/<[^>]+>/g, " ");
+  return t
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/\s+/g, " ")
     .trim();
-  const body = s.slice(0, 12000);
-  const out = (title ? "Title: " + title + "\n" : "") + body;
+}
+
+function extractMainOrArticleHtml(htmlNoScript) {
+  const s = String(htmlNoScript || "");
+  const mainClosed = s.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  if (mainClosed) return mainClosed[1];
+  const articleClosed = s.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
+  if (articleClosed) return articleClosed[1];
+  const mainOpen = s.match(/<main\b[^>]*>([\s\S]*)$/i);
+  if (mainOpen) return mainOpen[1];
+  const articleOpen = s.match(/<article\b[^>]*>([\s\S]*)$/i);
+  if (articleOpen) return articleOpen[1];
+  return null;
+}
+
+export function stripHtmlToText(html) {
+  let s = String(html || "");
+  s = s.replace(/<script[\s\S]*?<\/script>/gi, " ");
+  s = s.replace(/<style[\s\S]*?<\/style>/gi, " ");
+  const titleM = s.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleM ? titleM[1].replace(/<[^>]+>/g, " ").trim() : "";
+  const mainHtml = extractMainOrArticleHtml(s);
+  let plain = "";
+  if (mainHtml) {
+    const mainPlain = htmlFragmentToPlain(mainHtml);
+    if (mainPlain.length >= 100) plain = mainPlain;
+  }
+  if (!plain) plain = htmlFragmentToPlain(s);
+  const body = plain.slice(0, 12000);
+  const out = (title ? "Title: " + title + "\\n" : "") + body;
   return out.trim();
 }
+
 
 export function summarizeJsonText(raw) {
   const t = String(raw || "").trim();

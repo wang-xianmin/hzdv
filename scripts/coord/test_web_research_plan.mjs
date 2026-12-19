@@ -256,4 +256,9 @@ for (const idx of webIdx) {
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
 assert.ok(html.includes("ai-assist.js?v=20261219webhistory"));
 
+
+assert.ok(planSrc.includes("collections/free-models") || planSrc.includes("集合") || planSrc.includes("列表"));
+assert.ok(/FAQ/i.test(planSrc));
+
 console.log("test_web_research_plan.mjs OK");
+

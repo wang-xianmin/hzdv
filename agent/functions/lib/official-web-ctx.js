@@ -1,5 +1,34 @@
 export const WEB_CTX_HARD_CAP = 3500;
 
+export const OFFICIAL_DIRECT_MAX_WITH_SEARCH = 2200;
+export const OFFICIAL_SEARCH_RESERVE_WITH_DIRECT = 1300;
+
+export function trimSectionToCap(section, maxLen) {
+  const s = String(section || "").trim();
+  if (!s || s.length <= maxLen) return s;
+  if (maxLen <= 1) return s.slice(0, maxLen);
+  return s.slice(0, maxLen - 1) + "…";
+}
+
+/** 直读+官网搜索并存时给搜索段留预算，避免直读占满 3500 */
+export function balanceOfficialWebCtxSections(directSection, searchSection) {
+  const d0 = String(directSection || "").trim();
+  const s0 = String(searchSection || "").trim();
+  if (!d0 || !s0) return { directSection: d0, searchSection: s0 };
+  const direct = trimSectionToCap(d0, OFFICIAL_DIRECT_MAX_WITH_SEARCH);
+  const joinGap = 2;
+  const maxSearch = Math.min(
+    OFFICIAL_SEARCH_RESERVE_WITH_DIRECT,
+    Math.max(0, WEB_CTX_HARD_CAP - direct.length - joinGap)
+  );
+  const search =
+    s0.length > maxSearch && maxSearch > 0
+      ? trimSectionToCap(s0, maxSearch)
+      : s0;
+  return { directSection: direct, searchSection: search };
+}
+
+
 export function formatOfficialDirectSection(row, uiLang) {
   if (!row || !row.ok || !row.text) return "";
   const head =
