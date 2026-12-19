@@ -67,7 +67,7 @@ export function stripHtmlToText(html) {
   }
   if (!plain) plain = htmlFragmentToPlain(s);
   const body = plain.slice(0, 12000);
-  const out = (title ? "Title: " + title + "\\n" : "") + body;
+  const out = (title ? "Title: " + title + "\n" : "") + body;
   return out.trim();
 }
 

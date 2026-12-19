@@ -442,6 +442,7 @@ const mainHtml =
   "</p></main></body></html>";
 const mainText = stripHtmlToText(mainHtml);
 assert.ok(mainText.includes("REAL_MAIN_CONTENT"));
+assert.ok(mainText.startsWith("Title: Test\n"));
 assert.ok(!mainText.includes("NAV_ONLY_MARKER"));
 
 const shortMain =
