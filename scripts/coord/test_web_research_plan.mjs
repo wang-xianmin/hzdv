@@ -170,20 +170,18 @@ assert.equal(timeoutCalls, 1);
 
 
 let historyContent = "";
-const histPlanned = await runWebResearchPlanner(
+const lastFourOnly = await runWebResearchPlanner(
   { OPENAI_API_KEY: "test-key" },
   {
     message: "article-1 免费现在还有吗",
     uiLang: "zh",
     history: [
-      {
-        role: "user",
-        content: "openrouter上particle-1:free的免费额度" + "x".repeat(400),
-      },
+      { role: "user", content: "DROP_OLD_1" },
+      { role: "assistant", content: "DROP_OLD_2" },
+      { role: "user", content: "openrouter上particle-1:free的免费额度" },
       { role: "assistant", content: "见 openrouter.ai 文档" },
       { role: "user", content: "a" },
       { role: "assistant", content: "b" },
-      { role: "user", content: "c" },
     ],
   },
   {
@@ -203,13 +201,48 @@ const histPlanned = await runWebResearchPlanner(
     },
   }
 );
-assert.equal(histPlanned.ok, true);
+assert.equal(lastFourOnly.ok, true);
 assert.ok(historyContent.includes("近期对话"));
 assert.ok(/openrouter/i.test(historyContent));
 assert.ok(historyContent.includes("用户问题："));
 assert.ok(historyContent.includes("article-1"));
 assert.equal((historyContent.match(/用户：|助手：/g) || []).length, 4);
+assert.ok(!historyContent.includes("DROP_OLD_1"));
+assert.ok(!historyContent.includes("DROP_OLD_2"));
+
+const longRun = "x".repeat(400);
+const truncatePlanned = await runWebResearchPlanner(
+  { OPENAI_API_KEY: "test-key" },
+  {
+    message: "截断测试",
+    uiLang: "zh",
+    history: [
+      { role: "user", content: longRun },
+      { role: "assistant", content: "ok" },
+    ],
+  },
+  {
+    plannerTarget: {
+      modelId: "m",
+      baseUrl: "https://example.invalid",
+      apiKeyEnv: "OPENAI_API_KEY",
+    },
+    plannerApiKey: "test-key",
+    chatCompletions: async (opts) => {
+      historyContent = opts.messages[1].content;
+      return {
+        data: {
+          choices: [{ message: { content: goodLine } }],
+        },
+      };
+    },
+  }
+);
+assert.equal(truncatePlanned.ok, true);
+assert.ok(!historyContent.includes(longRun));
+assert.ok(historyContent.includes("x".repeat(300)));
 assert.ok(!historyContent.includes("x".repeat(301)));
+
 assert.ok(planSrc.includes("结合近期对话") || planSrc.includes("recent conversation"));
 assert.ok(planSrc.includes("general") && (planSrc.includes("不要猜官网") || planSrc.toLowerCase().includes("do not guess")));
 

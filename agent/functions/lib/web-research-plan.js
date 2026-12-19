@@ -131,7 +131,7 @@ function formatWebResearchHistoryBlock(history, uiLang) {
     if (!row || typeof row !== "object") continue;
     const role = row.role;
     if (role !== "user" && role !== "assistant") continue;
-    const content = String(row.content || "").trim();
+    const content = cleanControl(row.content, 300);
     if (!content) continue;
     if (uiLang === "en") {
       lines.push((role === "user" ? "User: " : "Assistant: ") + content);
