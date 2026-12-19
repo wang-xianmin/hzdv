@@ -260,5 +260,121 @@ assert.ok(html.includes("ai-assist.js?v=20261219webhistory"));
 assert.ok(planSrc.includes("collections/free-models") || planSrc.includes("集合") || planSrc.includes("列表"));
 assert.ok(/FAQ/i.test(planSrc));
 
+const plannerDepsBase = {
+  plannerTarget: {
+    modelId: "m",
+    baseUrl: "https://example.invalid",
+    apiKeyEnv: "OPENAI_API_KEY",
+  },
+  plannerApiKey: "test-key",
+};
+
+let ccCalls = 0;
+const timeoutCc = await runWebResearchPlanner(
+  {},
+  { message: "x", uiLang: "zh" },
+  {
+    ...plannerDepsBase,
+    chatCompletions: async () => {
+      ccCalls += 1;
+      return { ok: false, error: "请求超时", data: null };
+    },
+  }
+);
+assert.equal(timeoutCc.ok, false);
+assert.equal(timeoutCc.error, "timeout");
+assert.equal(timeoutCc.fallback, true);
+assert.equal(ccCalls, 1);
+
+ccCalls = 0;
+const reasoningCc = await runWebResearchPlanner(
+  {},
+  { message: "x", uiLang: "zh" },
+  {
+    ...plannerDepsBase,
+    chatCompletions: async () => {
+      ccCalls += 1;
+      return {
+        ok: false,
+        reasoningOnly: true,
+        skippableReason: "reasoning_only",
+        error: "reasoning_only",
+      };
+    },
+  }
+);
+assert.equal(reasoningCc.ok, false);
+assert.equal(reasoningCc.error, "reasoning_only");
+assert.equal(ccCalls, 1);
+
+ccCalls = 0;
+const lengthCc = await runWebResearchPlanner(
+  {},
+  { message: "x", uiLang: "zh" },
+  {
+    ...plannerDepsBase,
+    chatCompletions: async () => {
+      ccCalls += 1;
+      return {
+        ok: false,
+        skippableReason: "length_truncated",
+        error: "finish=length · 内容被截断",
+        data: null,
+      };
+    },
+  }
+);
+assert.equal(lengthCc.ok, false);
+assert.equal(lengthCc.error, "length_truncated");
+assert.equal(ccCalls, 1);
+
+ccCalls = 0;
+const httpCc = await runWebResearchPlanner(
+  {},
+  { message: "x", uiLang: "zh" },
+  {
+    ...plannerDepsBase,
+    chatCompletions: async () => {
+      ccCalls += 1;
+      return { ok: false, error: "HTTP 500 upstream boom", data: null };
+    },
+  }
+);
+assert.equal(httpCc.ok, false);
+assert.ok(/HTTP|500/i.test(httpCc.error));
+assert.notEqual(httpCc.error, "parse");
+assert.equal(ccCalls, 1);
+
+const officialJson = JSON.stringify({
+  strategy: "official",
+  entity: "X",
+  official_domain: "",
+  official_urls: [],
+  queries: ["a", "b"],
+  steps: [],
+  reason: "x",
+});
+ccCalls = 0;
+const falseDataCc = await runWebResearchPlanner(
+  {},
+  { message: "x", uiLang: "zh" },
+  {
+    ...plannerDepsBase,
+    chatCompletions: async () => {
+      ccCalls += 1;
+      return {
+        ok: false,
+        data: { choices: [{ message: { content: officialJson } }] },
+        error: "upstream",
+      };
+    },
+  }
+);
+assert.equal(falseDataCc.ok, false);
+assert.notEqual(falseDataCc.error, "parse");
+assert.equal(ccCalls, 1);
+
+
 console.log("test_web_research_plan.mjs OK");
+
 

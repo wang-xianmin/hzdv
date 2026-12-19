@@ -267,6 +267,23 @@ export async function pickWebPlannerTarget(env, kv) {
   }
 }
 
+
+function mapPlannerChatFailure(result) {
+  if (!result) return { ok: false, error: sanitizePlannerError("upstream") };
+  if (result.ok !== false) return null;
+  if (result.reasoningOnly || result.skippableReason === "reasoning_only") {
+    return { ok: false, error: "reasoning_only" };
+  }
+  if (result.skippableReason) {
+    return { ok: false, error: sanitizePlannerError(result.skippableReason) };
+  }
+  const errMsg = String(result.error || "");
+  if (/timeout|超时|aborted|abort/i.test(errMsg)) {
+    return { ok: false, error: "timeout" };
+  }
+  return { ok: false, error: sanitizePlannerError(result.error || "upstream") };
+}
+
 async function plannerOneCall({
   target,
   proxy,
@@ -301,6 +318,8 @@ async function plannerOneCall({
       timeoutMs: ms,
       signal: ctrl ? ctrl.signal : abortOuter,
     });
+    const chatFail = mapPlannerChatFailure(result);
+    if (chatFail) return chatFail;
     const raw = extractAssistantText(result.data) || "";
     const parsed = parsePlannerJson(raw);
     if (!parsed) return { ok: false, error: "parse" };
