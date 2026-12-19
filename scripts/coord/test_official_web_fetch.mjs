@@ -5,6 +5,7 @@ import {
   stripHtmlToText,
   trimIncompleteHtml,
   MAX_BYTES,
+  selectRelevantExcerpt,
 } from "../../agent/functions/lib/official-web-fetch.js";
 import {
   assembleWebCtxHardCap,
@@ -12,6 +13,7 @@ import {
   clampWebCtx,
   formatOfficialSearchSection,
   WEB_CTX_HARD_CAP,
+  canonicalOfficialSearchKey,
 } from "../../agent/functions/lib/official-web-ctx.js";
 import { buildWebCtxFromParts } from "../../agent/functions/lib/official-web-run.js";
 
@@ -481,5 +483,49 @@ const directOnly = buildWebCtxFromParts(
 );
 assert.ok(directOnly.length <= WEB_CTX_HARD_CAP);
 assert.ok(directOnly.length > 3000);
+
+
+const faqLine =
+  "If you have purchased at least 10 credits, your free model rate limit will be 1000 requests per day. Otherwise, you will be rate limited to 50 free model API requests per day.";
+const longNoise = ("Navigation noise only. ").repeat(400);
+const longDoc = "Title: FAQ\n" + longNoise + " " + faqLine + " tail.";
+const picked = selectRelevantExcerpt(
+  longDoc,
+  "OpenRouter 免费额度 rate limit",
+  3000
+);
+assert.ok(picked.includes("1000 requests per day"));
+assert.ok(picked.includes("50 free model API requests per day"));
+assert.ok(picked.length <= 3000);
+assert.equal(selectRelevantExcerpt("short", "x", 3000), "short");
+assert.equal(
+  selectRelevantExcerpt(longNoise + "only", "", 3000),
+  (longNoise + "only").slice(0, 3000)
+);
+
+assert.equal(
+  canonicalOfficialSearchKey("https://openrouter.ai/fr/collections"),
+  canonicalOfficialSearchKey("https://openrouter.ai/collections")
+);
+assert.equal(
+  canonicalOfficialSearchKey("https://openrouter.ai/collections?q=vision"),
+  canonicalOfficialSearchKey("https://openrouter.ai/collections")
+);
+
+const dedupPack = {
+  ok: true,
+  results: [
+    { title: "A", url: "https://openrouter.ai/fr/collections", content: "c1" },
+    { title: "B", url: "https://openrouter.ai/collections?q=vision", content: "c2" },
+    { title: "C", url: "https://openrouter.ai/ja/collections", content: "c3" },
+    { title: "D", url: "https://openrouter.ai/zh-CN/collections", content: "c4" },
+    { title: "E", url: "https://openrouter.ai/docs", content: "unique" },
+  ],
+};
+const dedupSec = formatOfficialSearchSection([dedupPack], "zh");
+const dedupUrlCount = (dedupSec.match(/URL:/g) || []).length;
+assert.equal(dedupUrlCount, 2, "dedup got " + urlCount);
+assert.ok(dedupSec.includes("https://openrouter.ai/fr/collections"));
+assert.ok(dedupSec.includes("unique"));
 
 console.log("test_official_web_fetch.mjs OK");

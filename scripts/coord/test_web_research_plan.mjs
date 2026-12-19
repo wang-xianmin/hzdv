@@ -375,6 +375,16 @@ assert.notEqual(falseDataCc.error, "parse");
 assert.equal(ccCalls, 1);
 
 
+
+
+const chatSrc = fs.readFileSync(path.join(root, "agent/functions/api/llm-chat.js"), "utf8");
+assert.ok(chatSrc.includes("官网直读") || chatSrc.includes("Official direct read"));
+assert.ok(/冲突|conflict/i.test(chatSrc));
+assert.ok(/不要凭搜索|do not guess/i.test(chatSrc));
+assert.ok(/hasWeb \? 0 : hasCatalog \? 0\.1 : 0\.3/.test(chatSrc));
+assert.ok(planSrc.includes("requests per day") || /requests per day/i.test(planSrc));
+assert.ok(/rate limits|rate limit/i.test(planSrc));
+
 console.log("test_web_research_plan.mjs OK");
 
 

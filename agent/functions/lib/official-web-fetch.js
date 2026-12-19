@@ -53,6 +53,115 @@ function extractMainOrArticleHtml(htmlNoScript) {
   return null;
 }
 
+
+const EXCERPT_STOP = new Set([
+  "ai",
+  "api",
+  "app",
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "you",
+  "your",
+  "free",
+  "model",
+  "models",
+  "chat",
+  "com",
+  "org",
+  "net",
+]);
+
+function excerptAsciiTokens(focus) {
+  const parts = String(focus || "").toLowerCase().match(/[a-z0-9]+/g) || [];
+  return parts.filter((t) => t.length >= 2 && !EXCERPT_STOP.has(t));
+}
+
+function excerptSearchTerms(focus) {
+  const f = String(focus || "");
+  const terms = new Set(excerptAsciiTokens(f));
+  if (
+    /免费额度|额度|限额|限流|速度|几轮|几次|quota|rate\s*limit|requests?\s*per|credit|limits?/i.test(
+      f
+    )
+  ) {
+    for (const t of [
+      "rate limit",
+      "requests per day",
+      "requests per minute",
+      "free model",
+      "credits",
+      "free models",
+      "request",
+      "faq",
+    ])
+      terms.add(t);
+  }
+  if (/免费模型|模型清单|哪些.*模型|free models|model list/i.test(f)) {
+    for (const t of ["free models", "top models", "collection", "models ranked"])
+      terms.add(t);
+  }
+  return [...terms];
+}
+
+function scoreExcerptSentence(sentence, terms) {
+  const s = sentence.toLowerCase();
+  let score = 0;
+  for (const term of terms) {
+    const t = String(term).toLowerCase();
+    if (!t) continue;
+    if (s.includes(t)) score += t.includes(" ") ? 4 : 2;
+  }
+  return score;
+}
+
+export function selectRelevantExcerpt(text, focus, maxLen = 3000) {
+  const full = String(text || "");
+  const cap = Math.max(1, Number(maxLen) || 3000);
+  if (full.length <= cap) return full;
+  const focusStr = String(focus || "").trim();
+  let titleLine = "";
+  let body = full;
+  const titleMatch = full.match(/^Title:\s*[^\n]+\n?/);
+  if (titleMatch) {
+    titleLine = titleMatch[0].replace(/\n$/, "");
+    body = full.slice(titleMatch[0].length);
+  }
+  const terms = excerptSearchTerms(focusStr);
+  if (!focusStr || !terms.length) return full.slice(0, cap);
+  const sentences = body.split(/(?<=[.!?。！？])\s+/).filter((x) => x.trim());
+  if (!sentences.length) return full.slice(0, cap);
+  const scored = sentences.map((s, i) => ({
+    s: s.trim(),
+    score: scoreExcerptSentence(s, terms),
+    i,
+  }));
+  if (!scored.some((x) => x.score > 0)) return full.slice(0, cap);
+  scored.sort((a, b) => b.score - a.score || a.i - b.i);
+  const parts = [];
+  let used = titleLine ? titleLine.length + 1 : 0;
+  const picked = new Set();
+  for (const row of scored) {
+    if (row.score <= 0) continue;
+    const chunk = row.s;
+    if (picked.has(row.i)) continue;
+    const add = (parts.length ? 1 : 0) + chunk.length;
+    if (used + add > cap) continue;
+    parts.push(chunk);
+    picked.add(row.i);
+    used += add;
+  }
+  if (!parts.length) return full.slice(0, cap);
+  let out = (titleLine ? titleLine + "\n" : "") + parts.join(" ");
+  if (out.length > cap) out = (cap <= 1 ? out.slice(0, cap) : out.slice(0, cap - 1) + "…");
+  return out.trim();
+}
+
+
 export function stripHtmlToText(html) {
   let s = String(html || "");
   s = s.replace(/<script[\s\S]*?<\/script>/gi, " ");
@@ -223,7 +332,7 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         ok: true,
         url: current.url,
         fetchedAt: Date.now(),
-        text: text.slice(0, 3000),
+        text: selectRelevantExcerpt(text, opts && opts.focusText, 3000),
         contentType: ct,
         truncated,
       };

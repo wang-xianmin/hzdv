@@ -29,6 +29,33 @@ export function balanceOfficialWebCtxSections(directSection, searchSection) {
 }
 
 
+
+const OFFICIAL_LANG_PREFIX =
+  /^\/(zh-cn|zh-tw|zh|ja|fr|de|es|pt|ru|ko|it|en)(?=\/|$)/i;
+const OFFICIAL_LANG_REGION =
+  /^\/(zh-cn|zh-tw|en-us|en-gb|pt-br)(?=\/|$)/i;
+
+export function canonicalOfficialSearchKey(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  let u;
+  try {
+    u = new URL(raw);
+  } catch (e) {
+    return raw.toLowerCase();
+  }
+  let path = (u.pathname || "/").toLowerCase();
+  if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
+  let guard = 0;
+  while (guard++ < 8) {
+    const m = path.match(OFFICIAL_LANG_REGION) || path.match(OFFICIAL_LANG_PREFIX);
+    if (!m) break;
+    path = path.slice(m[0].length) || "/";
+  }
+  return (u.hostname || "").toLowerCase() + path;
+}
+
+
 export function formatOfficialDirectSection(row, uiLang) {
   if (!row || !row.ok || !row.text) return "";
   const head =
@@ -51,9 +78,14 @@ export function formatOfficialSearchSection(packs, uiLang) {
   const lines = [];
   lines.push(uiLang === "en" ? "[Official site search]" : "【官网搜索】");
   let n = 0;
+  const seen = new Set();
   for (const pack of list) {
     if (!pack || !pack.ok) continue;
     for (const r of pack.results || []) {
+      const url = String((r && r.url) || "");
+      const key = canonicalOfficialSearchKey(url);
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
       n += 1;
       lines.push(
         "[" +
@@ -61,7 +93,7 @@ export function formatOfficialSearchSection(packs, uiLang) {
           "] " +
           (r.title || "") +
           "\nURL: " +
-          (r.url || "") +
+          url +
           "\n" +
           String(r.content || "").slice(0, 500)
       );

@@ -139,6 +139,18 @@ export async function discoverOfficialDomain(env, entity, budget, opts) {
   return { ok: false, error: "discover_invalid" };
 }
 
+
+function buildOfficialFetchFocus(ctx, plan) {
+  const parts = [];
+  if (ctx && ctx.message) parts.push(String(ctx.message));
+  if (plan) {
+    if (plan.entity) parts.push(String(plan.entity));
+    if (Array.isArray(plan.queries)) parts.push(plan.queries.join(" "));
+    if (plan.official_domain) parts.push(String(plan.official_domain));
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim().slice(0, 800);
+}
+
 export async function runOfficialWebPath(env, plan, ctx) {
   const uiLang = ctx.uiLang || "zh";
   const replyLang = ctx.replyLang || uiLang;
@@ -217,6 +229,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
       direct = await fetchOfficialPage(fetchUrl, domain, {
         deadlineMs: Date.now() + fetchCap,
         fetchImpl: ctx.fetchImpl,
+        focusText: buildOfficialFetchFocus(ctx, plan),
       });
       const ms = Date.now() - t0;
       if (direct.ok) {

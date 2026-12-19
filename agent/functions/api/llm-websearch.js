@@ -238,6 +238,7 @@ export async function onRequest(context) {
     clientContextLine: ccNote || "",
     systemSettings: ss,
     country: clientCountryFromRequest(request),
+    message,
   };
 
   try {
