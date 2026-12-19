@@ -28,6 +28,8 @@ import {
   parsePlan,
   mapPlanToIntent,
   pickPlannerModel,
+  pickPlannerModels,
+  sanitizePlannerAttemptError,
   plannerEnabled,
   plannerCanarySelected,
   callPlanner,
@@ -236,74 +238,103 @@ export async function onRequest(context) {
         models.map((m) => m.modelId).filter(Boolean)
       );
     }
-    const picked = pickPlannerModel(env, models, plannerRuntime);
+    const plannerTargets = pickPlannerModels(env, models, plannerRuntime).slice(
+      0,
+      2
+    );
+    const plannerDeadline = started + 7000;
+    const remainPlanner = () => Math.max(0, plannerDeadline - Date.now());
     let plannerMs = 0;
+    const plannerFailures = [];
 
-    if (picked) {
-      const prompt = buildPlanPrompt({
-        message,
-        history,
-        clientContext,
-        systemSettings,
-      });
-      const pr = await callPlanner(env, picked, prompt, 7000);
-      plannerMs = pr.latencyMs || Date.now() - started;
-      if (pr.ok) {
-        const parsed = parsePlan(pr.raw);
-        if (parsed.ok) {
-          const intent = mapPlanToIntent(parsed.plan);
-          intent.latencyMs = plannerMs;
-          intent.label = picked.label || picked.modelId;
-          if (parsed.reason) {
+    const prompt = buildPlanPrompt({
+      message,
+      history,
+      clientContext,
+      systemSettings,
+    });
+
+    if (plannerTargets.length) {
+      for (let ti = 0; ti < plannerTargets.length; ti++) {
+        const target = plannerTargets[ti];
+        const hasMore = ti + 1 < plannerTargets.length;
+        const rem = remainPlanner();
+        if (rem < 1500) break;
+        const tmo = hasMore
+          ? Math.min(4000, Math.max(0, rem - 2500))
+          : rem;
+        if (tmo < 1500) break;
+        const pr = await callPlanner(env, target, prompt, tmo);
+        plannerMs = Date.now() - started;
+        if (pr.ok) {
+          const parsed = parsePlan(pr.raw);
+          if (parsed.ok) {
+            const intent = mapPlanToIntent(parsed.plan);
+            intent.latencyMs = plannerMs;
+            intent.label = target.label || target.modelId;
+            if (parsed.reason) {
+              notes.push(
+                uiLang === "en"
+                  ? "① Planner: " + parsed.reason
+                  : "① 规划器：" + parsed.reason
+              );
+            }
             notes.push(
               uiLang === "en"
-                ? "① Planner: " + parsed.reason
-                : "① 规划器：" + parsed.reason
+                ? "① Plan → need=" +
+                  parsed.plan.need +
+                  " · queries=" +
+                  (parsed.plan.queries || []).length
+                : "① 规划 → need=" +
+                  parsed.plan.need +
+                  " · 查询词=" +
+                  (parsed.plan.queries || []).length
             );
+            notes.push(
+              uiLang === "en"
+                ? "Step 1 plan done → next pipeline by need"
+                : "① 规划完成 → 按 need 进入后续步骤"
+            );
+            return jsonResponse({
+              success: true,
+              phase: "intent",
+              routeMode,
+              routeDecision,
+              plan: parsed.plan,
+              intent: intentJson(intent),
+              fallback: false,
+              notes,
+              latencyMs: plannerMs,
+              model: {
+                id: target.id || "planner",
+                label: target.label || target.modelId,
+                modelId: target.modelId,
+                tier: target.tier || 2,
+                via: "planner",
+                uiLang,
+                replyLang,
+              },
+            });
           }
-          notes.push(
-            uiLang === "en"
-              ? "① Plan → need=" +
-                parsed.plan.need +
-                " · queries=" +
-                (parsed.plan.queries || []).length
-              : "① 规划 → need=" +
-                parsed.plan.need +
-                " · 查询词=" +
-                (parsed.plan.queries || []).length
+          plannerFailures.push(
+            target.modelId + ":" + sanitizePlannerAttemptError(parsed.error)
           );
-          notes.push(
-            uiLang === "en"
-              ? "Step 1 plan done → next pipeline by need"
-              : "① 规划完成 → 按 need 进入后续步骤"
+        } else {
+          plannerFailures.push(
+            target.modelId + ":" + sanitizePlannerAttemptError(pr.error)
           );
-          return jsonResponse({
-            success: true,
-            phase: "intent",
-            routeMode,
-            routeDecision,
-            plan: parsed.plan,
-            intent: intentJson(intent),
-            fallback: false,
-            notes,
-            latencyMs: plannerMs,
-            model: {
-              id: picked.id || "planner",
-              label: picked.label || picked.modelId,
-              modelId: picked.modelId,
-              tier: picked.tier || 2,
-              via: "planner",
-              uiLang,
-              replyLang,
-            },
-          });
         }
+        if (remainPlanner() >= 1500 && hasMore) continue;
+        break;
       }
-      notes.push(
-        uiLang === "en"
-          ? "① Planner failed → fallback classify (3s)"
-          : "① 规划失败 → 回退 1.5B 分类（3s）"
-      );
+      if (plannerFailures.length) {
+        const detail = plannerFailures.join(uiLang === "en" ? ";" : "；");
+        notes.push(
+          uiLang === "en"
+            ? "① Planner failed (" + detail + ") → fallback classify (3s)"
+            : "① 规划失败（" + detail + "）→ 回退 1.5B 分类（3s）"
+        );
+      }
     } else {
       notes.push(
         uiLang === "en"

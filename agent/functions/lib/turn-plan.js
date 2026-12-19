@@ -7,7 +7,7 @@ import {
   extractAssistantText,
   resolveApiKey,
 } from "./openai-compat.js";
-import { pickModelQueue } from "./model-policy.js";
+import { pickModelQueue, POLICY_MODEL_IDS } from "./model-policy.js";
 import {
   normalizeClientContext,
   clientContextPromptLine,
@@ -72,17 +72,95 @@ export function buildPlanPrompt(opts) {
   );
 }
 
-function extractJsonObject(text) {
-  const raw = String(text || "").trim();
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
+function stripTrailingCommasOutsideStrings(str) {
+  const s = String(str);
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      out += c;
+      continue;
+    }
+    if (c === ",") {
+      let j = i + 1;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (j < s.length && (s[j] === "}" || s[j] === "]")) continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+function tryParsePlanJsonString(str) {
   try {
-    return JSON.parse(raw.slice(start, end + 1));
+    return JSON.parse(str);
   } catch (e) {
-    return null;
+    const fixed = stripTrailingCommasOutsideStrings(str);
+    try {
+      return JSON.parse(fixed);
+    } catch (e2) {
+      return null;
+    }
   }
 }
+
+function extractJsonObject(text) {
+  let s = String(text || "").trim();
+  if (!s) return null;
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) s = fence[1].trim();
+  const direct = tryParsePlanJsonString(s);
+  if (direct && typeof direct === "object") return direct;
+  const start = s.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = start; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) {
+        const slice = s.slice(start, i + 1);
+        const obj = tryParsePlanJsonString(slice);
+        if (obj && typeof obj === "object") return obj;
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export function sanitizePlannerAttemptError(err) {
+  let s = String(err || "unknown")
+    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (s.length > 24) s = s.slice(0, 24);
+  return s || "unknown";
+}
+
 
 /** @returns {{ok:true, plan:object, reason:string}|{ok:false, error:string}} */
 export function parsePlan(text) {
@@ -152,7 +230,11 @@ export function planRouteTier(plan, floors) {
   return t;
 }
 
-export function pickPlannerModel(env, models, runtime) {
+const PLANNER_FREE_IDS = new Set(
+  (POLICY_MODEL_IDS.free || []).map((id) => String(id).trim())
+);
+
+export function pickPlannerModels(env, models, runtime) {
   const enabled = (models || []).filter((m) => m && m.enabled !== false);
   const usable = (m) => {
     if (!m || m.tier == null) return false;
@@ -167,10 +249,15 @@ export function pickPlannerModel(env, models, runtime) {
     now: Date.now(),
     runtime: runtime || {},
   });
-  if (picked.queue[0]) return picked.queue[0];
-  return null;
+  return (picked.queue || []).filter(
+    (m) => !PLANNER_FREE_IDS.has(String(m.modelId || "").trim())
+  );
 }
 
+export function pickPlannerModel(env, models, runtime) {
+  const targets = pickPlannerModels(env, models, runtime);
+  return targets.length ? targets[0] : null;
+}
 export function plannerEnabled(body) {
   const p =
     body &&
@@ -257,13 +344,18 @@ export async function callPlanner(env, model, prompt, timeoutMs) {
       { role: "user", content: prompt },
     ],
     temperature: 0,
-    max_tokens: 240,
+    max_tokens: 480,
     timeoutMs: timeoutMs || 7000,
     upstreamBaseUrl: null,
     upstreamApiKey: null,
   });
   if (!result.ok) {
-    return { ok: false, error: result.error || "planner_failed", raw: "" };
+    return {
+      ok: false,
+      error: result.error || "planner_failed",
+      raw: "",
+      latencyMs: result.latencyMs || 0,
+    };
   }
   const raw = String(extractAssistantText(result.data) || "").trim();
   return { ok: true, raw, latencyMs: result.latencyMs || 0 };
