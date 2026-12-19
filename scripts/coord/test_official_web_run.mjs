@@ -50,4 +50,57 @@ const webPack = buildOfficialWebPack(direct, [sp]);
 assert.ok(clampWebCtx(webCtx).length <= WEB_CTX_HARD_CAP);
 assert.ok(webPack.results.length <= 8);
 
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { isLikelyOfficialDiscoverResult } from "../../agent/functions/lib/official-web-run.js";
+
+const root2 = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const runSrc = fs.readFileSync(
+  path.join(root2, "agent/functions/lib/official-web-run.js"),
+  "utf8"
+);
+assert.ok(runSrc.includes("isLikelyOfficialDiscoverResult"));
+
+const orTitle = { title: "OpenRouter — Official Site", content: "" };
+assert.equal(isLikelyOfficialDiscoverResult("openrouter.ai", "OpenRouter", orTitle), true);
+assert.equal(
+  isLikelyOfficialDiscoverResult("docs.openrouter.ai", "OpenRouter", {
+    title: "OpenRouter Docs",
+    content: "",
+  }),
+  true
+);
+assert.equal(
+  isLikelyOfficialDiscoverResult("tavily.com", "OpenRouter", {
+    title: "OpenRouter official",
+    content: "",
+  }),
+  false
+);
+assert.equal(
+  isLikelyOfficialDiscoverResult("tavily.com", "Particle-1", {
+    title: "Particle-1 official website",
+    content: "",
+  }),
+  false
+);
+assert.equal(
+  isLikelyOfficialDiscoverResult("aliyun.com", "阿里云", {
+    title: "阿里云-官方网站",
+    content: "欢迎",
+  }),
+  true
+);
+assert.equal(
+  isLikelyOfficialDiscoverResult("example.com", "阿里云", {
+    title: "无关页面",
+    content: "test",
+  }),
+  false
+);
+assert.equal(isLikelyOfficialDiscoverResult("", "OpenRouter", orTitle), false);
+assert.equal(isLikelyOfficialDiscoverResult("openrouter.ai", "", orTitle), false);
+
 console.log("test_official_web_run.mjs OK");

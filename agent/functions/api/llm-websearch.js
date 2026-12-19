@@ -35,6 +35,24 @@ import { clientCountryFromRequest } from "../lib/route-mode.js";
 
 export const WEBSEARCH_TOTAL_MS = 28000;
 
+export function normalizeWebResearchHistory(raw) {
+  if (!Array.isArray(raw)) return [];
+  const rows = raw.slice(-4);
+  const out = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const role = row.role;
+    if (role !== "user" && role !== "assistant") continue;
+    const content = String(row.content != null ? row.content : row.text || "")
+      .replace(/[\x00-\x1f\x7f]/g, " ")
+      .trim()
+      .slice(0, 300);
+    if (!content) continue;
+    out.push({ role, content });
+  }
+  return out;
+}
+
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -157,6 +175,7 @@ export async function onRequest(context) {
   const want = forceWeb || intentWeb || heuristicNeedsWeb(message);
   const notes = [];
   const clientContext = normalizeClientContext(body);
+  const researchHistory = normalizeWebResearchHistory(body.history);
   const ccNote = clientContextNote(clientContext, uiLang);
   if (ccNote) notes.push(ccNote);
 
@@ -233,6 +252,7 @@ export async function onRequest(context) {
         systemSettings: ss,
         country: runCtx.country,
         clientContextLine: ccNote || "",
+        history: researchHistory,
       });
       if (planned.ok && planned.plan) {
         plan = planned.plan;

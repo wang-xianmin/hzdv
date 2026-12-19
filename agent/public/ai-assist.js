@@ -2492,6 +2492,7 @@
             lang: reqBody.lang,
             intent: intentObj,
             systemSettings: reqBody.systemSettings,
+            history: reqBody.history,
           },
           clientContextFields()
         )
@@ -3889,6 +3890,7 @@
                   intent: intentObj, // 透传 null，禁止伪造 tier/web
                   forceWeb: true,
                   systemSettings: reqBody.systemSettings,
+                  history: reqBody.history,
                 },
                 clientContextFields()
               )).then(function (webPack) {
@@ -4113,6 +4115,7 @@
                     lang: reqBody.lang,
                     intent: intentObj,
                     systemSettings: reqBody.systemSettings,
+                    history: reqBody.history,
                   },
                   clientContextFields()
                 )).then(function (webPack) {

@@ -122,6 +122,28 @@ export function isRetryablePlannerError(error) {
   return false;
 }
 
+
+function formatWebResearchHistoryBlock(history, uiLang) {
+  const rows = (Array.isArray(history) ? history : []).slice(-4);
+  if (!rows.length) return "";
+  const lines = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const role = row.role;
+    if (role !== "user" && role !== "assistant") continue;
+    const content = String(row.content || "").trim();
+    if (!content) continue;
+    if (uiLang === "en") {
+      lines.push((role === "user" ? "User: " : "Assistant: ") + content);
+    } else {
+      lines.push((role === "user" ? "用户：" : "助手：") + content);
+    }
+  }
+  if (!lines.length) return "";
+  const head = uiLang === "en" ? "Recent conversation:\n" : "近期对话：\n";
+  return head + lines.join("\n") + "\n\n";
+}
+
 function cleanControl(s, max) {
   return String(s || "")
     .replace(/[\x00-\x1f\x7f]/g, " ")
@@ -201,7 +223,7 @@ function plannerSystemPrompt(uiLang) {
       "You are a web research planner. " +
       fmt +
       ' Schema: {"strategy":"official"|"general","entity":"","official_domain":"","official_urls":[],"queries":["",""],"steps":[],"reason":""}. ' +
-      "Vendor/product/API/pricing/docs → official; news/compare/community/real-time → general. " +
+      "Vendor/product/API/pricing/docs → official; news/compare/community/real-time → general. Use recent conversation (when present) to infer vendor/entity; if the current question omits the vendor but recent turns name it, keep that vendor. If you still cannot identify a clear vendor or official domain with confidence, choose strategy general — do not guess an official site. " +
       "Fill official_domain/urls only when confident. queries 2-3 short on-site phrases. reason <=40 chars (notes only)." +
       extra
     );
@@ -210,7 +232,7 @@ function plannerSystemPrompt(uiLang) {
     "你是联网研究规划器。" +
     fmt +
     ' 格式：{"strategy":"official"|"general","entity":"","official_domain":"","official_urls":[],"queries":["",""],"steps":[],"reason":""}。' +
-    "厂商/产品/API/价格/文档 → official；新闻/对比/社区/实时 → general。" +
+    "厂商/产品/API/价格/文档 → official；新闻/对比/社区/实时 → general。 结合近期对话（如有）确定厂商/实体；当前问题省略厂商但近期对话已明确时沿用该厂商。若仍无法确定明确厂商或官方域名且不能确认官网归属，strategy 选 general，不要猜官网。" +
     "仅确知时填 official_domain/urls；queries 2-3 条站内短语；reason 仅 notes、≤40 字。" +
     extra
   );
@@ -325,7 +347,9 @@ export async function runWebResearchPlanner(env, ctx, deps) {
         ? "\n" + String(ctx.clientContextLine).slice(0, 400)
         : "";
 
+    const historyBlock = formatWebResearchHistoryBlock(ctx.history, uiLang);
     const userBase =
+      historyBlock +
       (uiLang === "en" ? "Question:\n" : "用户问题：\n") +
       message.slice(0, 1200) +
       ccLine;

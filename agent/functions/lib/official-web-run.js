@@ -19,6 +19,63 @@ export const GENERAL_FALLBACK_RESERVE_MS = 4000;
 export const OFFICIAL_MIN_STEP_MS = 1500;
 export const OFFICIAL_FETCH_MAX_MS = 7000;
 
+
+const OFFICIAL_ENTITY_STOPWORDS = new Set([
+  "ai",
+  "api",
+  "app",
+  "free",
+  "model",
+  "models",
+  "chat",
+  "cloud",
+  "official",
+  "website",
+  "www",
+  "com",
+  "net",
+  "org",
+  "io",
+  "inc",
+  "ltd",
+]);
+
+const OFFICIAL_TEXT_KW = /官方|官网|official/i;
+
+function extractEntityAsciiTokens(entity) {
+  const parts = String(entity || "")
+    .toLowerCase()
+    .match(/[a-z0-9]+/g);
+  if (!parts) return [];
+  return parts.filter((t) => t.length >= 2 && !OFFICIAL_ENTITY_STOPWORDS.has(t));
+}
+
+function officialResultText(result) {
+  const title = String((result && result.title) || "");
+  const content = String((result && result.content) || "");
+  return (title + " " + content).trim();
+}
+
+/** Tavily「official website」命中是否与 entity 相关（纯函数，可单测） */
+export function isLikelyOfficialDiscoverResult(domain, entity, result) {
+  const dom = String(domain || "").trim().toLowerCase();
+  const ent = String(entity || "").trim();
+  if (!dom || !ent) return false;
+  const textRaw = officialResultText(result);
+  const text = textRaw.toLowerCase();
+  const tokens = extractEntityAsciiTokens(ent);
+  if (tokens.length) {
+    const domainHit = tokens.some((tok) => dom.includes(tok));
+    if (!domainHit) return false;
+    const textHit =
+      tokens.some((tok) => text.includes(tok)) || OFFICIAL_TEXT_KW.test(textRaw);
+    return textHit;
+  }
+  if (!textRaw.includes(ent)) return false;
+  return OFFICIAL_TEXT_KW.test(textRaw);
+}
+
+
 export class WebsearchBudget {
   constructor(totalMs) {
     this.deadline = Date.now() + totalMs;
@@ -68,6 +125,7 @@ export async function discoverOfficialDomain(env, entity, budget, opts) {
     if (!host) continue;
     const dom = normalizeOfficialDomain(host);
     if (!dom) continue;
+    if (!isLikelyOfficialDiscoverResult(dom, ent, r)) continue;
     const dohTmo = officialStepTimeoutMs(budget, false, 2500);
     if (dohTmo < 400) break;
     const v = await validatePublicHostname(dom, {
@@ -101,6 +159,12 @@ export async function runOfficialWebPath(env, plan, ctx) {
         uiLang === "en"
           ? "② Official domain located: " + domain
           : "② 官网域名定位：" + domain
+      );
+    } else if (disc.error === "discover_invalid" || disc.error === "discover_empty") {
+      notes.push(
+        uiLang === "en"
+          ? "② Official domain not verified → fallback Tavily"
+          : "② 官网域名未确认 → 回落 Tavily"
       );
     }
   }

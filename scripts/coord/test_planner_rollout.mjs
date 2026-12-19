@@ -143,7 +143,7 @@ const us = readFileSync(join(root, "functions/api/user-settings.js"), "utf8");
 assert(us.includes("plannerRolloutPercent"));
 
 const html = readFileSync(join(root, "index.html"), "utf8");
-assert(html.includes("ai-assist.js?v=20261218p2canary"));
+assert(html.includes("ai-assist.js?v=20261219webhistory"));
 assert(html.includes("system-settings-modal.js?v=20261218p2canary"));
 
 console.log("test_planner_rollout.mjs OK");
