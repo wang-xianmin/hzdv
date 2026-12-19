@@ -254,6 +254,7 @@ export async function onRequest(context) {
       systemSettings,
     });
 
+    let plannerAttempted = false;
     if (plannerTargets.length) {
       for (let ti = 0; ti < plannerTargets.length; ti++) {
         const target = plannerTargets[ti];
@@ -264,6 +265,7 @@ export async function onRequest(context) {
           ? Math.min(4000, Math.max(0, rem - 2500))
           : rem;
         if (tmo < 1500) break;
+        plannerAttempted = true;
         const pr = await callPlanner(env, target, prompt, tmo);
         plannerMs = Date.now() - started;
         if (pr.ok) {
@@ -333,6 +335,12 @@ export async function onRequest(context) {
           uiLang === "en"
             ? "① Planner failed (" + detail + ") → fallback classify (3s)"
             : "① 规划失败（" + detail + "）→ 回退 1.5B 分类（3s）"
+        );
+      } else if (!plannerAttempted) {
+        notes.push(
+          uiLang === "en"
+            ? "① Planner failed (timeout) → fallback classify (3s)"
+            : "① 规划失败（timeout）→ 回退 1.5B 分类（3s）"
         );
       }
     } else {

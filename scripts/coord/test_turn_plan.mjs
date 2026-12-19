@@ -92,4 +92,78 @@ assert(!plannerEnabled({ planner: 1 }));
 assert(plannerEnabled({ planner: 1, systemSettings: { plannerEnabled: 1 } }));
 assert(!plannerEnabled({ planner: 0, systemSettings: { plannerEnabled: 1 } }));
 
+
+// --- pickPlannerModels / parsePlan robustness / planner diagnostics ---
+const planSample = {
+  need: "chat",
+  queries: [],
+  kind: null,
+  effort: "normal",
+  reason: "ok",
+};
+const line = JSON.stringify(planSample);
+assert(parsePlan("前缀说明\n" + line + "\n后缀").ok === true);
+const pretty = JSON.stringify(planSample, null, 2);
+assert(parsePlan(pretty).ok === true && parsePlan(pretty).plan.need === "chat");
+const fenced = "说明\n```json\n" + line + "\n```\n";
+assert(parsePlan(fenced).ok === true);
+const trailing = JSON.stringify(planSample).replace(/"ok"$/, '"ok",');
+assert(parsePlan(trailing).ok === true);
+const braceInStr = parsePlan(
+  JSON.stringify({
+    need: "chat",
+    queries: [],
+    kind: null,
+    effort: "normal",
+    reason: "a,} still",
+  })
+);
+assert(braceInStr.ok && braceInStr.reason.includes("a,}"));
+
+assert(sanitizePlannerAttemptError("") === "unknown");
+assert(sanitizePlannerAttemptError(null) === "unknown");
+assert(sanitizePlannerAttemptError("a\u0001b\nc") === "a b c");
+const longErr = sanitizePlannerAttemptError("x".repeat(40));
+assert(longErr.length === 24 && longErr === "x".repeat(24));
+
+const envPl = { K: "k" };
+const mkTier2 = (id, modelId, extra = {}) => ({
+  id,
+  tier: 2,
+  modelId,
+  enabled: true,
+  baseUrl: "https://x",
+  apiKeyEnv: "K",
+  order: 1,
+  ...extra,
+});
+const paidPool = [
+  mkTier2("2b", "minimax-m3.1-flash", { order: 2 }),
+  mkTier2("2a", "deepseek-flash", { order: 1 }),
+  mkTier2("2q", "qwen3.8-flash", { order: 3 }),
+  { id: "1a", tier: 1, modelId: "small", enabled: true, baseUrl: "https://x", apiKeyEnv: "K" },
+  mkTier2("dis", "deepseek-flash", { enabled: false }),
+  mkTier2("nok", "qwen3.8-flash", { apiKeyEnv: "MISSING" }),
+  mkTier2("free", POLICY_MODEL_IDS.free[0]),
+];
+const queue = pickPlannerModels(envPl, paidPool, {});
+assert(queue.length === 3);
+assert(queue[0].modelId === "minimax-m3.1-flash");
+assert(queue.some((m) => m.modelId === "deepseek-flash"));
+assert(queue.some((m) => m.modelId === "qwen3.8-flash"));
+assert(!queue.some((m) => m.modelId === POLICY_MODEL_IDS.free[0]));
+assert(!queue.some((m) => m.tier !== 2));
+assert(!queue.some((m) => m.enabled === false));
+assert(pickPlannerModel(envPl, paidPool).modelId === queue[0].modelId);
+
+const rootDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const intentSrc = fs.readFileSync(path.join(rootDir, "agent/functions/api/llm-intent.js"), "utf8");
+assert(intentSrc.includes("pickPlannerModels"));
+assert(intentSrc.includes(".slice(\n      0,\n      2\n    )") || intentSrc.includes(".slice(0, 2)"));
+assert(intentSrc.includes("plannerFailures"));
+assert(intentSrc.includes("sanitizePlannerAttemptError"));
+assert(/规划失败（/.test(intentSrc) || /Planner failed \(/i.test(intentSrc));
+assert(intentSrc.includes("modelId + \":\" + sanitizePlannerAttemptError"));
+assert(intentSrc.includes("plannerAttempted"));
+
 console.log("test_turn_plan.mjs OK");
