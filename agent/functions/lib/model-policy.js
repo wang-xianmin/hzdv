@@ -1,6 +1,6 @@
 /**
  * 模型时段策略 + 冷却运行态（P1 纯函数；KV 读写薄封装）。
- * 严格时段优先级序（不轮换）；planner 默认钉 minimax；vision 跳过免费。
+ * 严格时段优先级序（不轮换）；planner 首选 deepseek（minimax 备选）；vision 跳过免费。
  */
 
 import { suggestedCooldownMs } from "./model-health.js";
@@ -24,16 +24,16 @@ export const POLICY_MODEL_IDS = {
     "minimax-m3.1-flash",
     "gemini-3-flash-preview",
   ],
-  /** planner 默认首选 minimax，再按时段 fallback */
+  /** planner 首选 deepseek-flash，minimax 备选，qwen3.8 兜底（两时段同序） */
   plannerBusiness: [
-    "minimax-m3.1-flash",
     "deepseek-flash",
+    "minimax-m3.1-flash",
     "qwen3.8-flash",
   ],
   plannerOffHours: [
+    "deepseek-flash",
     "minimax-m3.1-flash",
     "qwen3.8-flash",
-    "deepseek-flash",
   ],
   free: ["nvidia/nemotron-3-ultra-550b-a55b:free", "gemma-4-26b-a4b-it"],
 };

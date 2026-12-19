@@ -2889,7 +2889,9 @@ export async function handleLlmChat(env, body, reqOpts) {
   const maxAttempts = phased
     ? webCtxForCall
       ? Math.min(4, Math.max(1, queue.length || 1))
-      : Math.min(2, Math.max(1, queue.length || 1))
+      : routeTier === 3
+        ? Math.min(4, Math.max(1, queue.length || 1))
+        : Math.min(2, Math.max(1, queue.length || 1))
     : webCtxForCall
       ? 2
       : 4;

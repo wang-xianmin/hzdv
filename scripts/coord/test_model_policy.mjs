@@ -41,8 +41,8 @@ const models = [
 const biz = shanghaiTime(2026, 12, 15, 10, 0);
 
 const planner = pickModelQueue({ models, task: "planner", now: biz });
-assert.equal(planner.queue[0].modelId, "minimax-m3.1-flash");
-assert.equal(planner.queue[1].modelId, "deepseek-flash");
+assert.equal(planner.queue[0].modelId, "deepseek-flash");
+assert.equal(planner.queue[1].modelId, "minimax-m3.1-flash");
 assert.equal(planner.queue[2].modelId, "qwen3.8-flash");
 assert(!planner.queue.some((m) => POLICY_MODEL_IDS.free.includes(m.modelId)));
 
@@ -51,8 +51,9 @@ const offPlanner = pickModelQueue({
   task: "planner",
   now: shanghaiTime(2026, 12, 15, 20, 0),
 });
-assert.equal(offPlanner.queue[0].modelId, "minimax-m3.1-flash");
-assert.equal(offPlanner.queue[1].modelId, "qwen3.8-flash");
+assert.equal(offPlanner.queue[0].modelId, "deepseek-flash");
+assert.equal(offPlanner.queue[1].modelId, "minimax-m3.1-flash");
+assert.equal(offPlanner.queue[2].modelId, "qwen3.8-flash");
 
 const chatBiz = pickModelQueue({ models, task: "chat", now: biz });
 assert.deepEqual(chatBiz.meta.orderedIds, POLICY_MODEL_IDS.chatBusiness);

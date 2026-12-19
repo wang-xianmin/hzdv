@@ -84,7 +84,7 @@ const models = [
   { id: "2b", tier: 2, modelId: "minimax-m3.1-flash", enabled: true, baseUrl: "https://x", apiKeyEnv: "K", order: 2 },
   { id: "1a", tier: 1, modelId: "small", enabled: true, baseUrl: "https://x", apiKeyEnv: "K", order: 1 },
 ];
-assert(pickPlannerModel(env, models).modelId === "minimax-m3.1-flash");
+assert(pickPlannerModel(env, models).modelId === "deepseek-flash");
 assert(pickPlannerModel(env, models.filter((x) => x.tier !== 2)) === null);
 assert(pickPlannerModel(env, [{ tier: 2, modelId: "x", enabled: true, baseUrl: "u", apiKeyEnv: "MISSING" }]) === null);
 
@@ -140,7 +140,7 @@ const paidPool = [
 ];
 const queue = pickPlannerModels(envPl, paidPool, {});
 assert(queue.length === 3);
-assert(queue[0].modelId === "minimax-m3.1-flash");
+assert(queue[0].modelId === "deepseek-flash");
 assert(queue.some((m) => m.modelId === "deepseek-flash"));
 assert(queue.some((m) => m.modelId === "qwen3.8-flash"));
 assert(!queue.some((m) => m.modelId === POLICY_MODEL_IDS.free[0]));

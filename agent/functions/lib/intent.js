@@ -31,6 +31,8 @@ const CLASSIFY_PROMPT =
   "- web：必须查外网最新新闻、实时数据、股价、天气、赛果、外部厂商新闻等。\n" +
   "- 不加通道：普通问答/翻译/概念解释（chat）。\n" +
   "额度类事实查询 → tier2 web。\n" +
+  "模型/产品/API/服务的对比、区别、哪个更适合/更好用、价格/额度/最新规格等需查外部事实 → tier2 web。\n" +
+  "仅明确要求写代码、代码实现、架构设计、长文多步推理、学习路线规划等 → tier3。\n" +
   COMPANY_REF_HINT_ZH + "\n" +
   "重要：涉及本公司/本站目录、服务或主展区导航，一律加 catalog，绝不要加 web。" +
   "产品/方案/案例/服务用哪一类由目录检索决定，你只标 catalog。\n" +
@@ -58,7 +60,9 @@ const FEW_SHOT = [
   ["今天有什么科技新闻", "tier2 web"],
   ["苹果现在股价多少", "tier2 web"],
   ["latest OpenAI model release news", "tier2 web"],
-  ["写一个 Python 快速排序并解释时间复杂度", "tier3"],
+  ["qwen3.8-flash 与 qwen3.8-omni-flash 的主要区别？哪个更适合编程？", "tier2 web"],
+  ["GPT-4o 和 Claude 哪个更适合写 Python 后端？", "tier2 web"],
+    ["写一个 Python 快速排序并解释时间复杂度", "tier3"],
   ["帮我规划一个三个月的机器学习学习路线", "tier3"],
   ["免费额度够用几轮对话？", "tier2 web"],
   ["这个模型的价格和用量上限是多少", "tier2 web"],
