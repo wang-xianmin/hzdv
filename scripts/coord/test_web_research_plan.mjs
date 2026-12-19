@@ -15,7 +15,7 @@ import { WEBSEARCH_TOTAL_MS } from "../../agent/functions/api/llm-websearch.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
-assert.ok(PLANNER_TIMEOUT_MS <= 8000);
+assert.ok(PLANNER_TIMEOUT_MS > 8000 && PLANNER_TIMEOUT_MS <= 12000);
 assert.ok(PLANNER_RETRY_MIN_MS >= 1500);
 assert.ok(WEBSEARCH_TOTAL_MS >= 25000 && WEBSEARCH_TOTAL_MS <= 30000);
 
@@ -259,6 +259,88 @@ assert.ok(html.includes("ai-assist.js?v=20261219webhistory"));
 
 assert.ok(planSrc.includes("collections/free-models") || planSrc.includes("集合") || planSrc.includes("列表"));
 assert.ok(/FAQ/i.test(planSrc));
+
+const targetA = {
+  modelId: "qwen3.8-flash",
+  baseUrl: "https://example.invalid",
+  apiKeyEnv: "OPENAI_API_KEY",
+};
+const targetB = {
+  modelId: "deepseek-flash",
+  baseUrl: "https://example.invalid",
+  apiKeyEnv: "OPENAI_API_KEY",
+};
+const modelsCalled = [];
+let fbCalls = 0;
+const fallbackPlan = await runWebResearchPlanner(
+  {},
+  { message: "quota", uiLang: "zh" },
+  {
+    plannerTargets: [targetA, targetB],
+    plannerApiKey: "test-key",
+    chatCompletions: async (opts) => {
+      fbCalls += 1;
+      modelsCalled.push(opts.model);
+      if (opts.model === "qwen3.8-flash") {
+        const e = new Error("aborted");
+        e.name = "AbortError";
+        throw e;
+      }
+      return { data: { choices: [{ message: { content: goodLine } }] } };
+    },
+  }
+);
+assert.equal(fallbackPlan.ok, true);
+assert.equal(fallbackPlan.model, "deepseek-flash");
+assert.equal(fbCalls, 2);
+assert.deepEqual(modelsCalled, ["qwen3.8-flash", "deepseek-flash"]);
+
+const targetC = {
+  modelId: "third-model",
+  baseUrl: "https://example.invalid",
+  apiKeyEnv: "OPENAI_API_KEY",
+};
+let triCalls = 0;
+const triModels = [];
+const triFail = await runWebResearchPlanner(
+  {},
+  { message: "q", uiLang: "zh" },
+  {
+    plannerTargets: [targetA, targetB, targetC],
+    plannerApiKey: "test-key",
+    chatCompletions: async (opts) => {
+      triCalls += 1;
+      triModels.push(opts.model);
+      return { ok: false, error: "请求超时", data: null };
+    },
+  }
+);
+assert.equal(triFail.ok, false);
+assert.equal(triFail.error, "timeout");
+assert.equal(triCalls, 2);
+assert.deepEqual(triModels, ["qwen3.8-flash", "deepseek-flash"]);
+
+const noKeyTargets = [
+  { modelId: "no-key-model", baseUrl: "https://x", apiKeyEnv: "MISSING_ENV" },
+  targetB,
+];
+let skipCalls = 0;
+const skipKey = await runWebResearchPlanner(
+  { OPENAI_API_KEY: "k" },
+  { message: "q", uiLang: "zh" },
+  {
+    plannerTargets: noKeyTargets,
+    chatCompletions: async (opts) => {
+      skipCalls += 1;
+      assert.equal(opts.model, "deepseek-flash");
+      return { data: { choices: [{ message: { content: goodLine } }] } };
+    },
+  }
+);
+assert.equal(skipKey.ok, true);
+assert.equal(skipKey.model, "deepseek-flash");
+assert.equal(skipCalls, 1);
+
 
 const plannerDepsBase = {
   plannerTarget: {

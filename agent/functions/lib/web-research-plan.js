@@ -17,7 +17,7 @@ import {
 } from "./official-web-guard.js";
 import { resolveGenerateProxy } from "./route-mode.js";
 
-export const PLANNER_TIMEOUT_MS = 8000;
+export const PLANNER_TIMEOUT_MS = 12000;
 export const PLANNER_RETRY_MIN_MS = 1500;
 const FREE_IDS = new Set(POLICY_MODEL_IDS.free);
 
@@ -238,7 +238,7 @@ function plannerSystemPrompt(uiLang) {
   );
 }
 
-export async function pickWebPlannerTarget(env, kv) {
+export async function pickWebPlannerTargets(env, kv) {
   try {
     const { models } = await loadLlmModels(kv, env, { readOnly: true });
     const enabled = (models || []).filter(
@@ -258,13 +258,17 @@ export async function pickWebPlannerTarget(env, kv) {
       emergencyFallback: false,
       preferVision: false,
     });
-    const queue = (picked.queue || []).filter(
+    return (picked.queue || []).filter(
       (m) => !FREE_IDS.has(String(m.modelId || "").trim())
     );
-    return queue.length ? queue[0] : null;
   } catch (e) {
-    return null;
+    return [];
   }
+}
+
+export async function pickWebPlannerTarget(env, kv) {
+  const targets = await pickWebPlannerTargets(env, kv);
+  return targets.length ? targets[0] : null;
 }
 
 
@@ -338,28 +342,28 @@ async function plannerOneCall({
 
 export async function runWebResearchPlanner(env, ctx, deps) {
   const chatFn = (deps && deps.chatCompletions) || chatCompletions;
+  const MAX_PLANNER_TARGETS = 2;
+  const PRIMARY_CAP_MS = 8000;
+  const NEXT_RESERVE_MS = 3000;
   try {
     const kv = pickKvBinding(env);
     const uiLang = ctx.uiLang || "zh";
     const message = String(ctx.message || "").trim();
     if (!message) return { ok: false, error: "empty", fallback: true };
 
-    const target =
-      (deps && deps.plannerTarget) || (await pickWebPlannerTarget(env, kv));
-    if (!target) return { ok: false, error: "no_model", fallback: true };
-
-    const apiKey =
-      (deps && deps.plannerApiKey) || resolveApiKey(env, target.apiKeyEnv);
-    if (!apiKey) return { ok: false, error: "no_key", fallback: true };
+    let targets = [];
+    if (deps && Array.isArray(deps.plannerTargets) && deps.plannerTargets.length) {
+      targets = deps.plannerTargets.slice(0, MAX_PLANNER_TARGETS);
+    } else if (deps && deps.plannerTarget) {
+      targets = [deps.plannerTarget];
+    } else {
+      targets = (await pickWebPlannerTargets(env, kv)).slice(0, MAX_PLANNER_TARGETS);
+    }
+    if (!targets.length) return { ok: false, error: "no_model", fallback: true };
 
     const systemSettings = ctx.systemSettings || {};
     const country = ctx.country || "";
-    let proxy = null;
-    try {
-      proxy = resolveGenerateProxy(env, systemSettings, { country, target });
-    } catch (e) {
-      proxy = null;
-    }
+    const sharedApiKey = deps && deps.plannerApiKey;
 
     const ccLine =
       ctx.clientContextLine != null
@@ -379,54 +383,100 @@ export async function runWebResearchPlanner(env, ctx, deps) {
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), PLANNER_TIMEOUT_MS) : null;
 
-    try {
-      let attempt = await plannerOneCall({
-        target,
-        proxy,
-        apiKey,
-        uiLang,
-        userContent: userBase,
-        remainingMs: remain(),
-        signal: ctrl ? ctrl.signal : undefined,
-        chatFn,
-      });
+    let lastError = "upstream";
+    let lastModel = "";
 
-      if (
-        !attempt.ok &&
-        isRetryablePlannerError(attempt.error) &&
-        remain() >= PLANNER_RETRY_MIN_MS
-      ) {
-        const retryHint =
-          uiLang === "en"
-            ? "\n\nReply with one line of pure JSON only. No markdown or explanation."
-            : "\n\n只输出一行纯 JSON，不要 Markdown 或解释。";
-        const second = await plannerOneCall({
+    try {
+      for (let ti = 0; ti < targets.length && ti < MAX_PLANNER_TARGETS; ti++) {
+        const target = targets[ti];
+        lastModel = target.modelId || lastModel;
+        const hasMore = ti + 1 < targets.length && ti + 1 < MAX_PLANNER_TARGETS;
+        const apiKey =
+          sharedApiKey || resolveApiKey(env, target.apiKeyEnv);
+        if (!apiKey) {
+          lastError = "no_key";
+          continue;
+        }
+        let proxy = null;
+        try {
+          proxy = resolveGenerateProxy(env, systemSettings, { country, target });
+        } catch (e) {
+          proxy = null;
+        }
+
+        const budgetMs = (isRetry) => {
+          const rem = remain();
+          if (rem < PLANNER_RETRY_MIN_MS) return 0;
+          if (hasMore) {
+            const cap = isRetry ? 4000 : PRIMARY_CAP_MS;
+            return Math.min(cap, Math.max(0, rem - NEXT_RESERVE_MS));
+          }
+          return rem;
+        };
+
+        let ms = budgetMs(false);
+        if (ms < PLANNER_RETRY_MIN_MS) {
+          lastError = lastError || "timeout";
+          if (remain() >= PLANNER_RETRY_MIN_MS && hasMore) continue;
+          break;
+        }
+
+        let attempt = await plannerOneCall({
           target,
           proxy,
           apiKey,
           uiLang,
-          userContent: userBase + retryHint,
-          remainingMs: remain(),
+          userContent: userBase,
+          remainingMs: ms,
           signal: ctrl ? ctrl.signal : undefined,
           chatFn,
         });
-        if (second.ok) attempt = second;
-        else attempt = second;
+
+        if (
+          !attempt.ok &&
+          isRetryablePlannerError(attempt.error) &&
+          remain() >= PLANNER_RETRY_MIN_MS
+        ) {
+          const retryHint =
+            uiLang === "en"
+              ? "\n\nReply with one line of pure JSON only. No markdown or explanation."
+              : "\n\n只输出一行纯 JSON，不要 Markdown 或解释。";
+          const retryMs = budgetMs(true);
+          if (retryMs >= PLANNER_RETRY_MIN_MS) {
+            const second = await plannerOneCall({
+              target,
+              proxy,
+              apiKey,
+              uiLang,
+              userContent: userBase + retryHint,
+              remainingMs: retryMs,
+              signal: ctrl ? ctrl.signal : undefined,
+              chatFn,
+            });
+            if (second.ok) attempt = second;
+            else attempt = second;
+          }
+        }
+
+        if (attempt.ok) {
+          return {
+            ok: true,
+            plan: attempt.plan,
+            model: target.modelId,
+            businessHours: isBusinessHours(Date.now()),
+          };
+        }
+
+        lastError = attempt.error || lastError;
+        if (remain() >= PLANNER_RETRY_MIN_MS && hasMore) continue;
+        break;
       }
 
-      if (!attempt.ok) {
-        return {
-          ok: false,
-          error: sanitizePlannerError(attempt.error),
-          fallback: true,
-          model: target.modelId,
-        };
-      }
       return {
-        ok: true,
-        plan: attempt.plan,
-        model: target.modelId,
-        businessHours: isBusinessHours(Date.now()),
+        ok: false,
+        error: sanitizePlannerError(lastError || "upstream"),
+        fallback: true,
+        model: lastModel,
       };
     } finally {
       if (timer) clearTimeout(timer);

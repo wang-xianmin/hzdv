@@ -18,6 +18,7 @@ import {
 import {
   isTier2WebResearchEnabled,
   runWebResearchPlanner,
+  PLANNER_TIMEOUT_MS,
   sanitizePlannerError,
 } from "../lib/web-research-plan.js";
 import {
@@ -246,7 +247,7 @@ export async function onRequest(context) {
     let officialMeta = null;
     let plan = { strategy: "general" };
 
-    if (isTier2WebResearchEnabled(env) && budget.canSpend(9000)) {
+    if (isTier2WebResearchEnabled(env) && budget.canSpend(PLANNER_TIMEOUT_MS + 1000)) {
       const planned = await runWebResearchPlanner(env, {
         message,
         uiLang,
