@@ -518,6 +518,7 @@ function systemPrompt(replyLang, ocr, hasWeb, hasCatalog) {
   if (replyLang === "en") {
     return (
       COMPANY_PROMPT_EN + "Be concise and direct. " +
+      "Use plain text only — no Markdown bold/asterisks (**), headings, or tables; plain dashes or numbered lists are fine. " +
       "Always answer in the same language the user wrote in. " +
       "The user wrote in English, so answer in English. " +
       "Ignore the site menu language. " +
@@ -548,6 +549,7 @@ function systemPrompt(replyLang, ocr, hasWeb, hasCatalog) {
   }
   return (
     COMPANY_PROMPT_ZH + "回答简洁、直接。" +
+    "使用纯文本回答，禁止 Markdown 加粗/星号（**）、标题符号或表格；可用普通短横线或数字编号。" +
     "始终使用与用户提问相同的语言回答。" +
     "本次用户用中文提问，请用中文回答。" +
     "不要参考站点菜单语言。" +

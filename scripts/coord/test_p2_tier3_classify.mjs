@@ -19,4 +19,11 @@ assert(
   "tier3 phased no-web should allow 4 attempts"
 );
 
+
+const turnPlanSrc = fs.readFileSync(path.join(root, "agent/functions/lib/turn-plan.js"), "utf8");
+assert(turnPlanSrc.includes("外部厂商/模型/产品/API/服务的对比"));
+assert(turnPlanSrc.includes("qwen3.8-flash 与 qwen3.8-omni-flash"));
+assert(chatSrc.includes("禁止 Markdown 加粗/星号（**）、标题符号或表格"));
+assert(chatSrc.includes("no Markdown bold/asterisks (**), headings, or tables"));
+
 console.log("test_p2_tier3_classify.mjs OK");
