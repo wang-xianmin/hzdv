@@ -107,18 +107,10 @@ const pretty = JSON.stringify(planSample, null, 2);
 assert(parsePlan(pretty).ok === true && parsePlan(pretty).plan.need === "chat");
 const fenced = "说明\n```json\n" + line + "\n```\n";
 assert(parsePlan(fenced).ok === true);
-const trailing = JSON.stringify(planSample).replace(/"ok"$/, '"ok",');
-assert(parsePlan(trailing).ok === true);
-const braceInStr = parsePlan(
-  JSON.stringify({
-    need: "chat",
-    queries: [],
-    kind: null,
-    effort: "normal",
-    reason: "a,} still",
-  })
-);
-assert(braceInStr.ok && braceInStr.reason.includes("a,}"));
+const trailing =
+  '{"need":"chat","queries":[],"kind":null,"effort":"normal","reason":"a,}",}';
+const tp = parsePlan(trailing);
+assert(tp.ok && tp.plan.need === "chat" && tp.reason === "a,}");
 
 assert(sanitizePlannerAttemptError("") === "unknown");
 assert(sanitizePlannerAttemptError(null) === "unknown");
