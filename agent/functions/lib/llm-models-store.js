@@ -12,6 +12,9 @@ import { parseModelAttemptTimeoutMs } from "./llm-round-deadline.js";
 
 export const LLM_MODELS_KV_KEY = "hzdv:llm_models_v1";
 
+/** 坏配置一次性安全修复标记（见 repairKnownModelConfigs）：写入 KV payload.cfgFix 后不再重复执行 */
+export const MODEL_CONFIG_FIX_ID = "20261220a";
+
 function uid() {
   if (typeof crypto !== "undefined" && crypto.randomUUID) {
     return crypto.randomUUID().replace(/-/g, "").slice(0, 16);
@@ -243,6 +246,69 @@ export function reindexTierOrders(list) {
   return sortModels(out);
 }
 
+function modelBaseUrlHost(baseUrl) {
+  const s = String(baseUrl || "");
+  try {
+    return new URL(s).hostname.toLowerCase();
+  } catch (e) {
+    const m = /\/\/([^\/]+)/.exec(s);
+    return m ? m[1].toLowerCase() : "";
+  }
+}
+
+/**
+ * 已知坏配置纯函数修复（不修改入参，返回 {models, changed}）：
+ * a) minimax-m3.1-flash 在 api.minimax.cn（兼容 api.minimaxi.com）：
+ *    env 有 MINIMAX_API_KEY → apiKeyEnv 改为 MINIMAX_API_KEY（enabled 保持）；
+ *    否则 enabled 强制 false（已 false 的行不算变更）。
+ * b) qwen3-vl-235b-a22b-thinking / qwen3-vl-32b-thinking 在 aliyuncs.com
+ *    （hostname 精确等于 aliyuncs.com 或以 .aliyuncs.com 结尾）→ enabled 强制 false。
+ * c) 其余行（尤其 deepseek-v4-pro）与顺序/caps/effort/notes 等字段原样保留。
+ */
+export function repairKnownModelConfigs(models, env) {
+  const list = Array.isArray(models) ? models : [];
+  const hasMinimaxKey = !!(
+    env && String(env.MINIMAX_API_KEY || "").trim()
+  );
+  let changed = false;
+  const out = list.map((m) => {
+    if (!m || typeof m !== "object") return m;
+    const modelId = String(m.modelId || "").trim();
+    // host 精确匹配（小写 hostname）：拒绝伪造后缀域名与路径含串，大写合法 host 照常命中
+    const host = modelBaseUrlHost(m.baseUrl);
+    if (
+      modelId === "minimax-m3.1-flash" &&
+      (host === "api.minimax.cn" || host === "api.minimaxi.com")
+    ) {
+      if (hasMinimaxKey) {
+        if (m.apiKeyEnv !== "MINIMAX_API_KEY") {
+          changed = true;
+          return { ...m, apiKeyEnv: "MINIMAX_API_KEY" };
+        }
+        return m;
+      }
+      if (m.enabled !== false) {
+        changed = true;
+        return { ...m, enabled: false };
+      }
+      return m;
+    }
+    if (
+      (modelId === "qwen3-vl-235b-a22b-thinking" ||
+        modelId === "qwen3-vl-32b-thinking") &&
+      (host === "aliyuncs.com" || host.endsWith(".aliyuncs.com"))
+    ) {
+      if (m.enabled !== false) {
+        changed = true;
+        return { ...m, enabled: false };
+      }
+      return m;
+    }
+    return m;
+  });
+  return { models: out, changed };
+}
+
 export async function loadLlmModels(kv, env, options) {
   const readOnly = !!(options && options.readOnly);
   if (!kv) return { models: defaultLlmModelsSeed(env), seeded: true };
@@ -271,18 +337,39 @@ export async function loadLlmModels(kv, env, options) {
   let models = sortModels(
     ((parsed && parsed.models) || []).map((m) => normalizeModel(m)).filter((m) => m.modelId)
   );
-  // 一次性迁移：老库没有第一梯队时，把原环境变量内置的 Doubao / Qwen 补成可编辑条目。
+  // 一次性迁移①：老库没有第一梯队时，把原环境变量内置的 Doubao / Qwen 补成可编辑条目。
   // t1m 标记保证只迁移一次——之后用户删光第一梯队也不会被强行补回。
+  let migrated = false;
   if (env && !models.some((m) => m.tier === 1) && !(parsed && parsed.t1m)) {
     models = reindexTierOrders([...models, ...tier1DefaultModels(env)]);
-    if (readOnly) {
-      return { models, seeded: false, migrated: false, updatedAt: parsed && parsed.updatedAt };
+    migrated = true;
+  }
+  // 一次性迁移②：已知坏配置安全修复（cfgFix 标记保证只跑一次，尊重后续手动修改）。
+  // 与 t1m 同轮触发时先在内存合并，最后只写一次 KV（readOnly 时只返回内存结果不写）。
+  let cfgFixed = false;
+  if (!parsed || parsed.cfgFix !== MODEL_CONFIG_FIX_ID) {
+    const repair = repairKnownModelConfigs(models, env || {});
+    if (repair.changed) {
+      models = reindexTierOrders(repair.models);
+      cfgFixed = true;
     }
-    await kv.put(
-      LLM_MODELS_KV_KEY,
-      JSON.stringify({ models, updatedAt: Date.now(), t1m: true })
-    );
-    return { models, seeded: false, migrated: true, updatedAt: Date.now() };
+  }
+  if (migrated || cfgFixed) {
+    if (readOnly) {
+      return {
+        models,
+        seeded: false,
+        migrated: false,
+        cfgFixed: false,
+        updatedAt: parsed && parsed.updatedAt,
+      };
+    }
+    const updatedAt = Date.now();
+    const payload = { ...(parsed || {}), models, updatedAt };
+    if (migrated) payload.t1m = true;
+    if (cfgFixed) payload.cfgFix = MODEL_CONFIG_FIX_ID;
+    await kv.put(LLM_MODELS_KV_KEY, JSON.stringify(payload));
+    return { models, seeded: false, migrated, cfgFixed, updatedAt };
   }
   return { models, seeded: false, updatedAt: parsed && parsed.updatedAt };
 }
@@ -291,7 +378,14 @@ export async function saveLlmModels(kv, models) {
   const normalized = reindexTierOrders(
     (models || []).map((m) => normalizeModel(m)).filter((m) => m.modelId && m.baseUrl)
   );
-  const payload = { models: normalized, updatedAt: Date.now(), t1m: true };
+  // 管理端保存必须保留 cfgFix 标记：否则下次 load 会重跑一次性修复，
+  // 覆盖管理员手动重新启用的坏行。t1m 语义保持不变。
+  const payload = {
+    models: normalized,
+    updatedAt: Date.now(),
+    t1m: true,
+    cfgFix: MODEL_CONFIG_FIX_ID,
+  };
   await kv.put(LLM_MODELS_KV_KEY, JSON.stringify(payload));
   return payload;
 }
