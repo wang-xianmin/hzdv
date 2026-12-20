@@ -61,3 +61,8 @@ export {
   COMPANY_PROMPT_ZH,
   COMPANY_PROMPT_EN,
 } from "../../../functions/lib/company-profile.js";
+
+export {
+  scheduleChatAutoQaTransfer,
+  runChatAutoQaTransfer,
+} from "../../../functions/lib/chat-auto-qa.js";

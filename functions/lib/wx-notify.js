@@ -1,11 +1,15 @@
 /**
  * 企业问答新问题 → 测试号模板消息，逐个推给开发小组
- * 开发小组 = metadata.cnt_dev 第 5 位为 1（分字段存在时优先；否则按聚合 type 掩码 0x10 位兜底，
- * 算法同登录后 USER_TYPE_CNT_DEV）且未注销（status!==3）且已绑微信（value.wxu）
+ * 开发小组成员（服务端判定，见 isDevTeamMember）= 未注销（status!==3）
+ * 且 CNT_DEV=1（metadata.cnt_dev 第 5 位为 1，分字段存在时优先；否则按聚合 type 掩码 0x10 位兜底）
+ * 且 A 类位 USER_TYPE_UA=1（typeMask & 0x40）且 uA_Tier>=4，且已绑微信（value.wxu，调用方另行检查）。
+ * 注意：服务端判定只看 KV metadata/typeMask，绝不使用前端全局变量 USER_TYPE_CNT_DEV/USER_TYPE_UA
+ * （前端全局可伪造，不能作为权限依据）。
  */
 import { getMpAccessToken, ACCESS_TOKEN_KEY } from "./wx-mp.js";
 import { listKvUserStorageKeys, readKvUserByStorageKey } from "./kv-secure.js";
 import { roleOf } from "./auth-roles.js";
+import { MASK_CLASS_A, PERSIST_MIN_UA_TIER } from "./agent-session.js";
 
 export const WX_NOTIFY_TEMPLATE_ID_DEFAULT = "uJJfsDsMiUSzPv8tn8pxOozm29AR3Y9gBlzWd2JJ9So";
 const NOTIFY_LINK = "https://hzdv.net/";
@@ -40,11 +44,18 @@ export function isDevTeamMember(row) {
   const role = roleOf(row);
   if (role.status === 3) return false;
   const meta = row.metadata || {};
-  if (meta.cnt_dev != null && String(meta.cnt_dev).trim() !== "") {
-    return cntDevBitOn(meta.cnt_dev) === 1;
-  }
-  /** VPS KV 为聚合九位掩码模型（type_layout=v2，无 cnt_dev 分字段）：兜底按聚合掩码第 5 位（0x10）判定 */
-  return (role.typeMask & 0x10) !== 0;
+  // CNT_DEV=1：cnt_dev 分字段存在时按第 5 位判定，否则聚合掩码 0x10 位兜底
+  //（VPS KV 为聚合九位掩码模型 type_layout=v2，无 cnt_dev 分字段）
+  const cntDev =
+    meta.cnt_dev != null && String(meta.cnt_dev).trim() !== ""
+      ? cntDevBitOn(meta.cnt_dev) === 1
+      : (role.typeMask & 0x10) !== 0;
+  if (!cntDev) return false;
+  // A 类位 USER_TYPE_UA=1（录制门禁同口径 MASK_CLASS_A=0x40）
+  if ((role.typeMask & MASK_CLASS_A) === 0) return false;
+  // uA_Tier>=4（metadata.uA_Tier 优先，缺失回退小写 ua_tier；非有限数视为不达标）
+  const tier = Number(meta.uA_Tier != null ? meta.uA_Tier : meta.ua_tier);
+  return Number.isFinite(tier) && tier >= PERSIST_MIN_UA_TIER;
 }
 
 export function normalizeQuestion(q) {

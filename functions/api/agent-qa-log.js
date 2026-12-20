@@ -7,6 +7,8 @@
  *   category?, category_source?, intent_tier?, intent_catalog?,
  *   session_id?, model_badge?, locale?,
  *   qa_id?,            // 附件上传时服务端预生成的 qa_id（N2）
+ *   source_assistant_message_id?, // chat 成功路径回填的 assistant 消息 id；
+ *                                 // 无 qa_id 时与 auto-transfer 共享确定性行 id（chat_<id>）防并发双插
  *   attachments?: [{ attachment_id }]   // 问题侧（side=q）附件引用
  * }
  *
@@ -39,6 +41,7 @@ import {
 import { getCatalogSynonymMap } from "../lib/catalog-synonyms.js";
 import { pickKvBinding } from "../lib/kv-binding.js";
 import { processNewQa } from "../lib/qa-dedupe.js";
+import { buildAutoQaId } from "../lib/chat-auto-qa.js";
 import {
   ATTACH_MAX_PER_MESSAGE,
   ATTACH_STATUS_ACTIVE,
@@ -211,7 +214,22 @@ export async function onRequest(context) {
     }
   }
 
-  // QA 行 id：附件上传时服务端预生成 qa_id（N2）；无附件则由 insert 生成
+  // QA 行 id：附件上传时服务端预生成 qa_id（N2）优先；
+  // chat 成功路径无显式 qa_id 时与后台 auto-transfer 共享确定性键
+  // chat_<source_assistant_message_id>（buildAutoQaId），两来源同键防并发双插。
+  const sourceAssistantId = String(
+    body.source_assistant_message_id || body.sourceAssistantMessageId || ""
+  ).trim();
+  const sharedAutoQaId =
+    !qaId && sourceAssistantId ? buildAutoQaId(sourceAssistantId) : "";
+  const existingResponse = (row) =>
+    jsonResponse({
+      success: true,
+      id: row.id,
+      qa: row,
+      skipped: "existing",
+      persist: { status: "existing", qa_id: row.id },
+    });
   let rowId = "";
   if (qaId) {
     const existing = await getEnterpriseQa(d1, qaId).catch(() => null);
@@ -219,6 +237,16 @@ export async function onRequest(context) {
       return errorResponse(400, "QA_ALREADY_EXISTS", "该 qa_id 已存在 QA 行");
     }
     rowId = qaId;
+  } else if (sharedAutoQaId) {
+    const existing = await getEnterpriseQa(d1, sharedAutoQaId, {
+      include_deleted: true,
+    }).catch(() => null);
+    if (existing) {
+      // auto-transfer 已以同一确定性键转存：直接返回 existing，不重复 insert/process
+      //（带附件且 shared id 已存在时同样兜底，避免重复 insert/process）
+      return existingResponse(existing);
+    }
+    rowId = sharedAutoQaId;
   }
 
   // 5) staging → final 复制（N2：全部成功才 insert QA）
@@ -250,23 +278,35 @@ export async function onRequest(context) {
   const searchText = question;
 
   try {
-    const row = await insertEnterpriseQa(d1, {
-      id: rowId || undefined,
-      question: searchText,
-      reply_text: body.reply_text || body.replyText || body.text || "",
-      answer_mode: body.answer_mode || body.answerMode || "prose",
-      hits,
-      category,
-      category_source,
-      intent_tier: body.intent_tier != null ? body.intent_tier : body.intentTier,
-      intent_catalog: true,
-      session_id: body.session_id || body.sessionId || "",
-      user_phone: session.phone,
-      model_badge: body.model_badge || body.modelBadge || "",
-      locale: body.locale || body.lang || "",
-      question_attachments: attachmentMetas,
-      reply_attachments: [],
-    });
+    let row;
+    try {
+      row = await insertEnterpriseQa(d1, {
+        id: rowId || undefined,
+        question: searchText,
+        reply_text: body.reply_text || body.replyText || body.text || "",
+        answer_mode: body.answer_mode || body.answerMode || "prose",
+        hits,
+        category,
+        category_source,
+        intent_tier: body.intent_tier != null ? body.intent_tier : body.intentTier,
+        intent_catalog: true,
+        session_id: body.session_id || body.sessionId || "",
+        user_phone: session.phone,
+        model_badge: body.model_badge || body.modelBadge || "",
+        locale: body.locale || body.lang || "",
+        question_attachments: attachmentMetas,
+        reply_attachments: [],
+      });
+    } catch (e) {
+      // 并发唯一冲突（auto-transfer 或另一请求已以共享键插入）：重查 existing 收敛，不重复 process
+      if (sharedAutoQaId) {
+        const raced = await getEnterpriseQa(d1, sharedAutoQaId, {
+          include_deleted: true,
+        }).catch(() => null);
+        if (raced) return existingResponse(raced);
+      }
+      throw e;
+    }
     const notifyJob = processNewQa(env, kv, d1, row)
       .then((r) => console.log("[qa-process] result", row.id, JSON.stringify(r)))
       .catch((e) => console.warn("[qa-process] failed:", e && e.message ? e.message : e));

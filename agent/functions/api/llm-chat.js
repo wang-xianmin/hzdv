@@ -35,6 +35,7 @@ import {
   kvBindingHint,
   COMPANY_PROMPT_ZH,
   COMPANY_PROMPT_EN,
+  scheduleChatAutoQaTransfer,
 } from "../lib/host.js";
 import {
   resolveChatPersistPlan,
@@ -1431,7 +1432,7 @@ async function persistBegin(env, plan, payload) {
 }
 
 /** 持久化助手：回复产出后写 assistant 行（v1 附件空）。 */
-async function persistFinish(env, plan, info, payload) {
+async function persistFinish(env, plan, info, payload, waitUntil) {
   const out = info || { conversation_id: "", message_id: "", assistant_message_id: "" };
   if (!plan || !plan.enabled) return out;
   try {
@@ -1443,6 +1444,27 @@ async function persistFinish(env, plan, info, payload) {
     out.assistant_message_id = String((tail && tail.assistant_message_id) || "");
     out.conversation_id =
       String((tail && tail.conversation_id) || out.conversation_id || "");
+    // assistant 行成功写入且 reply 非空、gate 开启时，后台调度自动转存
+    //（已落库对话企业问题未入候选池才转 pending 并触发去重/微信通知，绝不写 gold）。
+    // 调度不 await 主路径：waitUntil 绑定平台后台，缺失时模块内 fire-and-forget 兜底。
+    if (
+      out.assistant_message_id &&
+      String((payload && payload.reply) || "").trim() &&
+      plan.gate &&
+      plan.gate.enabled === true
+    ) {
+      try {
+        scheduleChatAutoQaTransfer(env, {
+          conversation_id: out.conversation_id,
+          message_id: out.message_id,
+          assistant_message_id: out.assistant_message_id,
+          gate: plan.gate,
+          waitUntil,
+        });
+      } catch (e) {
+        console.error("[chat-auto-qa] schedule failed:", e);
+      }
+    }
   } catch (e) {
     console.error("[agent-chat] persist finish failed:", e);
   }
@@ -1575,7 +1597,7 @@ async function streamManualGenerate(env, ctx) {
     await persistFinish(env, ctx.persistPlan, ctx.persistInfo, {
       reply: (result && result.reply) || "",
       model_badge: (ctx.hit && (ctx.hit.id || ctx.hit.modelId)) || "",
-    });
+    }, ctx.waitUntil);
     pushGenerateSuccessPipelineNote(
       notes,
       ctx.hit,
@@ -1824,7 +1846,7 @@ async function streamAutoGenerate(env, ctx) {
         await persistFinish(env, ctx.persistPlan, ctx.persistInfo, {
           reply: (result && result.reply) || "",
           model_badge: (target && (target.id || target.modelId)) || "",
-        });
+        }, ctx.waitUntil);
         const successLine = pushGenerateSuccessPipelineNote(
           notes,
           target,
@@ -1904,7 +1926,7 @@ async function streamAutoGenerate(env, ctx) {
       await persistFinish(env, ctx.persistPlan, ctx.persistInfo, {
         reply: listReply,
         model_badge: "auto→list",
-      });
+      }, ctx.waitUntil);
       const bodyOut = packChatResult(
         { ok: true, reply: listReply, latencyMs: 0, status: 200, error: null },
         ctx.listModel || {
@@ -2007,6 +2029,10 @@ export async function onRequest(context) {
     return await handleLlmChat(env, body, {
       country: clientCountryFromRequest(request),
       request,
+      waitUntil:
+        typeof context.waitUntil === "function"
+          ? context.waitUntil.bind(context)
+          : undefined,
     });
   } catch (e) {
     console.error("llm-chat:", e);
@@ -2019,6 +2045,8 @@ export async function handleLlmChat(env, body, reqOpts) {
   if (!message) {
     return jsonResponse({ success: false, error: "缺少 message" }, 400);
   }
+  // assistant 落库后自动转存的后台调度句柄（SSE/WS 入口经 reqOpts.waitUntil 传入）
+  const bgWaitUntil = reqOpts && reqOpts.waitUntil;
 
   const clientContext = normalizeClientContext(body);
 
@@ -2362,7 +2390,7 @@ export async function handleLlmChat(env, body, reqOpts) {
     await persistFinish(env, persistPlan, persistInfo, {
       reply: (result && result.reply) || "",
       model_badge: (modelBadge && modelBadge.id) || hit.modelId || "",
-    });
+    }, bgWaitUntil);
     const bodyOut = packChatResult(result, usedHit || hit, "manual", langInfo, {
       notes,
       ...(manualAttempts && manualAttempts.length ? { attempts: manualAttempts } : {}),
@@ -2833,7 +2861,7 @@ export async function handleLlmChat(env, body, reqOpts) {
     await persistFinish(env, persistPlan, persistInfo, {
       reply,
       model_badge: "auto→list",
-    });
+    }, bgWaitUntil);
     return jsonResponse(
       packChatResult(
         { ok: true, reply, latencyMs: 0, status: 200, error: null },
@@ -2966,7 +2994,7 @@ export async function handleLlmChat(env, body, reqOpts) {
         await persistFinish(env, persistPlan, persistInfo, {
           reply,
           model_badge: "auto→list",
-        });
+        }, bgWaitUntil);
         return jsonResponse(
           packChatResult(
             { ok: true, reply, latencyMs: 0, status: 200, error: null },
@@ -3149,7 +3177,7 @@ export async function handleLlmChat(env, body, reqOpts) {
       await persistFinish(env, persistPlan, persistInfo, {
         reply: (result && result.reply) || "",
         model_badge: (target && (target.id || target.modelId)) || "",
-      });
+      }, bgWaitUntil);
       pushGenerateSuccessPipelineNote(notes, target, candidateTryIndex, uiLang);
       return jsonResponse(
         packChatResult(result, target, via, langInfo, {

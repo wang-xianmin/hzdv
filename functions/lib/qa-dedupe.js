@@ -405,7 +405,7 @@ export function planAttachmentMerge(keepList, dupList, side, keepId, opts) {
   return { list, copies, stats };
 }
 
-export async function mergeQaInto(env, d1, keepId, dup) {
+export async function mergeQaInto(env, d1, keepId, dup, opts) {
   const keep = await getEnterpriseQa(d1, keepId);
   if (!keep) return { merged: false };
   const dupId = String((dup && dup.id) || "");
@@ -485,7 +485,8 @@ export async function mergeQaInto(env, d1, keepId, dup) {
     .run();
 
   let gold_error = "";
-  if (keep.published_gold_id && q) {
+  // skipGoldUpdate（auto-transfer 传入）：语义合并命中已发布 QA 时不 UPDATE gold、不 indexQaGold
+  if (keep.published_gold_id && q && !(opts && opts.skipGoldUpdate)) {
     const gold = await getQaGold(d1, keep.published_gold_id);
     if (gold && gold.is_active && q !== gold.question_canonical && gold.question_variants.indexOf(q) < 0) {
       const gv = gold.question_variants.concat([q]).slice(-VARIANTS_MAX);
@@ -511,7 +512,7 @@ export async function mergeQaInto(env, d1, keepId, dup) {
   };
 }
 
-export async function processNewQa(env, kv, d1, qa) {
+export async function processNewQa(env, kv, d1, qa, opts) {
   if (!qa || !d1) return { skipped: "no_binding" };
   let dup;
   try {
@@ -521,7 +522,7 @@ export async function processNewQa(env, kv, d1, qa) {
   }
   const sims = (dup.candidates || []).map((c) => Math.round(c.sim * 1000) / 1000);
   if (dup.dupOf) {
-    const merged = await mergeQaInto(env, d1, dup.dupOf, qa);
+    const merged = await mergeQaInto(env, d1, dup.dupOf, qa, opts);
     return { dedupe: dup.method, sims, ...merged };
   }
   const notify = await notifyDevTeamOfNewQuestion(env, kv, d1, qa);

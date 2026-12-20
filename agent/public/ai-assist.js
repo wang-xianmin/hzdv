@@ -3018,6 +3018,8 @@
               intent_catalog: true,
               model_badge: badge,
               enterprise: true,
+              source_assistant_message_id:
+                (j.persist && j.persist.assistant_message_id) || "",
               qa_id: roundQaUpload ? roundQaUpload.qa_id : "",
               attachments: roundQaUpload
                 ? [
@@ -4625,6 +4627,8 @@
       var atts = Array.isArray(payload.attachments) ? payload.attachments : [];
       if (atts.length) body.attachments = atts;
       if (payload.qa_id) body.qa_id = String(payload.qa_id);
+      if (payload.source_assistant_message_id)
+        body.source_assistant_message_id = String(payload.source_assistant_message_id);
 
       function postQa() {
         return fetch("/api/agent-qa-log", {
