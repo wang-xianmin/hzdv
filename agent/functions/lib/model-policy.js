@@ -216,8 +216,9 @@ export function backgroundBudgetReservedHint() {
   return {
     reservedPercentMin: 3,
     reservedPercentMax: 5,
-    enforced: false,
-    note: "NOT-ENFORCED in P1",
+    defaultPercent: 5,
+    enforced: true,
+    note: "Enforced by background worker (functions/lib/background-worker.js): free-first, paid fallback capped at 3-5% of daily background runs in D1 (agent_background_budget)",
   };
 }
 

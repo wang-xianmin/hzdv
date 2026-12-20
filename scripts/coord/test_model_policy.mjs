@@ -96,7 +96,10 @@ assert(isTransientRateLimit({ status: 429, error: "rate limited" }));
 const cd = buildCooldownEntry({ status: 429, error: "rate limited" }, null, biz);
 assert(cd.cooldown_until > biz);
 
-assert.equal(backgroundBudgetReservedHint().enforced, false);
+assert.equal(backgroundBudgetReservedHint().enforced, true);
+assert.equal(backgroundBudgetReservedHint().defaultPercent, 5);
+assert.equal(backgroundBudgetReservedHint().reservedPercentMin, 3);
+assert.equal(backgroundBudgetReservedHint().reservedPercentMax, 5);
 
 const mixQueue = [
   { target: { tier: 1, modelId: "t1" }, via: "t1" },

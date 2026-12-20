@@ -52,6 +52,21 @@ CREATE TABLE IF NOT EXISTS delete_kv_user_audit (
   note TEXT
 )`;
 
+export const BACKGROUND_BUDGET_SQL = `
+CREATE TABLE IF NOT EXISTS agent_background_budget (
+  day TEXT PRIMARY KEY,
+  runs INTEGER NOT NULL DEFAULT 0,
+  paid_calls INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+)`;
+
+/** 后台 worker 付费预算日帽记账表（幂等）；worker 每次运行前调用 */
+export async function ensureBackgroundBudgetTable(d1) {
+  if (!d1) return false;
+  await d1.prepare(BACKGROUND_BUDGET_SQL).run();
+  return true;
+}
+
 export const D1_TABLE_NAMES = [
   "hero_background_config",
   "hero_background_items",
@@ -66,6 +81,7 @@ export const D1_TABLE_NAMES = [
   "agent_conversation",
   "agent_message",
   "agent_admin_audit",
+  "agent_background_budget",
 ];
 
 export async function ensureAllD1Tables(d1) {
@@ -79,6 +95,7 @@ export async function ensureAllD1Tables(d1) {
   await d1.prepare(AVATARS_SQL).run();
   await d1.prepare(AVATARS_INDEX_SQL).run();
   await d1.prepare(DELETE_AUDIT_SQL).run();
+  await ensureBackgroundBudgetTable(d1);
 }
 
 export async function listExistingD1Tables(d1) {

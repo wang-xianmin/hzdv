@@ -5,8 +5,9 @@ import { embedTexts, pickAiBinding, deleteQaGoldVectors, indexQaGold } from "./c
 import { getEnterpriseQa, getQaGold, qaEmbeddingText } from "./agent-qa-d1.js";
 import { normalizeQuestion, notifyDevTeamOfNewQuestion, forgetQaCode } from "./wx-notify.js";
 import { COMPANY_REF_HINT_ZH, normalizeCompanyRefs } from "./company-profile.js";
-import { pickR2Binding } from "./cloudflare-bindings.js";
+import { pickR2Binding, pickD1Binding } from "./cloudflare-bindings.js";
 import { pickKvBinding } from "./kv-binding.js";
+import { runBackgroundModelTask } from "./background-worker.js";
 import { writeAdminAudit } from "./agent-chat-store.js";
 
 function d1Ok(rs, what) {
@@ -139,9 +140,6 @@ const BACKFILL_LIMIT = 50;
 const TOPK = 3;
 const MIN_SIM = 0.5;
 const VARIANTS_MAX = 50;
-const JUDGE_MODEL = "deepseek-v4-flash";
-const JUDGE_URL = "https://api.deepseek.com/v1/chat/completions";
-const JUDGE_TIMEOUT_MS = 20000;
 
 export function encodeEmbedding(vec) {
   const bytes = new Uint8Array(new Float32Array(vec).buffer);
@@ -204,34 +202,36 @@ export function buildJudgePrompt(question, cands) {
   );
 }
 
-async function judgeSame(env, question, cands) {
-  const key = env && env.DEEPSEEK_API_KEY;
-  if (!key) return { pick: -1, error: "no_key" };
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), JUDGE_TIMEOUT_MS);
+/**
+ * LLM 裁判：走后台 worker（免费优先 + 3–5% 付费帽，KV 只读）。
+ * deps 可注入 { d1, runBackgroundModelTask } 便于测试；失败一律返回 pick=-1 不抛错，
+ * 不影响 QA 落库（调用方原 try/catch 行为保持）。
+ */
+export async function judgeSame(env, question, cands, deps) {
   try {
-    const res = await fetch(JUDGE_URL, {
-      method: "POST",
-      signal: ctrl.signal,
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
-      body: JSON.stringify({
-        model: JUDGE_MODEL,
-        messages: [{ role: "user", content: buildJudgePrompt(question, cands) }],
-        temperature: 0,
-        max_tokens: 2000,
-        thinking: { type: "enabled" },
-      }),
+    const run = (deps && deps.runBackgroundModelTask) || runBackgroundModelTask;
+    const res = await run(env, {
+      kv: pickKvBinding(env),
+      d1: (deps && deps.d1) || pickD1Binding(env),
+      messages: [{ role: "user", content: buildJudgePrompt(question, cands) }],
+      temperature: 0,
+      maxTokens: 512,
+      timeoutMs: 15000,
+      validateText: (t) => /\d+/.test(String(t || "")),
+      taskName: "qa_dedupe_judge",
     });
-    const j = await res.json().catch(() => ({}));
-    const msg = j && j.choices && j.choices[0] && j.choices[0].message;
-    const txt = String((msg && msg.content) || "").trim();
+    if (!res || res.ok === false || !String(res.text || "").trim()) {
+      return {
+        pick: -1,
+        error: String((res && res.error) || "worker_failed"),
+      };
+    }
+    const txt = String(res.text || "").trim();
     const m = txt.match(/\d+/);
     if (!m) return { pick: -1, error: "bad_output:" + txt.slice(0, 40) };
     return { pick: Number(m[0]) };
   } catch (e) {
     return { pick: -1, error: String((e && e.message) || e) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -271,7 +271,7 @@ export async function findDuplicateQa(env, d1, qa) {
     .slice(0, TOPK);
   if (!cands.length || cands[0].sim < MIN_SIM) return { dupOf: "", method: "far", candidates: cands };
 
-  const j = await judgeSame(env, qa.question, cands);
+  const j = await judgeSame(env, qa.question, cands, { d1 });
   if (j.pick >= 1 && j.pick <= cands.length) {
     return { dupOf: cands[j.pick - 1].id, method: "llm", candidates: cands };
   }
