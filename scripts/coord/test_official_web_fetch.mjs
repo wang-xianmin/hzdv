@@ -524,7 +524,7 @@ const dedupPack = {
 };
 const dedupSec = formatOfficialSearchSection([dedupPack], "zh");
 const dedupUrlCount = (dedupSec.match(/URL:/g) || []).length;
-assert.equal(dedupUrlCount, 2, "dedup got " + urlCount);
+assert.equal(dedupUrlCount, 2, "dedup got " + dedupUrlCount);
 assert.ok(dedupSec.includes("https://openrouter.ai/fr/collections"));
 assert.ok(dedupSec.includes("unique"));
 

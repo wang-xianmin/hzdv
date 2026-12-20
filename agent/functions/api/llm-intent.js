@@ -27,7 +27,6 @@ import {
   buildPlanPrompt,
   parsePlan,
   mapPlanToIntent,
-  pickPlannerModel,
   pickPlannerModels,
   sanitizePlannerAttemptError,
   plannerEnabled,
