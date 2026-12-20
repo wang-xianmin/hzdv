@@ -15,7 +15,10 @@ import {
   resolveApiKey,
 } from "./openai-compat.js";
 import { resolveRouteMode } from "./route-mode.js";
-import { isCompanyCatalogQuery } from "./catalog-query-intent.js";
+import {
+  isCompanyCatalogQuery,
+  detectCatalogKind,
+} from "./catalog-query-intent.js";
 import { COMPANY_REF_HINT_ZH } from "./host.js";
 
 export { isCompanyCatalogQuery } from "./catalog-query-intent.js";
@@ -30,6 +33,7 @@ const CLASSIFY_PROMPT =
   "- catalog：本站产品/方案/案例/服务（售后质保培训等）、主展区展示与切换（有什么产品、换方案、回到产品展示、看看案例、保修多久等）。走站内目录，禁止 web。\n" +
   "- web：必须查外网最新新闻、实时数据、股价、天气、赛果、外部厂商新闻等。\n" +
   "- 不加通道：普通问答/翻译/概念解释（chat）。\n" +
+  "外部公司/平台/品牌/模型简介（如 Hugging Face/Hanging Face/OpenAI 是什么公司、做什么的、介绍一下 XX 公司）属于外部事实/一般问答 → tier2 web，绝不要 catalog（catalog 仅限本站产品/方案/案例/服务与主展区导航）。\n" +
   "额度类事实查询 → tier2 web。\n" +
   "模型/产品/API/服务的对比、区别、哪个更适合/更好用、价格/额度/最新规格等需查外部事实 → tier2 web。\n" +
   "仅明确要求写代码、代码实现、架构设计、长文多步推理、学习路线规划等 → tier3。\n" +
@@ -62,6 +66,10 @@ const FEW_SHOT = [
   ["latest OpenAI model release news", "tier2 web"],
   ["qwen3.8-flash 与 qwen3.8-omni-flash 的主要区别？哪个更适合编程？", "tier2 web"],
   ["GPT-4o 和 Claude 哪个更适合写 Python 后端？", "tier2 web"],
+  ["Hugging Face 是什么公司？", "tier2 web"],
+  ["Hanging Face 是家什么样的公司？", "tier2 web"],
+  ["我问的是 Hugging Face 是家什么样的公司？", "tier2 web"],
+  ["OpenAI 是做什么的？", "tier2 web"],
     ["写一个 Python 快速排序并解释时间复杂度", "tier3"],
   ["帮我规划一个三个月的机器学习学习路线", "tier3"],
   ["免费额度够用几轮对话？", "tier2 web"],
@@ -70,10 +78,51 @@ const FEW_SHOT = [
 ];
 
 /** 从带【近期对话】包装的分类输入中取出当前用户句 */
-function currentUserUtterance(message) {
+export function currentUserUtterance(message) {
   const s = String(message || "");
   const m = s.match(/【当前】\s*\n?([\s\S]*)$/);
   return (m ? m[1] : s).trim();
+}
+
+/** 站内目录信号词：有任一即保留 catalog 不被守卫否决（公司称呼/目录与售后导航词） */
+const CATALOG_SIGNAL_RE =
+  /你们|咱们|咱家|贵司|贵公司|本公司|本站|迪微|HZDV|hzdv|产品|单品|方案|系统集成|案例|例子|设备|目录|装配|售后|质保|保修|维修|报修|基地|安装调试|技术支持|培训|课程|阀门|仪表|模块|产线|主展区|展示区|产品展示|回到产品|换方案/i;
+
+/** 看似外部实体简介/定义提问的形态 */
+const EXTERNAL_DEFINITION_RE =
+  /什么样的公司|什么样公司|是什么公司|是什么平台|是什么网站|是做什么的|干什么的|干什么工作|是家什么|是什么样的|哪家公司|什么是|是什么|什么意思|what is|what does|which company|what kind of company|介绍一下[^。！？]{0,12}(公司|平台|品牌|模型|厂商|企业|集团)/i;
+
+/** 外部实体词（不含产品/服务等站内目录名词，避免误升 web） */
+const EXTERNAL_ENTITY_RE =
+  /公司|平台|网站|品牌|厂商|企业|集团|模型|应用|软件|工具|框架|机构|组织|大学|游戏|手机|芯片|api|sdk|company|platform|website|brand|vendor|foundation|organization|university|framework|software/i;
+
+/**
+ * 确定性 catalog 否定守卫（纯函数，不修改入参语义之外的字段，原 intent 非 catalog 时原样返回）。
+ * 仅当 intent.catalog===true、当前句无任何站内目录信号、且看似外部实体简介/定义提问时否决：
+ * - 命中外部实体词 → catalog=false、web=true、tier 空/1 抬到 2；
+ * - 仅一般定义 → catalog=false、web 保持原值、tier 空/1 抬到 2。
+ * 站内目录问句（有信号）一律保留 catalog 不拦（分类器的正向强制规则仍优先）。
+ */
+export function applyIntentCatalogGuard(intent, message) {
+  if (!intent || intent.catalog !== true) return intent;
+  const utt = currentUserUtterance(message);
+  if (!utt) return intent;
+  let signal = false;
+  try {
+    signal = !!isCompanyCatalogQuery(utt) || !!detectCatalogKind(utt);
+  } catch (e) {
+    signal = false;
+  }
+  if (!signal && CATALOG_SIGNAL_RE.test(utt)) signal = true;
+  if (signal) return intent;
+  if (!EXTERNAL_DEFINITION_RE.test(utt)) return intent;
+  const out = { ...intent, catalog: false };
+  // 驼峰品牌名（如 OpenAI、iPhone）也算外部实体信号（须大小写敏感单独匹配）
+  if (EXTERNAL_ENTITY_RE.test(utt) || /[a-z][A-Z]/.test(utt)) {
+    out.web = true;
+  }
+  if (!out.tier || out.tier === 1) out.tier = 2;
+  return out;
 }
 
 /** 笔记用：+catalog / +web / 空 */
@@ -281,11 +330,20 @@ export async function classifyIntent(env, message, opts) {
   let tier = parsed.tier;
   let catalog = parsed.catalog;
   let web = parsed.web;
-  // 规则兜底：站内目录问句强制 catalog，清掉 web
+  // 规则兜底：站内目录问句强制 catalog，清掉 web（优先级最高，不被否定守卫破坏）
   if (isCompanyCatalogQuery(currentUserUtterance(message))) {
     catalog = true;
     web = false;
     if (!tier || tier === 1) tier = 2;
+  } else if (catalog) {
+    // 确定性否定守卫：无站内信号的外部实体简介/定义问句禁止误判 catalog
+    const guarded = applyIntentCatalogGuard(
+      { tier, catalog, web },
+      currentUserUtterance(message)
+    );
+    tier = guarded.tier;
+    catalog = guarded.catalog;
+    web = guarded.web;
   }
   if (catalog) web = false;
   return {

@@ -64,7 +64,7 @@ export function buildPlanPrompt(opts) {
     'kind: "product"|"solution"|"case"|"service"|null\n' +
     'effort: "normal"|"hard"（hard 仅多步/代码/长文）\n' +
     'reason: <=40 字中文说明（仅日志用）\n' +
-    "规则：本站产品/方案/案例/服务/主展区→catalog；外部厂商/模型/产品/API/服务的对比、区别、哪个更适合/更好用、价格/额度/最新规格/新闻等需要外部事实→web；纯通用常识/翻译/问候/无需外部事实→chat；模糊偏 catalog。\n" +
+    "规则：本站产品/方案/案例/服务/主展区→catalog；外部厂商/模型/产品/API/服务的对比、区别、哪个更适合/更好用、价格/额度/最新规格/新闻等需要外部事实→web；外部公司/平台/品牌/模型简介（是什么公司/做什么的/介绍一下 XX 公司）→web，不是 catalog；纯通用常识/翻译/问候/无需外部事实→chat；模糊偏 catalog。\n" +
     "示例：『qwen3.8-flash 与 qwen3.8-omni-flash 的区别/哪个更适合编程』→ web。\n" +
     ctxBlock +
     histBlock +

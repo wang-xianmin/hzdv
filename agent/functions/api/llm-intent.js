@@ -12,7 +12,12 @@ import {
   pickKvBinding,
 } from "../lib/host.js";
 import { detectTextLang, normalizeUiLang } from "../lib/tier1.js";
-import { classifyIntent, intentChannelSuffix } from "../lib/intent.js";
+import {
+  classifyIntent,
+  intentChannelSuffix,
+  applyIntentCatalogGuard,
+  currentUserUtterance,
+} from "../lib/intent.js";
 import {
   clientCountryFromRequest,
   formatRouteModeNote,
@@ -271,6 +276,19 @@ export async function onRequest(context) {
           const parsed = parsePlan(pr.raw);
           if (parsed.ok) {
             const intent = mapPlanToIntent(parsed.plan);
+            // 确定性否定守卫：planner 误判外部公司简介为 catalog 时同步修正 intent 与 plan.need
+            const guarded = applyIntentCatalogGuard(
+              intent,
+              currentUserUtterance(message)
+            );
+            if (guarded !== intent) {
+              intent.catalog = guarded.catalog;
+              intent.web = guarded.web;
+              intent.tier = guarded.tier;
+              if (parsed.plan.need === "catalog") {
+                parsed.plan.need = guarded.web ? "web" : "chat";
+              }
+            }
             intent.latencyMs = plannerMs;
             intent.label = target.label || target.modelId;
             if (parsed.reason) {
