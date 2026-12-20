@@ -1,10 +1,16 @@
 /**
  * 聊天范围话题（超管勾选维护）：命中话题的已登录用户对话可落库并自动转存 QA。
- * 表 agent_chat_scope_topics 幂等建表；匹配只读，异常 fail-open 返回未命中不阻断聊天。
+ * 字面匹配优先（命中不调 AI）；未命中时用 Workers AI 向量做语义匹配（fail-open）。
+ * 表 agent_chat_scope_topics 幂等建表；匹配只读，异常返回未命中不阻断聊天。
  */
 import { normalizeCompanyRefs } from "./company-profile.js";
+import { pickAiBinding, embedTexts } from "./catalog-vectorize.js";
 
 export const CHAT_SCOPE_TOPICS_TABLE = "agent_chat_scope_topics";
+
+export const CHAT_SCOPE_SEMANTIC_THRESHOLD_DEFAULT = 0.68;
+export const CHAT_SCOPE_EMBED_TIMEOUT_MS = 3000;
+const EMBED_ENSURE_TIMEOUT_MS = 10000;
 
 export const CHAT_SCOPE_TOPIC_SQL = `
 CREATE TABLE IF NOT EXISTS agent_chat_scope_topics (
@@ -14,7 +20,8 @@ CREATE TABLE IF NOT EXISTS agent_chat_scope_topics (
   enabled INTEGER NOT NULL DEFAULT 1,
   created_by TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  embedding_b64 TEXT
 )`;
 
 export const CHAT_SCOPE_TOPIC_INDEX_SQL = `
@@ -27,6 +34,79 @@ export function normalizeChatScopeText(text) {
     .toLowerCase()
     .replace(/[\s\p{P}\p{S}]+/gu, "")
     .replace(/[吗呢啊吧呀哦嘛]+$/u, "");
+}
+
+/** 语义阈值：env.CHAT_SCOPE_SEMANTIC_THRESHOLD 优先，非法/缺省默认 0.68，clamp 0–1 */
+export function resolveChatScopeSemanticThreshold(env) {
+  const raw = env && env.CHAT_SCOPE_SEMANTIC_THRESHOLD;
+  if (raw == null || String(raw).trim() === "") {
+    return CHAT_SCOPE_SEMANTIC_THRESHOLD_DEFAULT;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return CHAT_SCOPE_SEMANTIC_THRESHOLD_DEFAULT;
+  return Math.min(1, Math.max(0, n));
+}
+
+/** 话题向量文本：topic + keywords 合并（截断合理长度） */
+export function buildChatScopeEmbeddingText(topic, keywords) {
+  const kwList = Array.isArray(keywords)
+    ? keywords
+    : String(keywords || "").split(/[,，、\n]/);
+  const parts = [String(topic || "").trim()];
+  for (const kw of kwList) {
+    const k = String(kw || "").trim();
+    if (k) parts.push(k);
+  }
+  return parts.filter(Boolean).join(" ").slice(0, 1000);
+}
+
+/** Float32Array → base64（与 qa-dedupe encodeEmbedding 同形） */
+export function encodeFloat32Base64(vec) {
+  const bytes = new Uint8Array(new Float32Array(vec).buffer);
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+
+/** base64 → number[]（Float32）；非法返回 null */
+export function decodeFloat32Base64(b64) {
+  if (!b64 || typeof atob !== "function") return null;
+  try {
+    const bin = atob(String(b64));
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    if (bytes.byteLength % 4 !== 0) return null;
+    return Array.from(new Float32Array(bytes.buffer));
+  } catch (e) {
+    return null;
+  }
+}
+
+export function cosineSimilarity(a, b) {
+  if (!a || !b || !a.length || a.length !== b.length) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    const x = Number(a[i]) || 0;
+    const y = Number(b[i]) || 0;
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  if (!na || !nb) return 0;
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}
+
+async function embedTextsWithTimeout(ai, texts, timeoutMs) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("embedding_timeout")), timeoutMs);
+  });
+  try {
+    return await Promise.race([embedTexts(ai, texts), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function badRequest(message) {
@@ -95,6 +175,7 @@ function mapTopicRow(r) {
     topic: r.topic || "",
     keywords: parseKeywordsJson(r.keywords_json),
     enabled: Number(r.enabled) !== 0,
+    semantic_ready: !!String(r.embedding_b64 || "").trim(),
     created_by: r.created_by || "",
     created_at: Number(r.created_at) || 0,
     updated_at: Number(r.updated_at) || 0,
@@ -105,27 +186,127 @@ export async function ensureChatScopeTopicTable(d1) {
   if (!d1) return false;
   await d1.prepare(CHAT_SCOPE_TOPIC_SQL).run();
   await d1.prepare(CHAT_SCOPE_TOPIC_INDEX_SQL).run();
+  // 旧表升级：无 embedding_b64 列时幂等 ALTER（PRAGMA 不可用则忽略，后续读写对缺列兼容）
+  try {
+    const rs = await d1.prepare("PRAGMA table_info(agent_chat_scope_topics)").all();
+    const cols = ((rs && rs.results) || []).map((r) => String((r && r.name) || ""));
+    if (cols.length && cols.indexOf("embedding_b64") === -1) {
+      await d1
+        .prepare("ALTER TABLE agent_chat_scope_topics ADD COLUMN embedding_b64 TEXT")
+        .run();
+    }
+  } catch (e) {
+    /* 忽略：CREATE 已含该列（新表）或 PRAGMA 不可用时靠读写侧兜底 */
+  }
   return true;
 }
+
+const TOPIC_SELECT_COLS =
+  "id, topic, keywords_json, enabled, created_by, created_at, updated_at, embedding_b64";
 
 async function selectTopicById(d1, id) {
   const row = await d1
     .prepare(
-      "SELECT id, topic, keywords_json, enabled, created_by, created_at, updated_at FROM agent_chat_scope_topics WHERE id = ?"
+      `SELECT ${TOPIC_SELECT_COLS} FROM agent_chat_scope_topics WHERE id = ?`
     )
     .bind(String(id || ""))
     .first();
   return mapTopicRow(row);
 }
 
+export async function getChatScopeTopicById(d1, id) {
+  await ensureChatScopeTopicTable(d1);
+  return selectTopicById(d1, id);
+}
+
 export async function listChatScopeTopics(d1) {
   await ensureChatScopeTopicTable(d1);
   const rs = await d1
     .prepare(
-      "SELECT id, topic, keywords_json, enabled, created_by, created_at, updated_at FROM agent_chat_scope_topics ORDER BY created_at ASC, id ASC"
+      `SELECT ${TOPIC_SELECT_COLS} FROM agent_chat_scope_topics ORDER BY created_at ASC, id ASC`
     )
     .all();
   return ((rs && rs.results) || []).map(mapTopicRow).filter(Boolean);
+}
+
+async function selectAllTopicRowsRaw(d1) {
+  const rs = await d1
+    .prepare(
+      `SELECT ${TOPIC_SELECT_COLS} FROM agent_chat_scope_topics ORDER BY created_at ASC, id ASC`
+    )
+    .all();
+  return ((rs && rs.results) || []).filter(Boolean);
+}
+
+/**
+ * 为缺失（或 force）embedding 的话题生成向量并 UPDATE embedding_b64（不动 updated_at 等其它列）。
+ * targets：undefined=全部话题；字符串/字符串数组=按 id；行对象数组=直接用行数据。
+ * AI 不可用/生成失败只计数不抛。返回 {updated, failed, semantic_available}。
+ */
+export async function ensureChatScopeTopicEmbeddings(env, d1, targets, opts) {
+  const done = { updated: 0, failed: 0, semantic_available: false };
+  const ai = pickAiBinding(env || {});
+  if (!ai || !d1) return done;
+  done.semantic_available = true;
+  const force = !!(opts && opts.force);
+  const timeoutMs =
+    Number(opts && opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : EMBED_ENSURE_TIMEOUT_MS;
+  let rows;
+  try {
+    await ensureChatScopeTopicTable(d1);
+    if (Array.isArray(targets) && targets.length && typeof targets[0] === "object") {
+      rows = targets.filter((r) => r && r.id);
+    } else {
+      rows = await selectAllTopicRowsRaw(d1);
+      if (typeof targets === "string" && targets) {
+        rows = rows.filter((r) => String(r.id) === targets);
+      } else if (Array.isArray(targets) && targets.length) {
+        const wanted = new Set(targets.map((t) => String(t && t.id != null ? t.id : t)));
+        rows = rows.filter((r) => wanted.has(String(r.id)));
+      }
+    }
+  } catch (e) {
+    return done;
+  }
+  const todo = rows.filter(
+    (r) => force || !String((r && r.embedding_b64) || "").trim()
+  );
+  if (!todo.length) return done;
+  const withText = [];
+  for (const row of todo) {
+    const text = buildChatScopeEmbeddingText(row.topic, parseKeywordsJson(row.keywords_json));
+    if (text) withText.push({ row, text });
+    else done.failed += 1;
+  }
+  if (!withText.length) return done;
+  let vecs;
+  try {
+    vecs = await embedTextsWithTimeout(
+      ai,
+      withText.map((x) => x.text),
+      timeoutMs
+    );
+  } catch (e) {
+    done.failed += withText.length;
+    return done;
+  }
+  for (let i = 0; i < withText.length; i++) {
+    const vec = vecs && vecs[i];
+    if (!vec || !vec.length) {
+      done.failed += 1;
+      continue;
+    }
+    try {
+      await d1
+        .prepare("UPDATE agent_chat_scope_topics SET embedding_b64 = ? WHERE id = ?")
+        .bind(encodeFloat32Base64(vec), String(withText[i].row.id))
+        .run();
+      done.updated += 1;
+    } catch (e) {
+      done.failed += 1;
+    }
+  }
+  return done;
 }
 
 function genTopicId() {
@@ -135,7 +316,7 @@ function genTopicId() {
   return "cst" + Date.now().toString(36) + Math.random().toString(16).slice(2, 12);
 }
 
-export async function saveChatScopeTopic(d1, input) {
+export async function saveChatScopeTopic(d1, input, env) {
   await ensureChatScopeTopicTable(d1);
   const o = input || {};
   const topic = validateChatScopeTopic(o.topic);
@@ -158,10 +339,14 @@ export async function saveChatScopeTopic(d1, input) {
       now
     )
     .run();
+  // best-effort 生成向量（env 传入时）：失败不影响已保存的话题行
+  if (env) {
+    await ensureChatScopeTopicEmbeddings(env, d1, [id]).catch(() => null);
+  }
   return selectTopicById(d1, id);
 }
 
-export async function updateChatScopeTopic(d1, id, patch) {
+export async function updateChatScopeTopic(d1, id, patch, env) {
   await ensureChatScopeTopicTable(d1);
   const existing = await selectTopicById(d1, id);
   if (!existing) return null;
@@ -174,12 +359,33 @@ export async function updateChatScopeTopic(d1, id, patch) {
       : existing.keywords;
   const enabled =
     p.enabled !== undefined ? parseEnabled(p.enabled, existing.enabled ? 1 : 0) : existing.enabled ? 1 : 0;
-  await d1
-    .prepare(
-      "UPDATE agent_chat_scope_topics SET topic = ?, keywords_json = ?, enabled = ?, updated_at = ? WHERE id = ?"
-    )
-    .bind(topic, JSON.stringify(keywords), enabled, Date.now(), String(id || ""))
-    .run();
+  // topic/keywords 内容变更时同步清空旧向量：若随后重算因 AI 失败未写入，
+  // 保持空向量（semantic_ready=false），由下次 GET/匹配按缺失补算，绝不按旧话题命中。
+  // 仅 enabled 变更不清向量。
+  const contentChanged =
+    topic !== existing.topic ||
+    JSON.stringify(keywords) !== JSON.stringify(existing.keywords || []);
+  if (contentChanged) {
+    await d1
+      .prepare(
+        "UPDATE agent_chat_scope_topics SET topic = ?, keywords_json = ?, enabled = ?, embedding_b64 = NULL, updated_at = ? WHERE id = ?"
+      )
+      .bind(topic, JSON.stringify(keywords), enabled, Date.now(), String(id || ""))
+      .run();
+  } else {
+    await d1
+      .prepare(
+        "UPDATE agent_chat_scope_topics SET topic = ?, keywords_json = ?, enabled = ?, updated_at = ? WHERE id = ?"
+      )
+      .bind(topic, JSON.stringify(keywords), enabled, Date.now(), String(id || ""))
+      .run();
+  }
+  // topic/keywords 变更后强制重算向量（best-effort，失败不影响已保存行，向量保持空待后续补算）
+  if (env && (p.topic !== undefined || p.keywords !== undefined)) {
+    await ensureChatScopeTopicEmbeddings(env, d1, [String(id || "")], {
+      force: true,
+    }).catch(() => null);
+  }
   return selectTopicById(d1, id);
 }
 
@@ -204,51 +410,111 @@ export async function deleteChatScopeTopic(d1, id) {
   return Number((rs && rs.meta && rs.meta.changes) || 0) > 0;
 }
 
+const ENABLED_TOPIC_SELECT_WITH_EMB =
+  "SELECT id, topic, keywords_json, enabled, embedding_b64 FROM agent_chat_scope_topics WHERE enabled = 1 ORDER BY created_at ASC, id ASC";
+const ENABLED_TOPIC_SELECT_LEGACY =
+  "SELECT id, topic, keywords_json, enabled FROM agent_chat_scope_topics WHERE enabled = 1 ORDER BY created_at ASC, id ASC";
+
+async function selectEnabledTopicRows(d1) {
+  try {
+    const rs = await d1.prepare(ENABLED_TOPIC_SELECT_WITH_EMB).all();
+    return (rs && rs.results) || [];
+  } catch (e) {
+    // 旧表尚无 embedding_b64 列（migration 未跑/ensure 未触发）：回退无向量列查询，仅字面匹配
+    const rs = await d1.prepare(ENABLED_TOPIC_SELECT_LEGACY).all();
+    return (rs && rs.results) || [];
+  }
+}
+
 /**
- * 聊天范围匹配（只读）：仅 enabled=1 话题；topic 相等或（长度>=2 时）被包含，
- * 或任一长度>=2 的归一化关键词被消息包含。返回确定性首个匹配。
- * D1 不可用/表不存在/查询异常一律返回 {matched:false,error?}，不阻断聊天。
+ * 聊天范围混合匹配（字面优先，语义兜底）：
+ * 1) 字面：enabled 话题的归一化 topic 相等或长度>=2 被包含、任一长度>=2 关键词被包含。
+ *    字面命中直接返回且不调用 AI。
+ * 2) 语义：字面未命中时对 enabled 话题向量求 cosine，最高分 >= 阈值返回 via:'semantic'。
+ *    缺失向量 best-effort 即时补算一次；AI/超时/D1 异常 fail-open 返回未命中。
+ * disabled 话题绝不命中；空消息不匹配；不新增 KV 写。
  */
-export async function getChatScopeMatch(d1, message) {
+export async function getChatScopeMatch(env, d1, message) {
   const msgNorm = normalizeChatScopeText(message);
   if (!msgNorm) return { matched: false };
   if (!d1) return { matched: false, error: "no_binding" };
+  let rows;
   try {
-    const rs = await d1
-      .prepare(
-        "SELECT id, topic, keywords_json, enabled FROM agent_chat_scope_topics WHERE enabled = 1 ORDER BY created_at ASC, id ASC"
-      )
-      .all();
-    for (const row of (rs && rs.results) || []) {
-      if (!row || Number(row.enabled) === 0) continue;
-      const topicNorm = normalizeChatScopeText(row.topic);
-      if (
-        topicNorm &&
-        (topicNorm === msgNorm ||
-          (topicNorm.length >= 2 && msgNorm.includes(topicNorm)))
-      ) {
+    rows = await selectEnabledTopicRows(d1);
+  } catch (e) {
+    return { matched: false, error: String((e && e.message) || e) };
+  }
+  for (const row of rows) {
+    if (!row || Number(row.enabled) === 0) continue;
+    const topicNorm = normalizeChatScopeText(row.topic);
+    if (
+      topicNorm &&
+      (topicNorm === msgNorm ||
+        (topicNorm.length >= 2 && msgNorm.includes(topicNorm)))
+    ) {
+      return {
+        matched: true,
+        topic_id: String(row.id || ""),
+        topic: String(row.topic || ""),
+        via: "topic",
+      };
+    }
+    for (const kw of parseKeywordsJson(row.keywords_json)) {
+      const kwNorm = normalizeChatScopeText(kw);
+      if (kwNorm.length >= 2 && msgNorm.includes(kwNorm)) {
         return {
           matched: true,
           topic_id: String(row.id || ""),
           topic: String(row.topic || ""),
-          via: "topic",
+          via: "keyword",
+          keyword: String(kw),
         };
       }
-      for (const kw of parseKeywordsJson(row.keywords_json)) {
-        const kwNorm = normalizeChatScopeText(kw);
-        if (kwNorm.length >= 2 && msgNorm.includes(kwNorm)) {
-          return {
-            matched: true,
-            topic_id: String(row.id || ""),
-            topic: String(row.topic || ""),
-            via: "keyword",
-            keyword: String(kw),
-          };
-        }
-      }
     }
-    return { matched: false };
-  } catch (e) {
-    return { matched: false, error: String((e && e.message) || e) };
   }
+
+  // —— 语义兜底 ——
+  const ai = pickAiBinding(env || {});
+  if (!ai || !rows.length) return { matched: false };
+  const threshold = resolveChatScopeSemanticThreshold(env || {});
+  let working = rows;
+  const missing = rows.filter(
+    (r) => r && !String(r.embedding_b64 || "").trim()
+  );
+  if (missing.length) {
+    try {
+      await ensureChatScopeTopicEmbeddings(env, d1, missing);
+      const refreshed = await selectEnabledTopicRows(d1).catch(() => null);
+      if (refreshed && refreshed.length) working = refreshed;
+    } catch (e) {
+      /* 补算失败用原行继续（缺向量话题自然跳过） */
+    }
+  }
+  let msgVec;
+  try {
+    const text = String(message || "").trim().slice(0, 2000);
+    const vecs = await embedTextsWithTimeout(ai, [text], CHAT_SCOPE_EMBED_TIMEOUT_MS);
+    msgVec = vecs && vecs[0];
+  } catch (e) {
+    return { matched: false, semantic_error: String((e && e.message) || e) };
+  }
+  if (!msgVec || !msgVec.length) return { matched: false };
+  let best = null;
+  for (const row of working) {
+    if (!row || Number(row.enabled) === 0) continue;
+    const vec = decodeFloat32Base64(row.embedding_b64);
+    if (!vec) continue;
+    const score = cosineSimilarity(msgVec, vec);
+    if (!best || score > best.score) best = { row, score };
+  }
+  if (best && best.score >= threshold) {
+    return {
+      matched: true,
+      topic_id: String(best.row.id || ""),
+      topic: String(best.row.topic || ""),
+      via: "semantic",
+      score: Number(best.score.toFixed(4)),
+    };
+  }
+  return { matched: false };
 }

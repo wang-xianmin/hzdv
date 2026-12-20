@@ -11,6 +11,7 @@ import { pickD1Binding } from "../lib/cloudflare-bindings.js";
 import { assertSuperuserAccess, opsAuthErrorResponse } from "../lib/ops-auth.js";
 import {
   ensureChatScopeTopicTable,
+  ensureChatScopeTopicEmbeddings,
   listChatScopeTopics,
   saveChatScopeTopic,
   updateChatScopeTopic,
@@ -74,6 +75,8 @@ export async function onRequest(context) {
     if (request.method === "GET") {
       const phone = new URL(request.url).searchParams.get("phone") || "";
       await assertSuperuserAccess(env, phone);
+      // best-effort 补算缺失向量（旧行打开弹窗即生成），失败不影响列表返回
+      await ensureChatScopeTopicEmbeddings(env, d1).catch(() => null);
       const topics = await listChatScopeTopics(d1);
       return jsonResponse({ success: true, topics });
     }
@@ -89,12 +92,16 @@ export async function onRequest(context) {
       const topic = validateChatScopeTopic(body.topic);
       const keywords = normalizeChatScopeKeywords(body.keywords);
       const enabled = parseEnabledField(body, 1);
-      const created = await saveChatScopeTopic(d1, {
-        topic,
-        keywords,
-        enabled,
-        created_by: user.phone,
-      });
+      const created = await saveChatScopeTopic(
+        d1,
+        {
+          topic,
+          keywords,
+          enabled,
+          created_by: user.phone,
+        },
+        env
+      );
       return jsonResponse({ success: true, topic: created });
     }
 
@@ -104,7 +111,7 @@ export async function onRequest(context) {
       if (body.topic !== undefined) patch.topic = validateChatScopeTopic(body.topic);
       if (body.keywords !== undefined) patch.keywords = normalizeChatScopeKeywords(body.keywords);
       if (body.enabled !== undefined) patch.enabled = parseEnabledField(body, 1);
-      const updated = await updateChatScopeTopic(d1, id, patch);
+      const updated = await updateChatScopeTopic(d1, id, patch, env);
       if (!updated) return jsonResponse({ success: false, error: "topic not found" }, 404);
       return jsonResponse({ success: true, topic: updated });
     }

@@ -294,6 +294,7 @@ export function applyChatScopeGate(gateResult, scopeMatch) {
     gateSnap.scope_topic = String(scopeMatch.topic || "");
     gateSnap.scope_match_via = String(scopeMatch.via || "topic");
     if (scopeMatch.keyword) gateSnap.scope_keyword = String(scopeMatch.keyword);
+    if (scopeMatch.score != null) gateSnap.scope_score = Number(scopeMatch.score);
     return { enabled: true, reason: "", gate: gateSnap };
   }
   return { enabled: !!gr.enabled, reason: String(gr.reason || ""), gate: gateSnap };
@@ -369,6 +370,7 @@ export async function resolveChatPersistPlan(env, request, body, opts) {
   let scopeMatch = { matched: false };
   try {
     scopeMatch = await getChatScopeMatch(
+      env,
       d1,
       String((body && (body.message || body.prompt)) || "")
     );
