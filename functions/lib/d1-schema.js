@@ -8,6 +8,7 @@ import { ensureCatalogTables } from "./catalog-d1.js";
 import { ensureCatalogSynonymTable } from "./catalog-synonyms.js";
 import { ensureAgentQaTables } from "./agent-qa-d1.js";
 import { ensureAgentChatTables } from "./agent-chat-store.js";
+import { ensureChatScopeTopicTable } from "./chat-scope-topics.js";
 
 export { pickD1ForDebugRegistry as pickD1Binding };
 
@@ -82,6 +83,7 @@ export const D1_TABLE_NAMES = [
   "agent_message",
   "agent_admin_audit",
   "agent_background_budget",
+  "agent_chat_scope_topics",
 ];
 
 export async function ensureAllD1Tables(d1) {
@@ -96,6 +98,7 @@ export async function ensureAllD1Tables(d1) {
   await d1.prepare(AVATARS_INDEX_SQL).run();
   await d1.prepare(DELETE_AUDIT_SQL).run();
   await ensureBackgroundBudgetTable(d1);
+  await ensureChatScopeTopicTable(d1);
 }
 
 export async function listExistingD1Tables(d1) {

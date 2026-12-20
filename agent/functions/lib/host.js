@@ -66,3 +66,8 @@ export {
   scheduleChatAutoQaTransfer,
   runChatAutoQaTransfer,
 } from "../../../functions/lib/chat-auto-qa.js";
+
+export {
+  getChatScopeMatch,
+  normalizeChatScopeText,
+} from "../../../functions/lib/chat-scope-topics.js";

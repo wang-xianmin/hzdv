@@ -410,6 +410,35 @@ function pagedFakeD1({ qaTotal, goldTotal, alwaysFull }) {
   assert.equal(overflow.calls.process.length, 0);
 }
 
+// topicScope：gate.scope==='topic' 时绕过企业判定，非企业测试问题也可转存
+{
+  const topicDeps = makeDeps({
+    getConversation: async () => convGate({ gate: { enabled: true, scope: "topic" } }),
+    getMessage: async (d1, id) =>
+      id === UM
+        ? userMsg({ content_text: "qwen3.8-flash 与 omni 区别哪个好" })
+        : asstMsg(),
+  });
+  const res = await runOnce(topicDeps.deps);
+  assert.equal(res.ok, true);
+  assert.equal(res.topic_scope, true);
+  assert.equal(topicDeps.calls.insert.length, 1);
+  assert.equal(topicDeps.calls.insert[0].answer_mode, "prose");
+  assert.equal(topicDeps.calls.process.length, 1);
+  assert.deepEqual(topicDeps.calls.processOpts[0], { skipGoldUpdate: true });
+
+  // 同一非企业问题在非 topic scope 仍被跳过
+  const plainDeps = makeDeps({
+    getMessage: async (d1, id) =>
+      id === UM
+        ? userMsg({ content_text: "qwen3.8-flash 与 omni 区别哪个好" })
+        : asstMsg(),
+  });
+  const res2 = await runOnce(plainDeps.deps);
+  assert.equal(res2.reason, "not_enterprise");
+  assert.equal(plainDeps.calls.insert.length, 0);
+}
+
 // ---------- 静态断言 ----------
 const autoSrc = fs.readFileSync(path.join(root, "functions/lib/chat-auto-qa.js"), "utf8");
 assert.ok(!/INSERT INTO agent_qa_gold/.test(autoSrc), "不写 gold");
@@ -479,5 +508,7 @@ assert.ok(autoSrc.includes("dedupe_scan_overflow"));
 assert.ok(autoSrc.includes("ORDER BY id LIMIT ?"));
 assert.ok(autoSrc.includes("has_attachments"));
 assert.ok(autoSrc.includes("skipGoldUpdate: true"));
+assert.ok(autoSrc.includes("topicScope"));
+assert.ok(autoSrc.includes('scope === "topic"'));
 
 console.log("test_chat_qa_autotransfer.mjs ok");

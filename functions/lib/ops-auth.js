@@ -87,6 +87,12 @@ export async function assertOpsAccess(env, phone) {
   return denyIfNeeded(user, OPS_FULL_MASK);
 }
 
+/** 严格超管：仅 MASK_SUPER（0x01），技术调试员（MASK_DBG）不通过 */
+export async function assertSuperuserAccess(env, phone) {
+  const user = await loadOpsUser(env, phone);
+  return denyIfNeeded(user, MASK_SUPER);
+}
+
 /** 超管 | 技术调试员 | 内容审核岗（网站背景） */
 export async function assertHeroOpsAccess(env, phone) {
   const user = await loadOpsUser(env, phone);

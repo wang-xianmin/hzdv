@@ -181,15 +181,20 @@ export async function runChatAutoQaTransfer(env, opts) {
       return skipped("has_attachments");
     }
 
-    let synonymMap = null;
-    try {
-      const getMap = deps.getCatalogSynonymMap || getCatalogSynonymMap;
-      synonymMap = await getMap(d1);
-    } catch (e) {
-      synonymMap = null;
-    }
-    if (!isEnterpriseAutoQaQuestion(question, synonymMap)) {
-      return skipped("not_enterprise");
+    // 聊天范围话题命中（gate.scope==='topic'）：勾选内容即测试范围，绕过企业问题判定；
+    // 其余既有查重/附件跳过/幂等/pending/processNewQa(skipGoldUpdate) 逻辑不变。
+    const topicScope = !!(conv.gate && conv.gate.scope === "topic");
+    if (!topicScope) {
+      let synonymMap = null;
+      try {
+        const getMap = deps.getCatalogSynonymMap || getCatalogSynonymMap;
+        synonymMap = await getMap(d1);
+      } catch (e) {
+        synonymMap = null;
+      }
+      if (!isEnterpriseAutoQaQuestion(question, synonymMap)) {
+        return skipped("not_enterprise");
+      }
     }
 
     const qaId = buildAutoQaId(assistantMessageId);
@@ -264,6 +269,7 @@ export async function runChatAutoQaTransfer(env, opts) {
       ok: true,
       skipped: false,
       qa_id: qaId,
+      ...(topicScope ? { topic_scope: true } : {}),
       process: processResult,
       ...(processError ? { process_error: processError } : {}),
     };

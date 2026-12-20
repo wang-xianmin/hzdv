@@ -29,6 +29,7 @@ import {
   stageStashPrefix,
   countAttachmentStash,
   buildAttachmentMeta,
+  getChatScopeMatch,
   ATTACH_MAX_PER_MESSAGE,
   ATTACH_SCOPE_CHAT,
   ATTACH_SCOPE_QA,
@@ -275,6 +276,30 @@ export async function loadAttachmentVision(env, metas, opts) {
 }
 
 /**
+ * 聊天范围话题门（纯逻辑）：在既有录制门禁结果上叠加话题命中。
+ * 1) 已有 gate 或话题命中且总开关未关 → enabled，快照带 scope:'topic' 等字段；
+ * 2) recording_disabled（总开关关）绝不被话题覆盖；
+ * 3) 未命中且非 gate → 保持原 disabled/reason。不修改入参。
+ */
+export function applyChatScopeGate(gateResult, scopeMatch) {
+  const gr = gateResult || {};
+  const gateSnap = { ...(gr.gate || {}) };
+  if (gr.reason === "recording_disabled") {
+    return { enabled: false, reason: "recording_disabled", gate: gateSnap };
+  }
+  if (scopeMatch && scopeMatch.matched) {
+    gateSnap.enabled = true;
+    gateSnap.scope = "topic";
+    gateSnap.scope_topic_id = String(scopeMatch.topic_id || "");
+    gateSnap.scope_topic = String(scopeMatch.topic || "");
+    gateSnap.scope_match_via = String(scopeMatch.via || "topic");
+    if (scopeMatch.keyword) gateSnap.scope_keyword = String(scopeMatch.keyword);
+    return { enabled: true, reason: "", gate: gateSnap };
+  }
+  return { enabled: !!gr.enabled, reason: String(gr.reason || ""), gate: gateSnap };
+}
+
+/**
  * 生成本轮的持久化计划。
  * @returns {Promise<{enabled:boolean, reason:string, code:string, status:number, phone:string,
  *   conversation_id:string, message_id:string, session_id:string, gate:object, attachments:object[],
@@ -339,6 +364,24 @@ export async function resolveChatPersistPlan(env, request, body, opts) {
   } catch (e) {
     gate = { enabled: false, gate: {}, reason: PERSIST_REASON_NOT_GATE };
   }
+  // 聊天范围话题：已登录用户命中已勾选话题时允许落库（总开关关不可覆盖，见 applyChatScopeGate）；
+  // 匹配查询异常 fail-open 为未命中，不阻断对话与原有门禁语义。
+  let scopeMatch = { matched: false };
+  try {
+    scopeMatch = await getChatScopeMatch(
+      d1,
+      String((body && (body.message || body.prompt)) || "")
+    );
+  } catch (e) {
+    scopeMatch = { matched: false };
+  }
+  const appliedGate = applyChatScopeGate(gate, scopeMatch);
+  gate = {
+    ...gate,
+    enabled: appliedGate.enabled,
+    reason: appliedGate.reason,
+    gate: appliedGate.gate,
+  };
   plan.gate = gate.gate || {};
   plan.ephemeral = !gate.enabled;
   if (!gate.enabled) {
