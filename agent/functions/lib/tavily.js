@@ -25,26 +25,168 @@ function clampInt(v, min, max, fallback) {
 export function heuristicNeedsWeb(message) {
   const s = String(message || "");
   if (s.length < 2) return false;
-  // 明显不需要
+  // 明显不需要：问候
   if (/^(你好|您好|嗨|hi|hello|hey)[\s!！.。]*$/i.test(s.trim())) return false;
-  // 本站目录问句：用目录/向量，不靠外网（同义词见 catalog-query-intent）
+  // 普通翻译优先返回 false（即使含天气/价格等词，也不触发联网）
+  if (/(翻译|帮我译|译成|译为|请译|translate)/i.test(s)) return false;
+  // 强外部标记：出现时不按目录/售后词一律拦回，避免吞掉真正的外部问题。
+  // 全函数只定义一次，目录门、价格门、裸售后门、如何用门统一复用。
+  const externalStrong =
+    /\bapi\b|\bsdk\b|\bmodel\b|模型|第三方|外部|官方文档|接口|文档|\bdocs?\b|pricing|quota|credits?|rate\s*limits?|\blimits?\b/i.test(
+      s
+    );
+  // 外部实体上下文：宽泛词（区别/对比/参数/版本等）须与之共现才判联网，避免裸词误触。
+  // 型号识别含字母+数字（iPhone 16 / RTX 5090 / qwen3.8-flash / gpt-4o 等）
+  const externalEntity =
+    /\bapi\b|\bsdk\b|第三方|外部|官方|模型|\bmodel\b|openai|qwen|deepseek|chatgpt|\bgpt\b|claude|gemini|llama|omni|iphone|\brtx\b|厂商|服务商|供应商|\b[a-z][a-z0-9]*\s*\d+(\.\d+)?([-_][a-z0-9]+)?\b/i.test(
+      s
+    );
+  // 显式外部实体（仅厂商/模型品牌或字母+数字型号）：供概念门豁免。
+  // 刻意不含裸 API/接口/文档/模型，确保「请解释一下什么是API接口」仍为 false。
+  const explicitEntity =
+    /openai|qwen|deepseek|chatgpt|\bgpt\b|claude|gemini|llama|omni|iphone|\brtx\b|anthropic|nvidia|samsung|\b[a-z][a-z0-9]*\s*\d+(\.\d+)?([-_][a-z0-9]+)?\b/i.test(
+      s
+    );
+  // 显式事实词（供概念门豁免）：最新/定价/价格/版本/发布/限流/额度/配额/上下文长度/pricing/quota/credits 等
+  const explicitFact =
+    /最新|定价|价格|版本|发布|限流|额度|配额|上下文长度|pricing|quota|credits|多少|免费额度/i.test(
+      s
+    );
+  // 普通概念解释优先 false：解释/什么是…（无显式外部实体/事实词时），即使含 API/参数/区别等词。
+  // 有显式实体（如 OpenAI/Qwen、iPhone 16）或显式事实词时不拦，交后续分支判联网。
   if (
-    /(你们|咱们|咱家|贵司|本公司|本站|迪微|HZDV|hzdv|贵公司)/i.test(s) &&
-    /(产品|单品|方案|系统集成|案例|例子|设备|目录|装配)/.test(s)
+    /(什么是|什么叫|是什么意思|含义是什么|定义是什么)/.test(s) ||
+    /(解释一下|请解释|解释|讲解一下|讲一下|介绍一下).{0,40}(区别|是什么|含义|意思|定义)/.test(
+      s
+    )
+  ) {
+    if (!explicitEntity && !explicitFact) {
+      return false;
+    }
+  }
+  // 通用如何做类（如何升级Windows版本）无强外部标记时优先 false；SDK/API 的怎么用除外
+  if (
+    /(如何|怎么|怎样|咋).{0,24}(升级|更新|安装|配置|使用|用)/.test(s) &&
+    !externalStrong
   ) {
     return false;
   }
+  // 本站目录/公司问句优先返回 false：用目录/向量，不靠外网（同义词见 catalog-query-intent）。
+  // 强外部标记（如你们产品的API文档）须穿透此门，不得被目录词拦回。
+  const companyRef =
+    /(你们|咱们|咱家|贵司|贵公司|本公司|本站|迪微|HZDV|hzdv)/i.test(s);
+  const catalogWord =
+    /(产品|单品|方案|系统集成|案例|例子|设备|目录|装配|培训|课程|服务|阀门|仪表|模块|产线)/.test(
+      s
+    );
+  const serviceWord =
+    /(售后|质保|保修|维修|报修|基地|安装调试|技术支持|培训|换方案|展示区|产品展示|回到产品)/.test(
+      s
+    );
+  if (companyRef && (catalogWord || serviceWord) && !externalStrong) {
+    return false;
+  }
+  // 本公司价格类：复用同一 externalStrong，无强外部标记时走站内信息，不误触发 web
   if (
-    /(有什么|有哪些|介绍一下|推荐|有没有).{0,12}(产品|单品|方案|系统集成|案例|例子|目录)/.test(
+    companyRef &&
+    /(价格|报价|多少钱)/.test(s) &&
+    !externalStrong
+  ) {
+    return false;
+  }
+  // 目录问句早退须先让强外部标记穿透（你们产品有哪些API文档 等不得拦回）
+  const catalogQuestion =
+    /(有什么|有哪些|介绍一下|推荐|有没有).{0,12}(产品|单品|方案|系统集成|案例|例子|目录|设备|售后|保修|维修|培训|课程|产线|模块|阀门|仪表|服务)/.test(
       s
     ) ||
-    /(产品|单品|方案|案例|例子).{0,8}(有什么|有哪些|目录)/.test(s)
+    /(产品|单品|方案|案例|例子|设备|产线|模块|阀门|仪表).{0,8}(有什么|有哪些|目录)/.test(
+      s
+    ) ||
+    /(换方案|回到产品|产品展示)/.test(s);
+  if (catalogQuestion && !externalStrong) {
+    return false;
+  }
+  // 裸售后/维修/培训问句（保修多久、怎么报修等）：无强外部标记时优先 false
+  if (
+    /(售后|质保|保修|维修|报修|安装调试|技术支持|培训)/.test(s) &&
+    !externalStrong
   ) {
     return false;
   }
-  return /最新|今天|昨日|本周|本月|实时|新闻|股价|行情|天气|搜一下|搜索|网上|查一下|官网|发布了吗|几号比赛|谁赢了|汇率|当前|现在多少|202[4-9]年|latest|today|tonight|this week|breaking|news|stock price|weather|search the web|look up|who won|current |as of /i.test(
-    s
-  );
+  // 时效/新闻等原有信号
+  if (
+    /最新|今天|昨日|本周|本月|实时|新闻|股价|行情|天气|搜一下|搜索|网上|查一下|官网|发布了吗|几号比赛|谁赢了|汇率|当前|现在多少|202[4-9]年|latest|today|tonight|this week|breaking|news|stock price|weather|search the web|look up|who won|current |as of /i.test(
+      s
+    )
+  ) {
+    return true;
+  }
+  // 额度/配额/限流/计费/定价/订阅（强事实类，仍可无条件判联网）
+  if (
+    /额度|配额|免费额度|限流|限额|用量|计费|定价|价格|套餐|订阅|付费|收费|多少钱|\bpricing\b|\bprice\b|\bquota\b|\bcredits?\b|\brate\s*limits?\b|\blimits?\b|\bbilling\b|\bsubscription\b|\bcost\b/i.test(
+      s
+    )
+  ) {
+    return true;
+  }
+  // API/SDK/接口/文档：须与外部上下文（接口/文档/第三方/免费/支持/接入/怎么用等）共现
+  const apiLike = /\bapi\b|\bsdk\b/i.test(s);
+  const docLike = /接口|文档|\bdocs?\b/i.test(s);
+  const apiCtx =
+    /接口|文档|\bdocs?\b|第三方|外部|官方|免费|价格|定价|额度|配额|限流|pricing|quota|credits|支持|接入|怎么用|如何使用|最新|版本|模型|\bmodel\b|控制台|console|开发者|developer|有哪些|有什么|列表|清单/i.test(
+      s
+    );
+  // 文档分支复用上下文：接口文档/API文档组合直接判，或文档与外部上下文/实体共现
+  const docCombo = /接口文档|文档接口/i.test(s) || (apiLike && /文档/.test(s));
+  const docCtx =
+    /第三方|外部|官方|最新|版本|模型|\bmodel\b|支持|接入|怎么用|如何使用|控制台|console|开发者|developer|免费|价格|额度|配额|限流/i.test(
+      s
+    );
+  if (
+    (apiLike && apiCtx) ||
+    (docLike && (docCombo || docCtx || externalEntity || /官方|控制台|console/.test(s)))
+  ) {
+    return true;
+  }
+  // 外部服务/厂商/控制台（无 API/SDK 字样时）
+  if (/外部服务|第三方服务|服务商|厂商|供应商|官方文档|控制台|\bconsole\b/i.test(s)) {
+    return true;
+  }
+  // 模型/版本/发布/升级：须与外部实体或时效事实共现，裸词不再无条件 true
+  const hasModel = /模型|\bmodel\b/i.test(s);
+  if (
+    hasModel &&
+    /版本|发布|升级|价格|上下文|参数|规格|性能|区别|对比|适合|benchmark|最新|多少|pricing|quota|限流/i.test(
+      s
+    )
+  ) {
+    return true;
+  }
+  if (
+    /版本|\bversion\b|发布|升级|\brelease\b/i.test(s) &&
+    (externalEntity || /最新|什么时候|多少钱|多少|发布了吗/.test(s))
+  ) {
+    return true;
+  }
+  // 对比/区别/选型：须与外部实体或选型语境（哪个更适合编程/better）共现
+  if (
+    /对比|区别|哪个好|哪个更|哪个适合|更适合|更合适|选型|vs\.?|versus|\bcompare\b|\bcomparison\b|\bdifference\b|\bwhich\b/i.test(
+      s
+    ) &&
+    (externalEntity || /编程|开发|better|推荐/.test(s))
+  ) {
+    return true;
+  }
+  // 参数/规格/上下文长度/性能/benchmark/开源/license：须与外部实体或事实量词共现
+  if (
+    /参数|规格|上下文长度|性能|benchmark|基准测试|\bcontext\s*(window|length)\b|开源|open\s*source|license|许可证/i.test(
+      s
+    ) &&
+    (externalEntity || /多少|最新|价格|上下文长度/.test(s))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
