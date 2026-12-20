@@ -655,7 +655,7 @@ assert.ok(topicsSrc.includes("resolveChatScopeSemanticThreshold"));
 assert.ok(topicsSrc.includes("ensureChatScopeTopicEmbeddings"));
 assert.ok(topicsSrc.includes("embedding_b64 = NULL"));
 assert.ok(persistSrc.includes("scope_score"));
-assert.ok(persistSrc.includes("getChatScopeMatch(\n      env,"));
+assert.ok(persistSrc.includes("getChatScopeMatch(env, d1,"));
 
 const modalSrc = fs.readFileSync(
   path.join(root, "lib/user/chat-scope-admin-modal.js"),

@@ -275,6 +275,11 @@ export async function loadAttachmentVision(env, metas, opts) {
   return out;
 }
 
+/** recording_disabled（总开关关）时跳过话题匹配：不调用语义/模型、零额外延迟，仍保留防覆盖语义 */
+export function shouldQueryChatScopeMatch(gate) {
+  return !(gate && gate.reason === "recording_disabled");
+}
+
 /**
  * 聊天范围话题门（纯逻辑）：在既有录制门禁结果上叠加话题命中。
  * 1) 已有 gate 或话题命中且总开关未关 → enabled，快照带 scope:'topic' 等字段；
@@ -295,6 +300,15 @@ export function applyChatScopeGate(gateResult, scopeMatch) {
     gateSnap.scope_match_via = String(scopeMatch.via || "topic");
     if (scopeMatch.keyword) gateSnap.scope_keyword = String(scopeMatch.keyword);
     if (scopeMatch.score != null) gateSnap.scope_score = Number(scopeMatch.score);
+    if (scopeMatch.via === "model") {
+      if (scopeMatch.model) gateSnap.scope_judge_model = String(scopeMatch.model);
+      if (scopeMatch.reason) {
+        gateSnap.scope_judge_reason = String(scopeMatch.reason)
+          .replace(/[\u0000-\u001f\u007f]/g, " ")
+          .trim()
+          .slice(0, 80);
+      }
+    }
     return { enabled: true, reason: "", gate: gateSnap };
   }
   return { enabled: !!gr.enabled, reason: String(gr.reason || ""), gate: gateSnap };
@@ -368,14 +382,14 @@ export async function resolveChatPersistPlan(env, request, body, opts) {
   // 聊天范围话题：已登录用户命中已勾选话题时允许落库（总开关关不可覆盖，见 applyChatScopeGate）；
   // 匹配查询异常 fail-open 为未命中，不阻断对话与原有门禁语义。
   let scopeMatch = { matched: false };
-  try {
-    scopeMatch = await getChatScopeMatch(
-      env,
-      d1,
-      String((body && (body.message || body.prompt)) || "")
-    );
-  } catch (e) {
-    scopeMatch = { matched: false };
+  if (shouldQueryChatScopeMatch(gate)) {
+    try {
+      scopeMatch = await getChatScopeMatch(env, d1, String((body && (body.message || body.prompt)) || ""), {
+        history: body ? body.history || body.messages || body.chatHistory : undefined,
+      });
+    } catch (e) {
+      scopeMatch = { matched: false };
+    }
   }
   const appliedGate = applyChatScopeGate(gate, scopeMatch);
   gate = {
