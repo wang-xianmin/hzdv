@@ -238,6 +238,22 @@ function plannerSystemPrompt(uiLang) {
   );
 }
 
+export function prioritizeWebPlannerTargets(queue, env) {
+  const paid = (Array.isArray(queue) ? queue : []).filter(
+    (m) => m && !FREE_IDS.has(String(m.modelId || "").trim())
+  );
+  const idx = paid.findIndex(
+    (m) =>
+      String(m.modelId || "").trim() === "deepseek-flash" &&
+      !!resolveApiKey(env, m.apiKeyEnv)
+  );
+  if (idx <= 0) return paid;
+  const out = paid.slice();
+  const [preferred] = out.splice(idx, 1);
+  out.unshift(preferred);
+  return out;
+}
+
 export async function pickWebPlannerTargets(env, kv) {
   try {
     const { models } = await loadLlmModels(kv, env, { readOnly: true });
@@ -258,9 +274,7 @@ export async function pickWebPlannerTargets(env, kv) {
       emergencyFallback: false,
       preferVision: false,
     });
-    return (picked.queue || []).filter(
-      (m) => !FREE_IDS.has(String(m.modelId || "").trim())
-    );
+    return prioritizeWebPlannerTargets(picked.queue || [], env);
   } catch (e) {
     return [];
   }

@@ -10,8 +10,12 @@ import {
   parsePlannerJson,
   isRetryablePlannerError,
   runWebResearchPlanner,
+  pickWebPlannerTargets,
+  prioritizeWebPlannerTargets,
 } from "../../agent/functions/lib/web-research-plan.js";
 import { WEBSEARCH_TOTAL_MS } from "../../agent/functions/api/llm-websearch.js";
+import { POLICY_MODEL_IDS } from "../../agent/functions/lib/model-policy.js";
+import { LLM_MODELS_KV_KEY } from "../../agent/functions/lib/llm-models-store.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -458,6 +462,129 @@ assert.equal(ccCalls, 1);
 
 
 
+
+// --- web planner target priority: deepseek-flash first, preserve paid order, drop free ---
+{
+  const realDateNow = Date.now;
+  const offHoursNow = new Date("2026-12-20T12:00:00Z").getTime(); // Sunday 20:00 Asia/Shanghai
+  const mkWebModel = (modelId, extra = {}) => ({
+    id: modelId,
+    label: modelId,
+    modelId,
+    baseUrl: "https://example.invalid/v1",
+    apiKeyEnv: "OPENAI_API_KEY",
+    tier: 2,
+    order: 9,
+    enabled: true,
+    ...extra,
+  });
+  const mkKv = (models, runtime = {}) => {
+    const payload = JSON.stringify({ models, updatedAt: offHoursNow, t1m: true });
+    return {
+      async get(key, type) {
+        if (key === LLM_MODELS_KV_KEY) return payload;
+        const prefix = "hzdv:model_runtime_v1:";
+        if (key.startsWith(prefix)) {
+          const id = key.slice(prefix.length);
+          const entry = runtime[id];
+          if (!entry) return null;
+          return type === "json" ? entry : JSON.stringify(entry);
+        }
+        return null;
+      },
+      async put() {
+        throw new Error("kv write blocked");
+      },
+    };
+  };
+
+  const qwen = mkWebModel("qwen3.8-flash", { order: 1 });
+  const deepseek = mkWebModel("deepseek-flash", { order: 2 });
+  const minimax = mkWebModel("minimax-m3.1-flash", { order: 3 });
+  const gemini = mkWebModel("gemini-3-flash-preview", { order: 4 });
+  const free = mkWebModel(POLICY_MODEL_IDS.free[0], { order: 5 });
+
+  const helperInput = [
+    { modelId: "qwen3.8-flash", apiKeyEnv: "OPENAI_API_KEY" },
+    { modelId: POLICY_MODEL_IDS.free[0], apiKeyEnv: "OPENAI_API_KEY" },
+    { modelId: "deepseek-flash", apiKeyEnv: "DEEPSEEK_API_KEY" },
+    { modelId: "minimax-m3.1-flash", apiKeyEnv: "OPENAI_API_KEY" },
+    { modelId: "gemini-3-flash-preview", apiKeyEnv: "OPENAI_API_KEY" },
+  ];
+  assert.deepEqual(
+    prioritizeWebPlannerTargets(helperInput, {
+      OPENAI_API_KEY: "k",
+      DEEPSEEK_API_KEY: "d",
+    }).map((m) => m.modelId),
+    ["deepseek-flash", "qwen3.8-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
+  );
+  assert.deepEqual(
+    prioritizeWebPlannerTargets(helperInput, { OPENAI_API_KEY: "k" }).map(
+      (m) => m.modelId
+    ),
+    ["qwen3.8-flash", "deepseek-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
+  );
+
+  try {
+    Date.now = () => offHoursNow;
+    const paidEnv = { OPENAI_API_KEY: "k" };
+    const primary = await pickWebPlannerTargets(
+      paidEnv,
+      mkKv([qwen, deepseek, minimax, gemini, free])
+    );
+    assert.deepEqual(
+      primary.map((m) => m.modelId),
+      ["deepseek-flash", "qwen3.8-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
+    );
+    assert.ok(
+      !primary.some((m) => POLICY_MODEL_IDS.free.includes(m.modelId)),
+      "free model filtered from web planner targets"
+    );
+
+    const missing = await pickWebPlannerTargets(paidEnv, mkKv([qwen, minimax, gemini]));
+    assert.deepEqual(
+      missing.map((m) => m.modelId),
+      ["qwen3.8-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
+    );
+
+    const disabled = await pickWebPlannerTargets(
+      paidEnv,
+      mkKv([qwen, { ...deepseek, enabled: false }, minimax, gemini])
+    );
+    assert.deepEqual(
+      disabled.map((m) => m.modelId),
+      ["qwen3.8-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
+    );
+
+    const noKeyDeepseek = await pickWebPlannerTargets(
+      paidEnv,
+      mkKv([
+        qwen,
+        { ...deepseek, apiKeyEnv: "DEEPSEEK_API_KEY" },
+        minimax,
+        gemini,
+      ])
+    );
+    assert.equal(noKeyDeepseek[0].modelId, "qwen3.8-flash");
+    assert.deepEqual(
+      noKeyDeepseek.map((m) => m.modelId),
+      ["qwen3.8-flash", "deepseek-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
+    );
+
+    const cooled = await pickWebPlannerTargets(
+      paidEnv,
+      mkKv([qwen, deepseek, minimax, gemini], {
+        "deepseek-flash": { cooldown_until: offHoursNow + 60000 },
+      })
+    );
+    assert.deepEqual(
+      cooled.map((m) => m.modelId),
+      ["qwen3.8-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+}
 
 const chatSrc = fs.readFileSync(path.join(root, "agent/functions/api/llm-chat.js"), "utf8");
 assert.ok(chatSrc.includes("官网直读") || chatSrc.includes("Official direct read"));
