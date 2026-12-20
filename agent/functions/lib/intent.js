@@ -34,6 +34,7 @@ const CLASSIFY_PROMPT =
   "- web：必须查外网最新新闻、实时数据、股价、天气、赛果、外部厂商新闻等。\n" +
   "- 不加通道：普通问答/翻译/概念解释（chat）。\n" +
   "外部公司/平台/品牌/模型简介（如 Hugging Face/Hanging Face/OpenAI 是什么公司、做什么的、介绍一下 XX 公司）属于外部事实/一般问答 → tier2 web，绝不要 catalog（catalog 仅限本站产品/方案/案例/服务与主展区导航）。\n" +
+  "泛化举例追问（你能举2个例子吗/举个例子/给几个示例等）继承上文主题：上文为外部模型/API/免费调用语境时按 web/chat 非 catalog，不能因为出现「例子」就判 catalog；仅本站产品/方案/案例语境的举例才 catalog。\n" +
   "额度类事实查询 → tier2 web。\n" +
   "模型/产品/API/服务的对比、区别、哪个更适合/更好用、价格/额度/最新规格等需查外部事实 → tier2 web。\n" +
   "仅明确要求写代码、代码实现、架构设计、长文多步推理、学习路线规划等 → tier3。\n" +
@@ -70,6 +71,7 @@ const FEW_SHOT = [
   ["Hanging Face 是家什么样的公司？", "tier2 web"],
   ["我问的是 Hugging Face 是家什么样的公司？", "tier2 web"],
   ["OpenAI 是做什么的？", "tier2 web"],
+  ["你能举2个例子吗？", "tier2"],
     ["写一个 Python 快速排序并解释时间复杂度", "tier3"],
   ["帮我规划一个三个月的机器学习学习路线", "tier3"],
   ["免费额度够用几轮对话？", "tier2 web"],
@@ -84,37 +86,101 @@ export function currentUserUtterance(message) {
   return (m ? m[1] : s).trim();
 }
 
-/** 站内目录信号词：有任一即保留 catalog 不被守卫否决（公司称呼/目录与售后导航词） */
+/** 站内目录强信号词：有任一即保留 catalog 不被守卫否决（公司称呼/目录与售后导航词）。
+ *  裸「例子/举例」不算强信号（泛化举例追问须继承上文主题，见 GENERIC_EXAMPLE_FOLLOWUP_RE）。 */
 const CATALOG_SIGNAL_RE =
-  /你们|咱们|咱家|贵司|贵公司|本公司|本站|迪微|HZDV|hzdv|产品|单品|方案|系统集成|案例|例子|设备|目录|装配|售后|质保|保修|维修|报修|基地|安装调试|技术支持|培训|课程|阀门|仪表|模块|产线|主展区|展示区|产品展示|回到产品|换方案/i;
+  /你们|咱们|咱家|贵司|贵公司|本公司|本站|迪微|HZDV|hzdv|产品|单品|方案|系统集成|案例|设备|目录|装配|售后|质保|保修|维修|报修|基地|安装调试|技术支持|培训|课程|阀门|仪表|模块|产线|主展区|展示区|产品展示|回到产品|换方案/i;
 
-/** 看似外部实体简介/定义提问的形态 */
-const EXTERNAL_DEFINITION_RE =
-  /什么样的公司|什么样公司|是什么公司|是什么平台|是什么网站|是做什么的|干什么的|干什么工作|是家什么|是什么样的|哪家公司|什么是|是什么|什么意思|what is|what does|which company|what kind of company|介绍一下[^。！？]{0,12}(公司|平台|品牌|模型|厂商|企业|集团)/i;
+/** 泛化举例追问形态（继承上文主题判断，不因「例子」本身判 catalog） */
+const GENERIC_EXAMPLE_FOLLOWUP_RE =
+  /(?:你能|能不能|可以|请|给我|给|举|来|说说|要)?[^。！？]{0,6}?(?:\d+|两|二|几|个|一些)?\s*(?:个)?\s*(?:例子|示例|实例)|举例(?:说明|一下)?|for example|give me[^。！？]{0,24}examples?/i;
 
-/** 外部实体词（不含产品/服务等站内目录名词，避免误升 web） */
-const EXTERNAL_ENTITY_RE =
-  /公司|平台|网站|品牌|厂商|企业|集团|模型|应用|软件|工具|框架|机构|组织|大学|游戏|手机|芯片|api|sdk|company|platform|website|brand|vendor|foundation|organization|university|framework|software/i;
+/** 历史上下文：外部模型/AI/API 主题（独立 AI 须词边界，避免 email 等子串误命中） */
+const EXTERNAL_HISTORY_RE =
+  /hugging face|hanging face|openai|anthropic|gemini|deepseek|qwen|免费调用|模型|api|sdk|大模型|\bai\b|\b(?:models?|llms?|gpt|claude|llama)\b/i;
 
-/**
- * 确定性 catalog 否定守卫（纯函数，不修改入参语义之外的字段，原 intent 非 catalog 时原样返回）。
- * 仅当 intent.catalog===true、当前句无任何站内目录信号、且看似外部实体简介/定义提问时否决：
- * - 命中外部实体词 → catalog=false、web=true、tier 空/1 抬到 2；
- * - 仅一般定义 → catalog=false、web 保持原值、tier 空/1 抬到 2。
- * 站内目录问句（有信号）一律保留 catalog 不拦（分类器的正向强制规则仍优先）。
- */
-export function applyIntentCatalogGuard(intent, message) {
-  if (!intent || intent.catalog !== true) return intent;
-  const utt = currentUserUtterance(message);
-  if (!utt) return intent;
+/** 历史上下文：站内目录/产品/展示/售后服务主题（与 CATALOG_SIGNAL_RE 对齐并含价格类） */
+const CATALOG_HISTORY_RE =
+  /你们|咱们|咱家|贵司|贵公司|本公司|本站|迪微|HZDV|产品|单品|方案|系统集成|案例|设备|装配|展示区|主展区|目录|左侧展示|回到产品|换方案|售后|质保|保修|维修|报修|基地|安装调试|技术支持|培训|课程|阀门|仪表|模块|产线|服务|价格|多少钱/i;
+
+/** 最近一次匹配位置（无匹配返回 -1）：同文内靠后出现的主题信号视为更近的话题 */
+function lastMatchIndex(text, source) {
+  const re = new RegExp(source.source, "gi");
+  let last = -1;
+  let m;
+  while ((m = re.exec(String(text || ""))) !== null) {
+    if (m.index > last) last = m.index;
+    if (m[0].length === 0) re.lastIndex += 1;
+  }
+  return last;
+}
+
+function hasStrongCatalogSignal(utt) {
   let signal = false;
   try {
     signal = !!isCompanyCatalogQuery(utt) || !!detectCatalogKind(utt);
   } catch (e) {
     signal = false;
   }
-  if (!signal && CATALOG_SIGNAL_RE.test(utt)) signal = true;
-  if (signal) return intent;
+  if (signal) {
+    // 裸「例子/举例」单独命中目录识别不算强信号：去掉泛化举例词后复检仍命中才算
+    if (/例子|举例|示例|实例/.test(utt)) {
+      const stripped = utt.replace(/例子|举例|示例|实例/g, "");
+      let strippedSignal = false;
+      try {
+        strippedSignal =
+          !!isCompanyCatalogQuery(stripped) || !!detectCatalogKind(stripped);
+      } catch (e) {
+        strippedSignal = false;
+      }
+      if (!strippedSignal && !CATALOG_SIGNAL_RE.test(utt)) return false;
+      if (!strippedSignal) return CATALOG_SIGNAL_RE.test(utt);
+      return true;
+    }
+    return true;
+  }
+  return CATALOG_SIGNAL_RE.test(utt);
+}
+
+/** 看似外部实体简介/定义提问的形态 */
+const EXTERNAL_DEFINITION_RE =
+  /什么样的公司|什么样公司|是什么公司|是什么平台|是什么网站|是做什么的|干什么的|干什么工作|是家什么|是什么样的|哪家公司|什么是|是什么|什么意思|what is|what does|which company|what kind of company|介绍一下[^。！？]{0,12}(公司|平台|品牌|模型|厂商|企业|集团)/i;
+
+/** 外部实体词（不含产品/服务等站内目录名词，避免误升 web；独立 AI/英文模型词带词边界） */
+const EXTERNAL_ENTITY_RE =
+  /公司|平台|网站|品牌|厂商|企业|集团|模型|应用|软件|工具|框架|机构|组织|大学|游戏|手机|芯片|api|sdk|company|platform|website|brand|vendor|foundation|organization|university|framework|software|\bai\b|\b(?:models?|llms?|gpt|claude|llama)\b/i;
+
+/**
+ * 确定性 catalog 否定守卫（纯函数，不修改入参语义之外的字段，原 intent 非 catalog 时原样返回）。
+ * 仅当 intent.catalog===true 且当前句无强站内信号时：
+ * - 外部实体简介/定义形态 → 按实体词结果否决（catalog=false，命中的升 web）；
+ * - 泛化举例追问 → 结合完整 payload 历史按最近信号位置继承上文主题（站内信号更靠后保留
+ *   catalog、外部信号更靠后否决并升 web、无信号否决但不升 web），裸「例子」不单独作强信号。
+ * 站内目录问句（有信号）一律保留 catalog 不拦（分类器的正向强制规则仍优先）。
+ */
+export function applyIntentCatalogGuard(intent, message) {
+  if (!intent || intent.catalog !== true) return intent;
+  const utt = currentUserUtterance(message);
+  if (!utt) return intent;
+  if (hasStrongCatalogSignal(utt)) return intent;
+
+  // 泛化举例追问：按最近主题优先继承上文（full 文本含【近期对话】历史；裸句则以当前句为准）。
+  // 分别定位最近一次站内信号与最近一次外部信号的最后位置，更靠后者胜出：
+  // 站内更靠后 → 保留 catalog；外部更靠后 → 否决并升 web；两者皆无 → 否决不升 web。
+  if (GENERIC_EXAMPLE_FOLLOWUP_RE.test(utt)) {
+    const full = String(message || "");
+    const catalogLast = lastMatchIndex(full, CATALOG_HISTORY_RE);
+    const externalLast = Math.max(
+      lastMatchIndex(full, EXTERNAL_HISTORY_RE),
+      lastMatchIndex(full, EXTERNAL_ENTITY_RE)
+    );
+    if (catalogLast >= 0 && catalogLast >= externalLast) return intent;
+    const out = { ...intent, catalog: false };
+    if (externalLast >= 0) out.web = true;
+    if (!out.tier || out.tier === 1) out.tier = 2;
+    return out;
+  }
+
   if (!EXTERNAL_DEFINITION_RE.test(utt)) return intent;
   const out = { ...intent, catalog: false };
   // 驼峰品牌名（如 OpenAI、iPhone）也算外部实体信号（须大小写敏感单独匹配）
@@ -337,10 +403,7 @@ export async function classifyIntent(env, message, opts) {
     if (!tier || tier === 1) tier = 2;
   } else if (catalog) {
     // 确定性否定守卫：无站内信号的外部实体简介/定义问句禁止误判 catalog
-    const guarded = applyIntentCatalogGuard(
-      { tier, catalog, web },
-      currentUserUtterance(message)
-    );
+    const guarded = applyIntentCatalogGuard({ tier, catalog, web }, message);
     tier = guarded.tier;
     catalog = guarded.catalog;
     web = guarded.web;

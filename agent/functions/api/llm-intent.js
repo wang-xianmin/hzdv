@@ -276,11 +276,17 @@ export async function onRequest(context) {
           const parsed = parsePlan(pr.raw);
           if (parsed.ok) {
             const intent = mapPlanToIntent(parsed.plan);
-            // 确定性否定守卫：planner 误判外部公司简介为 catalog 时同步修正 intent 与 plan.need
-            const guarded = applyIntentCatalogGuard(
-              intent,
-              currentUserUtterance(message)
-            );
+            // 确定性否定守卫：planner 误判外部公司简介/泛化举例追问为 catalog 时同步修正 intent 与 plan.need
+            //（传含历史的 classifyPayload，泛化举例追问按上文主题继承判断）
+            const guardPayload = history.length
+              ? "【近期对话】\n" +
+                history
+                  .map((h) => `${h.role || ""}：${h.content || h.text || ""}`)
+                  .join("\n") +
+                "\n【当前】\n" +
+                message
+              : message;
+            const guarded = applyIntentCatalogGuard(intent, guardPayload);
             if (guarded !== intent) {
               intent.catalog = guarded.catalog;
               intent.web = guarded.web;
