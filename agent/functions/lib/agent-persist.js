@@ -30,6 +30,7 @@ import {
   countAttachmentStash,
   buildAttachmentMeta,
   getChatScopeMatch,
+  normalizeChatScopeHistory,
   ATTACH_MAX_PER_MESSAGE,
   ATTACH_SCOPE_CHAT,
   ATTACH_SCOPE_QA,
@@ -335,6 +336,7 @@ export async function resolveChatPersistPlan(env, request, body, opts) {
     gate: {},
     attachments: [],
     ephemeral: true,
+    history: [],
   };
 
   if (!request) {
@@ -381,11 +383,14 @@ export async function resolveChatPersistPlan(env, request, body, opts) {
   }
   // 聊天范围话题：已登录用户命中已勾选话题时允许落库（总开关关不可覆盖，见 applyChatScopeGate）；
   // 匹配查询异常 fail-open 为未命中，不阻断对话与原有门禁语义。
+  plan.history = normalizeChatScopeHistory(
+    body ? body.history || body.messages || body.chatHistory : undefined
+  );
   let scopeMatch = { matched: false };
   if (shouldQueryChatScopeMatch(gate)) {
     try {
       scopeMatch = await getChatScopeMatch(env, d1, String((body && (body.message || body.prompt)) || ""), {
-        history: body ? body.history || body.messages || body.chatHistory : undefined,
+        history: plan.history,
       });
     } catch (e) {
       scopeMatch = { matched: false };

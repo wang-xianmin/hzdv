@@ -8,7 +8,16 @@
  * processNewQa 触发既有去重合并与开发小组微信通知。
  * 绝不写 agent_qa_gold、绝不 publish、绝不索引 gold；查重命中或已转存直接跳过。
  */
-import { getConversation, getMessage } from "./agent-chat-store.js";
+import {
+  getConversation,
+  getMessage,
+  listMessages,
+  listRecentMessages,
+  updateUserMessageContent,
+  updateConversationTitleIfMatch,
+} from "./agent-chat-store.js";
+import { normalizeChatScopeHistory } from "./chat-scope-topics.js";
+import { contextualizeQuestion } from "./chat-question-context.js";
 import { getEnterpriseQa, insertEnterpriseQa } from "./agent-qa-d1.js";
 import { processNewQa } from "./qa-dedupe.js";
 import { normalizeQuestion } from "./wx-notify.js";
@@ -181,6 +190,91 @@ export async function runChatAutoQaTransfer(env, opts) {
       return skipped("has_attachments");
     }
 
+    // 上下文补全：省略主语/代词的追问结合最近对话改写为独立完整问题（失败/原文保持旧行为）。
+    // 改写只影响落库问题/QA/通知文本；topicScope 与企业判定仍用原始问题，不改旧门禁语义。
+    let contextualQuestion = question;
+    try {
+      const normalizeHistory = deps.normalizeHistory || normalizeChatScopeHistory;
+      let histInput = o.history;
+      if (!Array.isArray(histInput) || !histInput.length) {
+        try {
+          let before;
+          if (deps.listMessages) {
+            // 兼容旧注入：全量列表后过滤当前轮并取最近 6 条
+            const all = await deps.listMessages(d1, {
+              conversation_id: conversationId,
+              limit: 50,
+            });
+            before = (all || []).filter(
+              (m) =>
+                m &&
+                m.id !== userMessageId &&
+                m.id !== assistantMessageId &&
+                (m.role === "user" || m.role === "assistant") &&
+                !(
+                  userMsg.created_at != null &&
+                  m.created_at != null &&
+                  Number(m.created_at) >= Number(userMsg.created_at)
+                )
+            );
+          } else {
+            // 默认走最近消息查询（created_at DESC 取最近若干，避免最旧 50 条截断近期上下文）
+            const listRecent = deps.listRecentMessages || listRecentMessages;
+            const recent = await listRecent(d1, {
+              conversation_id: conversationId,
+              before_created_at: userMsg.created_at,
+              limit: 20,
+            });
+            before = (recent || []).filter(
+              (m) =>
+                m &&
+                m.id !== userMessageId &&
+                m.id !== assistantMessageId &&
+                (m.role === "user" || m.role === "assistant")
+            );
+          }
+          histInput = before
+            .slice(-6)
+            .map((m) => ({ role: m.role, content: m.content_text || m.content || "" }));
+        } catch (e) {
+          histInput = [];
+        }
+      }
+      const ctxFn = deps.contextualizeQuestion || contextualizeQuestion;
+      const rewritten = await ctxFn(env, kv, question, normalizeHistory(histInput), {
+        deps: deps.contextDeps || undefined,
+        now: o.now,
+      });
+      if (typeof rewritten === "string" && rewritten.trim()) {
+        contextualQuestion = rewritten.trim().slice(0, 8000);
+      }
+    } catch (e) {
+      console.error("[chat-auto-qa] contextualize failed (keep original):", e);
+      contextualQuestion = question;
+    }
+    if (contextualQuestion !== question) {
+      try {
+        const updMsg = deps.updateUserMessageContent || updateUserMessageContent;
+        await updMsg(d1, userMessageId, contextualQuestion);
+      } catch (e) {
+        console.error("[chat-auto-qa] update user message failed (continue):", e);
+      }
+      try {
+        const expectedTitle = String(conv.title || "");
+        if (
+          expectedTitle &&
+          (expectedTitle === question.slice(0, 50) ||
+            expectedTitle === String(userMsg.content_text || "").trim().slice(0, 50))
+        ) {
+          const updTitle =
+            deps.updateConversationTitleIfMatch || updateConversationTitleIfMatch;
+          await updTitle(d1, conversationId, expectedTitle, contextualQuestion.slice(0, 50));
+        }
+      } catch (e) {
+        console.error("[chat-auto-qa] update conversation title failed (continue):", e);
+      }
+    }
+
     // 聊天范围话题命中（gate.scope==='topic'）：勾选内容即测试范围，绕过企业问题判定；
     // 其余既有查重/附件跳过/幂等/pending/processNewQa(skipGoldUpdate) 逻辑不变。
     const topicScope = !!(conv.gate && conv.gate.scope === "topic");
@@ -202,7 +296,7 @@ export async function runChatAutoQaTransfer(env, opts) {
     const existingById = await getQa(d1, qaId, { include_deleted: true }).catch(() => null);
     if (existingById) return skipped("already_transferred");
 
-    const target = normalizeQaCompareText(question);
+    const target = normalizeQaCompareText(contextualQuestion);
     if (!target) return skipped("empty_question");
     let existingTexts;
     try {
@@ -230,7 +324,7 @@ export async function runChatAutoQaTransfer(env, opts) {
     try {
       qa = await insertQa(d1, {
         id: qaId,
-        question,
+        question: contextualQuestion,
         reply_text: reply,
         answer_mode: "prose",
         hits: [],
@@ -258,7 +352,7 @@ export async function runChatAutoQaTransfer(env, opts) {
         env,
         kv,
         d1,
-        qa || { id: qaId, question, reply_text: reply },
+        qa || { id: qaId, question: contextualQuestion, reply_text: reply },
         { skipGoldUpdate: true }
       );
     } catch (e) {

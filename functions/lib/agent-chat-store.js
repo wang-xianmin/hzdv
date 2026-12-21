@@ -313,6 +313,30 @@ export async function getMessage(d1, id) {
   return row ? mapMessageRow(row) : null;
 }
 
+/** 更新单条消息正文（自动转存上下文补全用；截断 ≤8000，返回 changes） */
+export async function updateUserMessageContent(d1, id, contentText) {
+  await ensureAgentChatTables(d1);
+  const rs = await d1
+    .prepare("UPDATE agent_message SET content_text = ? WHERE id = ?")
+    .bind(String(contentText || "").slice(0, 8000), String(id || ""))
+    .run();
+  return Number((rs && rs.meta && rs.meta.changes) || 0);
+}
+
+/** 仅当当前标题与期望一致时更新标题（上下文补全后同步标题；截断 ≤120，不动时间戳，返回 changes） */
+export async function updateConversationTitleIfMatch(d1, id, expectedTitle, newTitle) {
+  await ensureAgentChatTables(d1);
+  const rs = await d1
+    .prepare("UPDATE agent_conversation SET title = ? WHERE id = ? AND title = ?")
+    .bind(
+      String(newTitle || "").trim().slice(0, 120),
+      String(id || ""),
+      String(expectedTitle || "")
+    )
+    .run();
+  return Number((rs && rs.meta && rs.meta.changes) || 0);
+}
+
 export async function listConversations(d1, opts) {
   await ensureAgentChatTables(d1);
   const o = opts || {};
@@ -350,6 +374,27 @@ export async function listMessages(d1, opts) {
   binds.push(limit);
   const rs = await d1.prepare(sql).bind(...binds).all();
   return ((rs && rs.results) || []).map(mapMessageRow);
+}
+
+/**
+ * 最近消息查询（自动转存历史兜底）：按 created_at DESC 取 limit 条再反转为时间正序。
+ * before_created_at>0 时仅取该时间之前的消息（排除当前轮）；limit clamp 1..50。
+ */
+export async function listRecentMessages(d1, opts) {
+  await ensureAgentChatTables(d1);
+  const o = opts || {};
+  const limit = Math.min(50, Math.max(1, Number(o.limit) || 20));
+  const binds = [String(o.conversation_id || "")];
+  let sql = `SELECT * FROM agent_message WHERE conversation_id = ? AND status = 'active'`;
+  const before = Number(o.before_created_at);
+  if (Number.isFinite(before) && before > 0) {
+    sql += ` AND created_at < ?`;
+    binds.push(before);
+  }
+  sql += ` ORDER BY created_at DESC LIMIT ?`;
+  binds.push(limit);
+  const rs = await d1.prepare(sql).bind(...binds).all();
+  return (((rs && rs.results) || []).map(mapMessageRow)).reverse();
 }
 
 export async function softDeleteConversation(d1, id) {

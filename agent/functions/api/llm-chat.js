@@ -1459,6 +1459,7 @@ async function persistFinish(env, plan, info, payload, waitUntil) {
           message_id: out.message_id,
           assistant_message_id: out.assistant_message_id,
           gate: plan.gate,
+          history: plan.history || [],
           waitUntil,
         });
       } catch (e) {

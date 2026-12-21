@@ -70,4 +70,5 @@ export {
 export {
   getChatScopeMatch,
   normalizeChatScopeText,
+  normalizeChatScopeHistory,
 } from "../../../functions/lib/chat-scope-topics.js";
