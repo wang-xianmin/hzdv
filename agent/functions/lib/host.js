@@ -25,6 +25,7 @@ export {
   ensureAgentChatTables,
   ensureConversation,
   insertChatMessage,
+  getMessage,
   buildConversationTitle,
   getConversationOwner,
 } from "../../../functions/lib/agent-chat-store.js";

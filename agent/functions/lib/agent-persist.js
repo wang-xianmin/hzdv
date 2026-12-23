@@ -19,6 +19,7 @@ import {
   ensureAgentChatTables,
   ensureConversation,
   insertChatMessage,
+  getMessage,
   buildConversationTitle,
   getConversationOwner,
   getAttachmentStash,
@@ -472,6 +473,28 @@ export async function beginChatTurn(env, plan, payload) {
       "ATTACH_LIMIT_EXCEEDED",
       `单条消息最多 ${ATTACH_MAX_PER_MESSAGE} 个附件`
     );
+  }
+  const mid = String(plan.message_id || "");
+  if (mid) {
+    const existing = await getMessage(d1, mid);
+    if (existing) {
+      const owner = String(existing.user_phone || "");
+      const phone = String(plan.phone || "");
+      if (String(existing.role || "") !== "user") {
+        throw planError(400, "MESSAGE_ROLE_MISMATCH", "message_id 已存在且非 user 行");
+      }
+      if (owner && phone && owner !== phone) {
+        throw planError(
+          403,
+          "MESSAGE_OWNER_MISMATCH",
+          "message_id 归属他人",
+          "禁止写入他人会话"
+        );
+      }
+      if (existing.conversation_id) {
+        plan.conversation_id = String(existing.conversation_id);
+      }
+    }
   }
   const conv = await ensureConversation(d1, {
     id: plan.conversation_id || "",

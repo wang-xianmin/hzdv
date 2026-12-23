@@ -2996,6 +2996,7 @@
         var pr = j && j.persist ? j.persist : null;
         if (pr && pr.conversation_id) {
           agentConversationId = String(pr.conversation_id);
+          reqBody.conversation_id = agentConversationId;
         }
       } catch (eConv) {}
       if (j.success && j.reply) {
@@ -3736,6 +3737,18 @@
       );
     }
 
+    function syncPersistConversationFromPack(pack) {
+      try {
+        var j = pack && pack.j;
+        var pr = j && j.persist;
+        var cid = pr && pr.conversation_id;
+        if (cid) {
+          agentConversationId = String(cid);
+          reqBody.conversation_id = agentConversationId;
+        }
+      } catch (eSyncConv) {}
+    }
+
     function runRecoverPlan(ctx) {
       ctx = ctx && typeof ctx === "object" ? ctx : {};
       var intentObj = ctx.intentObj || null;
@@ -3965,7 +3978,7 @@
                   catalogItems: ctx.catalogItems || [],
                   history: reqBody.history,
                   // R8：恢复重试沿用同一会话 / 同一条 message（幂等，不新建用户行）
-                  conversation_id: reqBody.conversation_id,
+                  conversation_id: agentConversationId || reqBody.conversation_id || "",
                   message_id: reqBody.message_id,
                   attachments: reqBody.attachments,
                 },
@@ -4378,6 +4391,7 @@
                       return null;
                     }
                     if (isWallClockFail(chatPack)) {
+                      syncPersistConversationFromPack(chatPack);
                       return runRecoverPlan({
                         intentObj: intentObj,
                         webCtx: chatBody.webCtx || "",
