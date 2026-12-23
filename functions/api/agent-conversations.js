@@ -9,6 +9,7 @@
 import { pickD1Binding } from "../lib/cloudflare-bindings.js";
 import { pickR2Binding } from "../lib/cloudflare-bindings.js";
 import { requireAgentSession, agentSessionErrorResponse } from "../lib/agent-session.js";
+import { ownerUserHash } from "../lib/agent-attachments.js";
 import {
   ensureAgentChatTables,
   getConversation,
@@ -60,6 +61,31 @@ export function canAccessConversation(sessionPhone, ownerPhone, typeMask) {
   return owned || isConvOpsAdmin(typeMask);
 }
 
+/** 非运维 hard=1 → forbidden；运维 hard=1 → hard；否则 soft */
+export function resolveDeleteMode(typeMask, hardParam) {
+  const wantsHard = String(hardParam) === "1";
+  if (wantsHard && !isConvOpsAdmin(typeMask)) return "forbidden";
+  if (wantsHard) return "hard";
+  return "soft";
+}
+
+export function chatConversationR2Prefix(userHash, conversationId) {
+  const h = String(userHash || "").trim();
+  const cid = String(conversationId || "").trim();
+  if (!h || !cid) return "";
+  return `agent/chat/${h}/${cid}/`;
+}
+
+export function attachmentKeysFromMessages(messages) {
+  const out = new Set();
+  for (const m of messages || []) {
+    for (const a of m.attachments || []) {
+      if (a && a.r2_key) out.add(String(a.r2_key));
+    }
+  }
+  return out;
+}
+
 export function conversationForOpsList(conv) {
   if (!conv) return conv;
   return {
@@ -100,13 +126,18 @@ async function collectR2Keys(r2, prefixes) {
   return keys;
 }
 
-async function purgeChatR2ForConversation(r2, conversationId) {
+async function purgeChatR2ForConversation(r2, ownerPhone, conversationId, extraKeys) {
   if (!r2 || !conversationId) return 0;
-  const needle = `/${String(conversationId)}/`;
-  const keys = await collectR2Keys(r2, ["agent/chat/"]);
+  const userHash = await ownerUserHash(ownerPhone);
+  const prefix = chatConversationR2Prefix(userHash, conversationId);
+  if (!prefix) return 0;
+  const keys = new Set(await collectR2Keys(r2, [prefix]));
+  for (const k of extraKeys || []) {
+    const s = String(k || "").trim();
+    if (s) keys.add(s);
+  }
   let removed = 0;
   for (const k of keys) {
-    if (k.indexOf(needle) < 0) continue;
     try {
       await r2.delete(k);
       removed++;
@@ -225,15 +256,27 @@ export async function onRequest(context) {
     return jsonResponse({ success: false, error: "Forbidden" }, 403);
   }
 
-  const hard = convOps && url.searchParams.get("hard") === "1";
-  if (hard) {
-    if (!convOps) {
-      return jsonResponse({ success: false, error: "Forbidden" }, 403);
-    }
+  const deleteMode = resolveDeleteMode(typeMask, url.searchParams.get("hard"));
+  if (deleteMode === "forbidden") {
+    return jsonResponse({ success: false, error: "Forbidden" }, 403);
+  }
+  if (deleteMode === "hard") {
     const r2 = pickR2Binding(env);
     let removedKeys = 0;
     if (r2) {
-      removedKeys = await purgeChatR2ForConversation(r2, conversationId);
+      const messages = await listMessages(d1, {
+        conversation_id: conversationId,
+        user_phone: "",
+        limit: 500,
+        includeDeleted: true,
+      });
+      const extraKeys = attachmentKeysFromMessages(messages);
+      removedKeys = await purgeChatR2ForConversation(
+        r2,
+        target.user_phone,
+        conversationId,
+        extraKeys
+      );
     }
     const changed = await hardDeleteConversation(d1, conversationId);
     await writeAdminAudit(d1, {

@@ -1,3 +1,4 @@
+import { ownerUserHash } from "../../functions/lib/agent-attachments.js";
 import {
   isConvOpsAdmin,
   maskPhone,
@@ -5,6 +6,9 @@ import {
   resolveListQuery,
   canAccessConversation,
   conversationForOpsList,
+  resolveDeleteMode,
+  chatConversationR2Prefix,
+  attachmentKeysFromMessages,
 } from "../../functions/api/agent-conversations.js";
 
 function assert(c, m) {
@@ -46,5 +50,26 @@ assert(listed.session_id === undefined);
 assert(!("user_phone" in listed));
 
 assert(maskPhone("12") === "***");
+
+assert(resolveDeleteMode(0x08, "1") === "forbidden");
+assert(resolveDeleteMode(0x40, "1") === "forbidden");
+assert(resolveDeleteMode(0x02, "1") === "hard");
+assert(resolveDeleteMode(0x01, "1") === "hard");
+assert(resolveDeleteMode(0x08, "0") === "soft");
+
+const exactPrefix = chatConversationR2Prefix("deadbeefcafebabe", "cv001");
+assert(exactPrefix === "agent/chat/deadbeefcafebabe/cv001/");
+assert(exactPrefix !== "agent/chat/");
+
+const attachKeys = attachmentKeysFromMessages([
+  { attachments: [{ r2_key: "agent/chat/h/c/m1/a.png" }, { r2_key: "" }] },
+  { attachments: [{ r2_key: "agent/chat/h/c/m1/a.png" }] },
+]);
+assert(attachKeys.size === 1);
+
+const hash = await ownerUserHash("13800138000");
+const fromOwner = chatConversationR2Prefix(hash, "conversation-uuid");
+assert(fromOwner.startsWith(`agent/chat/${hash}/conversation-uuid/`));
+assert(!fromOwner.endsWith("agent/chat/"));
 
 console.log("agent-conversations-ops.test.mjs OK");
