@@ -35,6 +35,10 @@ function isSuper(typeMask) {
   return (Number(typeMask || 0) & 0x01) !== 0;
 }
 
+function isConvOpsAdmin(typeMask) {
+  return (Number(typeMask || 0) & 0x03) !== 0;
+}
+
 export async function onRequest(context) {
   const { request, env } = context;
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -123,16 +127,20 @@ export async function onRequest(context) {
       return jsonResponse({ success: false, error: "缺少 conversation_id" }, 400);
     }
     if (!d1) return jsonResponse({ success: false, error: "D1 not configured" }, 503);
-    const conv = await getConversation(d1, conversationId);
+    let conv = await getConversation(d1, conversationId);
+    if (!conv && isConvOpsAdmin(typeMask)) {
+      conv = await getConversation(d1, conversationId, { include_deleted: true });
+    }
     if (!conv) return jsonResponse({ success: false, error: "会话不存在或已删除" }, 404);
     const owned = String(conv.user_phone || "") === session.phone;
-    if (!owned && !superAdmin) {
+    const convOps = isConvOpsAdmin(typeMask);
+    if (!owned && !convOps) {
       return jsonResponse({ success: false, error: "Forbidden" }, 403);
     }
     if (key.indexOf(`agent/chat/`) !== 0 || key.indexOf(`/${conversationId}/`) < 0) {
       return jsonResponse({ success: false, error: "非法 key" }, 400);
     }
-    if (superAdmin && d1) {
+    if (convOps && !owned && d1) {
       await writeAdminAudit(d1, {
         admin_phone: session.phone,
         action: "chat_attachment_read",

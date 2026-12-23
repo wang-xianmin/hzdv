@@ -1,9 +1,9 @@
 /**
  * GET    /api/agent-conversations?limit=&offset=            → 我的记录（会话头列表）
  * GET    /api/agent-conversations?conversation_id=...       → 会话消息（含 attachments_json）
- * DELETE /api/agent-conversations?conversation_id=...       → 软删自己的会话（超管可 hard=1）
+ * DELETE /api/agent-conversations?conversation_id=...       → 软删自己的会话（运维可 hard=1）
  *
- * 草案 R8 §12/§13：owner 恒为会话手机号（不信 query/body 的 phone）；超管全量访问必须写审计。
+ * 草案 R8 §12/§13：owner 恒为会话手机号（不信 query/body 的 phone）；运维全量访问必须写审计。
  */
 
 import { pickD1Binding } from "../lib/cloudflare-bindings.js";
@@ -11,6 +11,7 @@ import { pickR2Binding } from "../lib/cloudflare-bindings.js";
 import { requireAgentSession, agentSessionErrorResponse } from "../lib/agent-session.js";
 import {
   ensureAgentChatTables,
+  getConversation,
   hardDeleteConversation,
   listConversations,
   listMessages,
@@ -28,8 +29,51 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-function isSuper(typeMask) {
-  return (Number(typeMask || 0) & 0x01) !== 0;
+/** 超管 | 技术调试员（与 assertOpsAccess / MASK_OPS_FULL 一致） */
+export function isConvOpsAdmin(typeMask) {
+  return (Number(typeMask || 0) & 0x03) !== 0;
+}
+
+export function maskPhone(phone) {
+  const d = String(phone || "").replace(/\D/g, "");
+  if (d.length < 7) return "***";
+  return d.slice(0, 3) + "****" + d.slice(-4);
+}
+
+/** 非运维带 all=1 时忽略，仍只列本人 */
+export function resolveOpsListAll(typeMask, allParam) {
+  return allParam === "1" && isConvOpsAdmin(typeMask);
+}
+
+export function resolveListQuery(typeMask, searchParams) {
+  const sp = searchParams || new URLSearchParams();
+  const listAll = resolveOpsListAll(typeMask, sp.get("all"));
+  const filterPhone = listAll
+    ? String(sp.get("user_phone") || "").replace(/\D/g, "")
+    : "";
+  const includeDeleted = listAll && sp.get("include_deleted") === "1";
+  return { listAll, filterPhone, includeDeleted };
+}
+
+export function canAccessConversation(sessionPhone, ownerPhone, typeMask) {
+  const owned = String(ownerPhone || "") === String(sessionPhone || "");
+  return owned || isConvOpsAdmin(typeMask);
+}
+
+export function conversationForOpsList(conv) {
+  if (!conv) return conv;
+  return {
+    id: conv.id,
+    masked_phone: maskPhone(conv.user_phone),
+    gate: conv.gate,
+    title: conv.title,
+    message_count: conv.message_count,
+    last_message_at: conv.last_message_at,
+    created_at: conv.created_at,
+    updated_at: conv.updated_at,
+    status: conv.status,
+    deleted_at: conv.deleted_at,
+  };
 }
 
 async function collectR2Keys(r2, prefixes) {
@@ -56,6 +100,23 @@ async function collectR2Keys(r2, prefixes) {
   return keys;
 }
 
+async function purgeChatR2ForConversation(r2, conversationId) {
+  if (!r2 || !conversationId) return 0;
+  const needle = `/${String(conversationId)}/`;
+  const keys = await collectR2Keys(r2, ["agent/chat/"]);
+  let removed = 0;
+  for (const k of keys) {
+    if (k.indexOf(needle) < 0) continue;
+    try {
+      await r2.delete(k);
+      removed++;
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  return removed;
+}
+
 export async function onRequest(context) {
   const { request, env } = context;
   if (request.method !== "GET" && request.method !== "DELETE") {
@@ -80,30 +141,26 @@ export async function onRequest(context) {
   const url = new URL(request.url);
   const conversationId = String(url.searchParams.get("conversation_id") || "").trim();
   const typeMask = Number(session.user.typeMask || 0);
-  const superAdmin = isSuper(typeMask);
+  const convOps = isConvOpsAdmin(typeMask);
 
   if (request.method === "GET") {
     if (conversationId) {
-      const convs = await listConversations(d1, {
-        user_phone: superAdmin && url.searchParams.get("all") === "1" ? "" : session.phone,
-        limit: 1,
-      });
-      const mine = convs.find((c) => c.id === conversationId);
-      let target = mine;
-      if (!target) {
-        const all = await listConversations(d1, { user_phone: "", limit: 200 });
-        target = all.find((c) => c.id === conversationId) || null;
+      let target = await getConversation(d1, conversationId, {});
+      if (!target && convOps) {
+        target = await getConversation(d1, conversationId, { include_deleted: true });
       }
       if (!target) return jsonResponse({ success: false, error: "会话不存在" }, 404);
-      if (String(target.user_phone || "") !== session.phone && !superAdmin) {
+      if (!canAccessConversation(session.phone, target.user_phone, typeMask)) {
         return jsonResponse({ success: false, error: "Forbidden" }, 403);
       }
+      const owned = String(target.user_phone || "") === session.phone;
       const messages = await listMessages(d1, {
         conversation_id: conversationId,
-        user_phone: superAdmin ? "" : session.phone,
+        user_phone: convOps && !owned ? "" : session.phone,
         limit: 300,
+        includeDeleted: target.status === "deleted",
       });
-      if (superAdmin) {
+      if (convOps && !owned) {
         await writeAdminAudit(d1, {
           admin_phone: session.phone,
           action: "conversation_read",
@@ -114,9 +171,11 @@ export async function onRequest(context) {
           note: "",
         }).catch(() => {});
       }
+      const convOut = { ...target };
+      delete convOut.session_id;
       return jsonResponse({
         success: true,
-        conversation: target,
+        conversation: convOut,
         messages: messages.map((m) => ({
           id: m.id,
           role: m.role,
@@ -128,11 +187,15 @@ export async function onRequest(context) {
       });
     }
 
-    const listAll = superAdmin && url.searchParams.get("all") === "1";
+    const { listAll, filterPhone, includeDeleted } = resolveListQuery(
+      typeMask,
+      url.searchParams
+    );
     const conversations = await listConversations(d1, {
-      user_phone: listAll ? "" : session.phone,
+      user_phone: listAll ? filterPhone : session.phone,
       limit: Number(url.searchParams.get("limit")) || 20,
       offset: Number(url.searchParams.get("offset")) || 0,
+      includeDeleted: includeDeleted,
     });
     if (listAll) {
       await writeAdminAudit(d1, {
@@ -145,46 +208,32 @@ export async function onRequest(context) {
         note: String(url.searchParams.get("limit") || 20),
       }).catch(() => {});
     }
-    return jsonResponse({ success: true, conversations });
+    const out = listAll
+      ? conversations.map(conversationForOpsList)
+      : conversations;
+    return jsonResponse({ success: true, conversations: out });
   }
 
   // DELETE
   if (!conversationId) {
     return jsonResponse({ success: false, error: "缺少 conversation_id" }, 400);
   }
-  const convs = await listConversations(d1, { user_phone: "", limit: 500, includeDeleted: true });
-  const target = convs.find((c) => c.id === conversationId);
+  const target = await getConversation(d1, conversationId, { include_deleted: true });
   if (!target) return jsonResponse({ success: false, error: "会话不存在" }, 404);
   const owned = String(target.user_phone || "") === session.phone;
-  if (!owned && !superAdmin) {
+  if (!owned && !convOps) {
     return jsonResponse({ success: false, error: "Forbidden" }, 403);
   }
 
-  const hard = superAdmin && url.searchParams.get("hard") === "1";
+  const hard = convOps && url.searchParams.get("hard") === "1";
   if (hard) {
+    if (!convOps) {
+      return jsonResponse({ success: false, error: "Forbidden" }, 403);
+    }
     const r2 = pickR2Binding(env);
     let removedKeys = 0;
     if (r2) {
-      const messages = await listMessages(d1, {
-        conversation_id: conversationId,
-        user_phone: "",
-        limit: 500,
-        includeDeleted: true,
-      });
-      const keys = [];
-      for (const m of messages) {
-        for (const a of m.attachments || []) {
-          if (a && a.r2_key) keys.push(String(a.r2_key));
-        }
-      }
-      for (const k of keys) {
-        try {
-          await r2.delete(k);
-          removedKeys++;
-        } catch (e) {
-          /* ignore */
-        }
-      }
+      removedKeys = await purgeChatR2ForConversation(r2, conversationId);
     }
     const changed = await hardDeleteConversation(d1, conversationId);
     await writeAdminAudit(d1, {
