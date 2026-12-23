@@ -10,10 +10,12 @@ import { getMpAccessToken, ACCESS_TOKEN_KEY } from "./wx-mp.js";
 import { listKvUserStorageKeys, readKvUserByStorageKey } from "./kv-secure.js";
 import { roleOf } from "./auth-roles.js";
 import { MASK_CLASS_A, PERSIST_MIN_UA_TIER } from "./agent-session.js";
+import { writeAdminAudit } from "./agent-chat-store.js";
 
 export const WX_NOTIFY_TEMPLATE_ID_DEFAULT = "uJJfsDsMiUSzPv8tn8pxOozm29AR3Y9gBlzWd2JJ9So";
 const NOTIFY_LINK = "https://hzdv.net/";
-const QUESTION_MAX = 60;
+const QUESTION_VALUE_MAX = 32;
+const QUESTION_ELLIPSIS = "…";
 const ANSWER_MAX = 200;
 const QA_SEQ_KEY = "wxqa:seq";
 const QA_CODE_PREFIX = "wxqa:n:";
@@ -26,6 +28,16 @@ const MODE_LABEL = {
   catalog_miss: "目录里没找到",
   prose: "AI 自由回答",
 };
+
+/**
+ * 微信模板 question 字段：先拼【code】+问句，总长上限 32（省略号计入 32）。
+ */
+export function formatTemplateQuestionValue(code, questionText) {
+  const q = String(questionText || "").replace(/\s+/g, " ").trim();
+  const rawQ = "【" + code + "】" + q;
+  if (rawQ.length <= QUESTION_VALUE_MAX) return rawQ;
+  return rawQ.slice(0, QUESTION_VALUE_MAX - 1) + QUESTION_ELLIPSIS;
+}
 
 /**
  * cnt_dev 第 5 位（位值 16）判定，算法与登录后 USER_TYPE_CNT_DEV 相同：
@@ -195,7 +207,6 @@ export async function notifyDevTeamOfNewQuestion(env, kv, d1, qa) {
     .bind(code, String(qa.id))
     .run()
     .catch(() => {});
-  const q = String(qa.question || "").replace(/\s+/g, " ").trim();
   const a = String(qa.reply_text || "").replace(/\s+/g, " ").trim();
   // 模板附件数摘要（R8 §9）
   const attachCount =
@@ -203,7 +214,7 @@ export async function notifyDevTeamOfNewQuestion(env, kv, d1, qa) {
     (Array.isArray(qa.reply_attachments) ? qa.reply_attachments.length : 0);
   const attachNote = attachCount ? "（附 " + attachCount + " 张图）" : "";
   const data = {
-    question: { value: "【" + code + "】" + (q.length > QUESTION_MAX ? q.slice(0, QUESTION_MAX) + "…" : q) },
+    question: { value: formatTemplateQuestionValue(code, qa.question) },
     answer: { value: a ? (a.length > ANSWER_MAX ? a.slice(0, ANSWER_MAX) + "…" : a) : "（无）" },
     hint: {
       value:
@@ -225,6 +236,26 @@ export async function notifyDevTeamOfNewQuestion(env, kv, d1, qa) {
     } catch (e) {
       failed.push(String((e && e.message) || e));
     }
+  }
+  if (failed.length > 0) {
+    const note =
+      "wx_code=" +
+      code +
+      " sent=" +
+      sent +
+      " recipients=" +
+      openids.length +
+      " failed=" +
+      JSON.stringify(failed);
+    await writeAdminAudit(d1, {
+      admin_phone: String((env && env.MAINTENANCE_ADMIN_PHONE) || "wx-notify"),
+      action: "wx_template_send_failed",
+      target_type: "qa",
+      target_id: String(qa.id),
+      ip: "",
+      user_agent: "",
+      note: note.slice(0, 2000),
+    }).catch(() => {});
   }
   console.log("[wx-notify]", qa.id, JSON.stringify({ recipients: openids.length, sent, failed, code }));
   return { recipients: openids.length, sent, failed, code };
