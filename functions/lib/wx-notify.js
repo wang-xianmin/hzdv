@@ -14,8 +14,7 @@ import { writeAdminAudit } from "./agent-chat-store.js";
 
 export const WX_NOTIFY_TEMPLATE_ID_DEFAULT = "uJJfsDsMiUSzPv8tn8pxOozm29AR3Y9gBlzWd2JJ9So";
 const NOTIFY_LINK = "https://hzdv.net/";
-const QUESTION_VALUE_MAX = 32;
-const QUESTION_ELLIPSIS = "…";
+const QUESTION_VALUE_MAX = 28;
 const ANSWER_MAX = 200;
 const QA_SEQ_KEY = "wxqa:seq";
 const QA_CODE_PREFIX = "wxqa:n:";
@@ -30,13 +29,13 @@ const MODE_LABEL = {
 };
 
 /**
- * 微信模板 question 字段：先拼【code】+问句，总长上限 32（省略号计入 32）。
+ * 微信模板 question 字段：先拼【code】+问句，总长上限 28，超长硬切、不加省略号。
  */
 export function formatTemplateQuestionValue(code, questionText) {
   const q = String(questionText || "").replace(/\s+/g, " ").trim();
   const rawQ = "【" + code + "】" + q;
   if (rawQ.length <= QUESTION_VALUE_MAX) return rawQ;
-  return rawQ.slice(0, QUESTION_VALUE_MAX - 1) + QUESTION_ELLIPSIS;
+  return rawQ.slice(0, QUESTION_VALUE_MAX);
 }
 
 /**
