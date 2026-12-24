@@ -111,12 +111,6 @@ export async function onRequest(context) {
     return jsonResponse({ success: false, error: "D1 not configured" }, 500);
   }
 
-  try {
-    await ensureAllD1Tables(d1);
-  } catch (e) {
-    return jsonResponse({ success: false, error: String(e.message || e) }, 500);
-  }
-
   if (request.method === "GET") {
     let session = null;
     try {
@@ -294,6 +288,11 @@ export async function onRequest(context) {
     }
 
     if (action === "publish") {
+      try {
+        await ensureAllD1Tables(d1);
+      } catch (e) {
+        return jsonResponse({ success: false, error: String(e.message || e) }, 500);
+      }
       const id = String(body.id || "").trim();
       if (!id) return jsonResponse({ success: false, error: "缺少 id" }, 400);
       // 先确保有纠正内容：若 body 带纠正字段，先 save

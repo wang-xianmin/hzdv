@@ -58,6 +58,16 @@ export function buildAuditNote(fields, maxLen = 480) {
   return s;
 }
 
+function attachmentListsHaveR2Key(...lists) {
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const a of list) {
+      if (a && String(a.r2_key || "").trim()) return true;
+    }
+  }
+  return false;
+}
+
 /** list + delete R2 前缀下对象；失败项写入 failed，不静默 */
 async function purgeR2Prefix(r2, prefix) {
   const deleted = [];
@@ -645,7 +655,11 @@ export async function deleteEnterpriseQaFully(env, d1, kv, id) {
         errors.push(`vector:${goldId}:${msg}`);
       }
     }
-    if (r2) {
+    if (
+      r2 &&
+      gold &&
+      attachmentListsHaveR2Key(gold.question_attachments, gold.reply_attachments)
+    ) {
       const pur = await purgeR2Prefix(r2, `agent/gold/${goldId}/`);
       r2_deleted += pur.deleted.length;
       for (const f of pur.failed) {
@@ -661,7 +675,7 @@ export async function deleteEnterpriseQaFully(env, d1, kv, id) {
     }
   }
 
-  if (r2) {
+  if (r2 && attachmentListsHaveR2Key(qa.question_attachments, qa.reply_attachments)) {
     const qaPur = await purgeR2Prefix(r2, `agent/qa/${String(qa.id)}/`);
     r2_deleted += qaPur.deleted.length;
     for (const f of qaPur.failed) {
