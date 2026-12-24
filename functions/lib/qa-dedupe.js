@@ -521,11 +521,65 @@ export async function processNewQa(env, kv, d1, qa, opts) {
     dup = { dupOf: "", method: "error", error: String((e && e.message) || e) };
   }
   const sims = (dup.candidates || []).map((c) => Math.round(c.sim * 1000) / 1000);
+
+  const writeWxTrace = async (action, fields) => {
+    try {
+      await writeAdminAudit(d1, {
+        admin_phone: String((env && env.MAINTENANCE_ADMIN_PHONE) || "wx-notify"),
+        action,
+        target_type: "qa",
+        target_id: String(qa.id),
+        ip: "",
+        user_agent: "",
+        note: buildAuditNote(fields),
+      });
+    } catch (e) {
+      console.error(
+        "[qa-dedupe] wx_notify audit failed",
+        action,
+        String((e && e.message) || e),
+      );
+    }
+  };
+
   if (dup.dupOf) {
+    await writeWxTrace("wx_notify_skipped_dup", {
+      dupOf: String(dup.dupOf),
+      method: String(dup.method || ""),
+    });
     const merged = await mergeQaInto(env, d1, dup.dupOf, qa, opts);
     return { dedupe: dup.method, sims, ...merged };
   }
-  const notify = await notifyDevTeamOfNewQuestion(env, kv, d1, qa);
+
+  await writeWxTrace("wx_notify_call_before", {
+    answer_mode: String(qa.answer_mode || ""),
+    wx_code: qa.wx_code ? String(qa.wx_code) : "",
+    question_len: String(qa.question || "").length,
+  });
+
+  const t0 = Date.now();
+  let notify;
+  let threw = "";
+  try {
+    notify = await notifyDevTeamOfNewQuestion(env, kv, d1, qa);
+  } catch (e) {
+    threw = String((e && e.message) || e);
+    throw e;
+  } finally {
+    const fields = { elapsed_ms: Date.now() - t0 };
+    if (threw) {
+      fields.error = threw;
+    } else if (notify && typeof notify === "object") {
+      if (notify.skipped) fields.skipped = String(notify.skipped);
+      if (notify.code != null) fields.code = String(notify.code);
+      fields.sent = notify.sent != null ? notify.sent : 0;
+      fields.recipients = notify.recipients != null ? notify.recipients : 0;
+      const failed = notify.failed;
+      if (Array.isArray(failed) && failed.length) fields.failed = failed.slice(0, 10);
+    }
+    await writeWxTrace("wx_notify_call_after", fields);
+  }
+
   return { dedupe: dup.method, sims, error: dup.error, notify };
 }
 
