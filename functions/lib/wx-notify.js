@@ -30,12 +30,15 @@ const MODE_LABEL = {
 
 /**
  * 微信模板 question 字段：先拼【code】+问句，总长上限 28，超长硬切、不加省略号。
+ * TEMP：对照实验暂时取消超长硬切，超长时直接返回 rawQ；实验结束须恢复 slice。
  */
 export function formatTemplateQuestionValue(code, questionText) {
   const q = String(questionText || "").replace(/\s+/g, " ").trim();
   const rawQ = "【" + code + "】" + q;
   if (rawQ.length <= QUESTION_VALUE_MAX) return rawQ;
-  return rawQ.slice(0, QUESTION_VALUE_MAX);
+  // TEMP(revert-exp): 对照试发，禁用 28 硬切；实验后恢复下一行 slice
+  // return rawQ.slice(0, QUESTION_VALUE_MAX);
+  return rawQ;
 }
 
 /**
