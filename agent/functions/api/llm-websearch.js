@@ -20,6 +20,7 @@ import {
   runWebResearchPlanner,
   PLANNER_TIMEOUT_MS,
   sanitizePlannerError,
+  coerceOfficialPlanAfterPlanner,
 } from "../lib/web-research-plan.js";
 import {
   WebsearchBudget,
@@ -99,6 +100,90 @@ function appendTavilyNotes(pack, uiLang, searchDepth, notes) {
         : "② Tavily：" + pack.results.length + " 条 · " + searchDepth
     );
   }
+}
+
+
+function extractHostsFromOfficialRun(off, webPack) {
+  const hosts = new Set();
+  if (off && off.official && off.official.domain) hosts.add(off.official.domain);
+  if (off && off.direct && off.direct.url) {
+    try {
+      hosts.add(new URL(off.direct.url).hostname);
+    } catch (e) {}
+  }
+  const packs = (off && off.officialSearchPacks) || [];
+  for (const pk of packs) {
+    for (const r of (pk && pk.results) || []) {
+      try {
+        if (r && r.url) hosts.add(new URL(r.url).hostname);
+      } catch (e) {}
+    }
+  }
+  if (webPack && webPack.results) {
+    for (const r of webPack.results) {
+      try {
+        if (r && r.url) hosts.add(new URL(r.url).hostname);
+      } catch (e) {}
+    }
+  }
+  return [...hosts].filter(Boolean);
+}
+
+async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
+  const plans = Array.isArray(webPlan.plans) ? webPlan.plans : [];
+  const notes = runCtx.notes;
+  const domains = [];
+  const allHosts = new Set();
+  let anyMaterial = false;
+  const mergedDirect = [];
+  const mergedSearch = [];
+
+  for (const sub of plans) {
+    let off;
+    try {
+      off = await runOfficialWebPath(env, sub, runCtx);
+    } catch (eOff) {
+      off = { ok: false, official: { strategy: "official", fallback: true } };
+    }
+    if (off && off.official && off.official.domain) domains.push(off.official.domain);
+    for (const h of extractHostsFromOfficialRun(off, null)) allHosts.add(h);
+    if (off && off.ok && off.partialSections) {
+      anyMaterial = true;
+      const tag = sub.entity ? "【" + sub.entity + "】" : "";
+      if (off.partialSections.directSection) {
+        mergedDirect.push(tag + off.partialSections.directSection);
+      }
+      if (off.partialSections.searchSection) {
+        mergedSearch.push(tag + off.partialSections.searchSection);
+      }
+    }
+  }
+
+  webPlan.domains = domains;
+  webPlan.result_hosts = [...allHosts];
+
+  if (!anyMaterial) {
+    return { ok: false, official: { strategy: "official_multi", fallback: true, domains } };
+  }
+
+  const webCtx = clampWebCtx(
+    buildWebCtxFromParts(
+      {
+        directSection: mergedDirect.join("\n\n"),
+        searchSection: mergedSearch.join("\n\n"),
+      },
+      null,
+      replyLang,
+      uiLang
+    )
+  );
+  return {
+    ok: true,
+    webCtx,
+    webPlan,
+    official: { strategy: "official_multi", domains, fallback: false },
+    webPack: { query: runCtx.message, source: "official", results: webPlan.result_hosts.map((h) => ({ title: h, url: "https://" + h + "/" })) },
+  };
 }
 
 async function executeGeneralOnly(env, message, ctx) {
@@ -281,19 +366,75 @@ export async function onRequest(context) {
       }
     }
 
-    if (plan.strategy === "official" && budget.canSpend(5000)) {
+    const coerceOut = coerceOfficialPlanAfterPlanner(plan, {
+      message,
+      history: researchHistory,
+      uiLang,
+    });
+  if (coerceOut && coerceOut.note) notes.push(coerceOut.note);
+  if (coerceOut && coerceOut.webPlan) {
+    webPlan = coerceOut.webPlan;
+    if (coerceOut.webPlan.strategy === "official") {
+      plan = coerceOut.webPlan;
+    }
+  }
+
+  runCtx.history = researchHistory;
+
+    const routeStrategy = webPlan && webPlan.strategy ? webPlan.strategy : plan.strategy;
+    let officialHandled = false;
+
+    if (routeStrategy === "official_multi" && webPlan && budget.canSpend(5000)) {
+      let multi;
+      try {
+        multi = await executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang);
+      } catch (eMulti) {
+        multi = { ok: false };
+      }
+      if (multi && multi.ok) {
+        officialMeta = multi.official;
+        notes.push(
+          uiLang === "en"
+            ? "Step 2/3 web search done → next: generate"
+            : "② 搜网完成 → 下一步：生成回答"
+        );
+        return jsonResponse({
+          success: true,
+          phase: "websearch",
+          webCtx: multi.webCtx,
+          webPlan,
+          official: officialMeta,
+          webPack: multi.webPack,
+          webSearch: {
+            query: message,
+            count: (multi.webPack && multi.webPack.results && multi.webPack.results.length) || 0,
+            latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
+            source: "official",
+          },
+          notes,
+          latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
+        });
+      }
+      notes.push(
+        uiLang === "en"
+          ? "② Official multi path empty → general Tavily"
+          : "② 多厂商官网路径无材料 → 回落 Tavily"
+      );
+      officialHandled = true;
+    }
+
+    if (routeStrategy === "official" && budget.canSpend(5000)) {
       let off;
       try {
         off = await runOfficialWebPath(env, plan, runCtx);
       } catch (eOff) {
         off = { ok: false, official: { strategy: "official", fallback: true } };
-        notes.push(
-          uiLang === "en"
-            ? "② Official path error → general Tavily"
-            : "② 官网路径异常 → 回落 Tavily"
-        );
       }
       officialMeta = off.official;
+      if (webPlan && off && off.official && off.official.domain) {
+        webPlan.domains = [off.official.domain];
+        webPlan.result_hosts = extractHostsFromOfficialRun(off, null);
+      }
       if (off.ok && off.partialSections) {
         const webCtx = clampWebCtx(
           buildWebCtxFromParts(
@@ -333,6 +474,7 @@ export async function onRequest(context) {
         uiLang === "en" ? "② Official path empty → general Tavily" : "② 官网路径无材料 → 回落 Tavily"
       );
       if (officialMeta) officialMeta.fallback = true;
+      officialHandled = true;
     }
 
     const general = await executeGeneralOnly(env, message, runCtx);

@@ -15,6 +15,12 @@ import {
   WEB_CTX_HARD_CAP,
   balanceOfficialWebCtxSections,
 } from "./official-web-ctx.js";
+import {
+  domainMatchesEntityBrand,
+  isBlockedDiscoverPair,
+  isJunkOfficialEntity,
+  collectBrandDiscoverPhrases,
+} from "./official-web-discover.js";
 
 export const GENERAL_FALLBACK_RESERVE_MS = 4000;
 export const OFFICIAL_MIN_STEP_MS = 1500;
@@ -62,18 +68,43 @@ export function isLikelyOfficialDiscoverResult(domain, entity, result) {
   const dom = String(domain || "").trim().toLowerCase();
   const ent = String(entity || "").trim();
   if (!dom || !ent) return false;
+  if (isBlockedDiscoverPair(dom, ent)) return false;
   const textRaw = officialResultText(result);
   const text = textRaw.toLowerCase();
   const tokens = extractEntityAsciiTokens(ent);
+  let domainRelated = false;
   if (tokens.length) {
-    const domainHit = tokens.some((tok) => dom.includes(tok));
-    if (!domainHit) return false;
+    domainRelated = tokens.some((tok) => dom.includes(tok));
+  }
+  if (!domainRelated) {
+    domainRelated = domainMatchesEntityBrand(dom, ent, textRaw);
+  }
+  if (domainRelated) {
     const textHit =
-      tokens.some((tok) => text.includes(tok)) || OFFICIAL_TEXT_KW.test(textRaw);
+      tokens.some((tok) => text.includes(tok)) ||
+      OFFICIAL_TEXT_KW.test(textRaw) ||
+      domainMatchesEntityBrand(dom, ent, textRaw);
+    if (!textHit) {
+      const needSnippet = !tokens.some((tok) => dom.includes(tok));
+      if (
+        needSnippet &&
+        !(
+          OFFICIAL_TEXT_KW.test(textRaw) &&
+          domainMatchesEntityBrand(dom, ent, textRaw)
+        )
+      ) {
+        return false;
+      }
+    }
     return textHit;
   }
-  if (!textRaw.includes(ent)) return false;
-  return OFFICIAL_TEXT_KW.test(textRaw);
+  if (OFFICIAL_TEXT_KW.test(textRaw) && domainMatchesEntityBrand(dom, ent, textRaw)) {
+    return true;
+  }
+  if (!tokens.length && textRaw.includes(ent) && OFFICIAL_TEXT_KW.test(textRaw)) {
+    return domainMatchesEntityBrand(dom, ent, textRaw);
+  }
+  return false;
 }
 
 
@@ -111,16 +142,8 @@ export function officialStepTimeoutMs(budget, hasMaterial, maxMs = 8000) {
   return Math.min(maxMs, Math.max(0, ddl - Date.now()));
 }
 
-export async function discoverOfficialDomain(env, entity, budget, opts) {
-  const ent = String(entity || "").trim().slice(0, 80);
-  const searchTmo = officialStepTimeoutMs(budget, false, 8000);
-  if (!ent || searchTmo < OFFICIAL_MIN_STEP_MS) return { ok: false, error: "budget" };
-  const pack = await searchTavily(env, ent + " official website", {
-    skipRefine: true,
-    maxResults: 5,
-    timeoutMs: searchTmo,
-  });
-  if (!pack.ok || !pack.results.length) return { ok: false, error: "discover_empty" };
+async function discoverFromTavilyPack(env, ent, budget, opts, pack) {
+  if (!pack.ok || !pack.results.length) return null;
   for (const r of pack.results) {
     const host = extractPublicHttpsHost(r.url);
     if (!host) continue;
@@ -136,6 +159,32 @@ export async function discoverOfficialDomain(env, entity, budget, opts) {
     });
     if (v.ok) return { ok: true, domain: dom, sourceUrl: r.url };
   }
+  return null;
+}
+
+export async function discoverOfficialDomain(env, entity, budget, opts) {
+  const ent = String(entity || "").trim().slice(0, 80);
+  const searchTmo = officialStepTimeoutMs(budget, false, 8000);
+  if (!ent || searchTmo < OFFICIAL_MIN_STEP_MS) return { ok: false, error: "budget" };
+  if (isJunkOfficialEntity(ent, null)) return { ok: false, error: "discover_invalid" };
+  const queries = [ent + " official website"];
+  const extra = (opts && opts.brandPhrases) || [];
+  for (const phrase of extra) {
+    const ph = String(phrase || "").trim();
+    if (ph && queries.length < 3) queries.push(ph + " official website");
+  }
+  for (const q of queries) {
+    const tmo = officialStepTimeoutMs(budget, false, 8000);
+    if (tmo < OFFICIAL_MIN_STEP_MS) break;
+    const pack = await searchTavily(env, q, {
+      skipRefine: true,
+      maxResults: 5,
+      timeoutMs: tmo,
+    });
+    const hit = await discoverFromTavilyPack(env, ent, budget, opts, pack);
+    if (hit) return hit;
+  }
+  if (queries.length === 1) return { ok: false, error: "discover_empty" };
   return { ok: false, error: "discover_invalid" };
 }
 
@@ -165,7 +214,15 @@ export async function runOfficialWebPath(env, plan, ctx) {
   };
   let domain = normalizeOfficialDomain(plan.official_domain);
   if (!domain && plan.entity && officialStepTimeoutMs(budget, false, 8000) >= OFFICIAL_MIN_STEP_MS) {
-    const disc = await discoverOfficialDomain(env, plan.entity, budget, ctx);
+    const brandPhrases = collectBrandDiscoverPhrases(
+      ctx && ctx.message,
+      ctx && ctx.history,
+      [plan.entity]
+    );
+    const disc = await discoverOfficialDomain(env, plan.entity, budget, {
+      ...(ctx || {}),
+      brandPhrases,
+    });
     if (disc.ok) {
       domain = disc.domain;
       notes.push(
