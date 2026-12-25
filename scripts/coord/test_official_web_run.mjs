@@ -58,7 +58,12 @@ import {
   isLikelyOfficialDiscoverResult,
   buildDiscoverOfficialQueries,
 } from "../../agent/functions/lib/official-web-run.js";
-import { collectBrandDiscoverPhrases } from "../../agent/functions/lib/official-web-discover.js";
+import {
+  collectBrandDiscoverPhrases,
+  seedDomainMatchesEntity,
+  officialBrandSeedDomains,
+} from "../../agent/functions/lib/official-web-discover.js";
+import { evaluateOfficialMultiCompleteness } from "../../agent/functions/lib/official-web-run.js";
 
 const root2 = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const runSrc = fs.readFileSync(
@@ -155,4 +160,21 @@ assert.ok(
   "Ling discover must include inclusionAI query even when user only says Ling"
 );
 
+
+assert.equal(seedDomainMatchesEntity("Ling", "inclusionai.com"), true);
+assert.equal(seedDomainMatchesEntity("Ling", "dashscope.aliyun.com"), false);
+assert.equal(seedDomainMatchesEntity("Ling", "openrouter.ai"), false);
+assert.equal(seedDomainMatchesEntity("Ling", "try-qwen-ai.com"), false);
+assert.deepEqual(officialBrandSeedDomains("Ling-3.1-flash"), ["inclusionai.com"]);
+
+const r3Multi = evaluateOfficialMultiCompleteness(
+  [{ entity: "Qwen" }, { entity: "Ling" }],
+  { Qwen: true, Ling: false },
+  [],
+  true
+);
+assert.equal(r3Multi.ok, false);
+assert.ok(r3Multi.missing.includes("Ling"));
+
 console.log("test_official_web_run.mjs OK");
+

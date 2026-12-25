@@ -16,6 +16,7 @@ import {
   isJunkOfficialEntity,
   inferVendorEntitiesFromContext,
 } from "../../agent/functions/lib/web-research-plan.js";
+import { evaluateOfficialMultiCompleteness } from "../../agent/functions/lib/official-web-run.js";
 import { WEBSEARCH_TOTAL_MS } from "../../agent/functions/api/llm-websearch.js";
 import { POLICY_MODEL_IDS } from "../../agent/functions/lib/model-policy.js";
 import { LLM_MODELS_KV_KEY } from "../../agent/functions/lib/llm-models-store.js";
@@ -39,6 +40,16 @@ const coercedPlan = coerceOfficialPlanAfterPlanner(
 );
 assert.ok(coercedPlan.coerced);
 assert.equal(coercedPlan.webPlan.strategy, "official_multi");
+
+const dualMissing = evaluateOfficialMultiCompleteness(
+  [{ entity: "Qwen" }, { entity: "Ling" }],
+  { Qwen: true, Ling: false },
+  ["Qwen", "Ling"],
+  true
+);
+assert.equal(dualMissing.ok, false);
+assert.ok(dualMissing.missing.includes("Ling"));
+
 
 const lingOnlyCoerce = coerceOfficialPlanAfterPlanner(
   { strategy: "general", entity: "", queries: [], steps: [], reason: "" },

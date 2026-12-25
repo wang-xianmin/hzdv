@@ -22,11 +22,13 @@ import {
   sanitizePlannerError,
   coerceOfficialPlanAfterPlanner,
 } from "../lib/web-research-plan.js";
+import { resolveVendorsForCoerce } from "../lib/official-web-discover.js";
 import {
   WebsearchBudget,
   runOfficialWebPath,
   runGeneralTavily,
   buildWebCtxFromParts,
+  officialMultiMissingEntities,
 } from "../lib/official-web-run.js";
 import {
   WEB_CTX_HARD_CAP,
@@ -137,6 +139,7 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
   let anyMaterial = false;
   const mergedDirect = [];
   const mergedSearch = [];
+  const perEntityHasSections = {};
 
   for (const sub of plans) {
     let off;
@@ -144,6 +147,9 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
       off = await runOfficialWebPath(env, sub, runCtx);
     } catch (eOff) {
       off = { ok: false, official: { strategy: "official", fallback: true } };
+    }
+    if (sub && sub.entity) {
+      perEntityHasSections[sub.entity] = !!(off && off.ok && off.partialSections);
     }
     if (off && off.official && off.official.domain) domains.push(off.official.domain);
     for (const h of extractHostsFromOfficialRun(off, null)) allHosts.add(h);
@@ -162,8 +168,14 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
   webPlan.domains = domains;
   webPlan.result_hosts = [...allHosts];
 
-  if (!anyMaterial) {
-    return { ok: false, official: { strategy: "official_multi", fallback: true, domains } };
+  const currentVendors = resolveVendorsForCoerce(runCtx.message, runCtx.history || []);
+  const missing = officialMultiMissingEntities(plans, perEntityHasSections, currentVendors);
+
+  if (!anyMaterial || missing.length > 0) {
+    return {
+      ok: false,
+      official: { strategy: "official_multi", fallback: true, domains, missing },
+    };
   }
 
   const webCtx = clampWebCtx(

@@ -181,6 +181,22 @@ export function resolveVendorsForCoerce(message, history) {
   return inferVendorEntitiesFromContext(message, history);
 }
 
+
+export function seedDomainMatchesEntity(entity, domain) {
+  return domainMatchesEntityBrand(String(domain || ""), entity, "");
+}
+
+export function officialBrandSeedDomains(entity) {
+  const out = [];
+  for (const row of OFFICIAL_DOMAIN_BRAND_SUFFIXES) {
+    const suf = row.suffix;
+    if (seedDomainMatchesEntity(entity, suf)) {
+      out.push(suf);
+    }
+  }
+  return out;
+}
+
 export function defaultOfficialQueries(entity) {
   const ent = String(entity || "").trim().slice(0, 80);
   if (!ent) return ["pricing", "API documentation"];

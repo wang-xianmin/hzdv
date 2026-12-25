@@ -19,6 +19,8 @@ import {
   domainAsciiTokenMatch,
   domainMatchesEntityBrand,
   officialDiscoverQueriesForEntity,
+  officialBrandSeedDomains,
+  seedDomainMatchesEntity,
   isBlockedDiscoverPair,
   isJunkOfficialEntity,
   collectBrandDiscoverPhrases,
@@ -194,11 +196,64 @@ export function buildDiscoverOfficialQueries(entity, brandPhrases) {
   return queries;
 }
 
+
+async function tryDiscoverBrandSeedDomains(env, ent, budget, opts) {
+  const seeds = officialBrandSeedDomains(ent);
+  for (const seed of seeds) {
+    const dom = normalizeOfficialDomain(seed);
+    if (!dom || !seedDomainMatchesEntity(ent, dom)) continue;
+    const dohTmo = officialStepTimeoutMs(budget, false, 2500);
+    if (dohTmo < 400) break;
+    const v = await validatePublicHostname(dom, {
+      fetchImpl: opts && opts.fetchImpl,
+      deadlineMs: officialOpDeadlineMs(budget, false) || budget.deadline,
+      timeoutMs: dohTmo,
+    });
+    if (v.ok) {
+      return {
+        ok: true,
+        domain: dom,
+        sourceUrl: "https://" + dom + "/",
+        via: "brand_seed",
+      };
+    }
+  }
+  return null;
+}
+
+export function officialMultiMissingEntities(plans, perEntityHasSections, currentMessageVendors) {
+  const list = Array.isArray(plans) ? plans : [];
+  const current = Array.isArray(currentMessageVendors) ? currentMessageVendors : [];
+  const has = perEntityHasSections && typeof perEntityHasSections === "object" ? perEntityHasSections : {};
+  const constrained = [];
+  for (const p of list) {
+    const ent = p && p.entity;
+    if (!ent) continue;
+    if (current.length >= 1 && !current.includes(ent)) continue;
+    constrained.push(ent);
+  }
+  const missing = [];
+  for (const ent of constrained) {
+    if (!has[ent]) missing.push(ent);
+  }
+  return missing;
+}
+
+export function evaluateOfficialMultiCompleteness(plans, perEntityHasSections, currentMessageVendors, anyMaterial) {
+  const missing = officialMultiMissingEntities(plans, perEntityHasSections, currentMessageVendors);
+  if (missing.length > 0) return { ok: false, missing };
+  if (!anyMaterial) return { ok: false, missing: [] };
+  return { ok: true, missing: [] };
+}
+
+
 export async function discoverOfficialDomain(env, entity, budget, opts) {
   const ent = String(entity || "").trim().slice(0, 80);
   const searchTmo = officialStepTimeoutMs(budget, false, 8000);
   if (!ent || searchTmo < OFFICIAL_MIN_STEP_MS) return { ok: false, error: "budget" };
   if (isJunkOfficialEntity(ent, null)) return { ok: false, error: "discover_invalid" };
+  const seedHit = await tryDiscoverBrandSeedDomains(env, ent, budget, opts);
+  if (seedHit) return seedHit;
   const queries = buildDiscoverOfficialQueries(ent, opts && opts.brandPhrases);
   for (const q of queries) {
     const tmo = officialStepTimeoutMs(budget, false, 8000);
@@ -300,7 +355,10 @@ export async function runOfficialWebPath(env, plan, ctx) {
     if (p && p.results) allResults.push(...p.results);
   }
   hasMaterial = officialHasMaterial(searchPacks, null);
-  const fetchUrl = pickFirstOfficialUrl(plan.official_urls, allResults, domain);
+  let fetchUrl = pickFirstOfficialUrl(plan.official_urls, allResults, domain);
+  if (!fetchUrl && domain) {
+    fetchUrl = "https://" + domain + "/";
+  }
   let direct = null;
   const fetchDeadline = officialOpDeadlineMs(budget, hasMaterial);
   if (fetchUrl && fetchDeadline) {
@@ -319,10 +377,16 @@ export async function runOfficialWebPath(env, plan, ctx) {
       if (direct.ok) {
         official.urls = [direct.url];
         official.fetched = { url: direct.url, fetchedAt: direct.fetchedAt, ms };
+        const homeOnly =
+          !officialHasMaterial(searchPacks, null) && String(direct.url).replace(/\/$/, "") === "https://" + domain;
         notes.push(
           uiLang === "en"
-            ? "② Official direct read: 1 page (" + ms + "ms)"
-            : "② 官网直读：1 页（" + ms + "ms）"
+            ? homeOnly
+              ? "② Official homepage read (search empty): 1 page (" + ms + "ms)"
+              : "② Official direct read: 1 page (" + ms + "ms)"
+            : homeOnly
+              ? "② 站内检索空 → 直读官网首页（" + ms + "ms）"
+              : "② 官网直读：1 页（" + ms + "ms）"
         );
       } else {
         notes.push(
