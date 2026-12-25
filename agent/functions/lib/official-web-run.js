@@ -16,7 +16,9 @@ import {
   balanceOfficialWebCtxSections,
 } from "./official-web-ctx.js";
 import {
+  domainAsciiTokenMatch,
   domainMatchesEntityBrand,
+  officialDiscoverQueriesForEntity,
   isBlockedDiscoverPair,
   isJunkOfficialEntity,
   collectBrandDiscoverPhrases,
@@ -74,7 +76,7 @@ export function isLikelyOfficialDiscoverResult(domain, entity, result) {
   const tokens = extractEntityAsciiTokens(ent);
   let domainRelated = false;
   if (tokens.length) {
-    domainRelated = tokens.some((tok) => dom.includes(tok));
+    domainRelated = tokens.some((tok) => domainAsciiTokenMatch(dom, tok));
   }
   if (!domainRelated) {
     domainRelated = domainMatchesEntityBrand(dom, ent, textRaw);
@@ -85,7 +87,7 @@ export function isLikelyOfficialDiscoverResult(domain, entity, result) {
       OFFICIAL_TEXT_KW.test(textRaw) ||
       domainMatchesEntityBrand(dom, ent, textRaw);
     if (!textHit) {
-      const needSnippet = !tokens.some((tok) => dom.includes(tok));
+      const needSnippet = !tokens.some((tok) => domainAsciiTokenMatch(dom, tok));
       if (
         needSnippet &&
         !(
@@ -144,12 +146,19 @@ export function officialStepTimeoutMs(budget, hasMaterial, maxMs = 8000) {
 
 async function discoverFromTavilyPack(env, ent, budget, opts, pack) {
   if (!pack.ok || !pack.results.length) return null;
+  const passing = [];
   for (const r of pack.results) {
     const host = extractPublicHttpsHost(r.url);
     if (!host) continue;
     const dom = normalizeOfficialDomain(host);
     if (!dom) continue;
     if (!isLikelyOfficialDiscoverResult(dom, ent, r)) continue;
+    const textRaw = officialResultText(r);
+    const brandHit = domainMatchesEntityBrand(dom, ent, textRaw) ? 1 : 0;
+    passing.push({ r, dom, brandHit });
+  }
+  passing.sort((a, b) => b.brandHit - a.brandHit);
+  for (const { r, dom } of passing) {
     const dohTmo = officialStepTimeoutMs(budget, false, 2500);
     if (dohTmo < 400) break;
     const v = await validatePublicHostname(dom, {

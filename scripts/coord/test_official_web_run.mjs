@@ -109,7 +109,16 @@ assert.equal(
     title: "Ling official",
     content: "inclusionAI",
   }),
-  true
+  true,
+  "inclusionai×Ling must pass via brand alias"
+);
+assert.equal(
+  isLikelyOfficialDiscoverResult("awamihasaling.org", "Ling-3.1-flash", {
+    title: "Ling official",
+    content: "ling",
+  }),
+  false,
+  "substring ling in awamihasaling must not pass segment gate"
 );
 assert.equal(
   isLikelyOfficialDiscoverResult("threejs.org", "three", {

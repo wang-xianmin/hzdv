@@ -40,6 +40,23 @@ const coercedPlan = coerceOfficialPlanAfterPlanner(
 assert.ok(coercedPlan.coerced);
 assert.equal(coercedPlan.webPlan.strategy, "official_multi");
 
+const lingOnlyCoerce = coerceOfficialPlanAfterPlanner(
+  { strategy: "general", entity: "", queries: [], steps: [], reason: "" },
+  {
+    message: "上 Ling 官网看看",
+    history: [
+      { role: "user", content: "Qwen 官网定价多少" },
+      { role: "assistant", content: "通义千问官网…" },
+    ],
+    uiLang: "zh",
+  }
+);
+assert.ok(lingOnlyCoerce.coerced);
+assert.equal(lingOnlyCoerce.webPlan.strategy, "official");
+assert.equal(lingOnlyCoerce.webPlan.entity, "Ling");
+assert.notEqual(lingOnlyCoerce.webPlan.strategy, "official_multi");
+
+
 
 
 const basePlan = {

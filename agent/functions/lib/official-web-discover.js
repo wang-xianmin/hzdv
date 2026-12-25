@@ -114,7 +114,50 @@ export function inferVendorEntitiesFromContext(message, history) {
   for (const row of rows.slice(-4)) {
     if (row && row.content) parts.push(String(row.content));
   }
-  const blob = parts.join("\n");
+  return inferVendorEntitiesFromBlob(parts.join("\n"));
+}
+
+
+export function hostnameLabelSegments(domain) {
+  const dom = String(domain || "").trim().toLowerCase();
+  if (!dom) return [];
+  return dom.split(/[.\-]+/).filter(Boolean);
+}
+
+export function domainAsciiTokenMatch(domain, token) {
+  const tok = String(token || "").trim().toLowerCase();
+  if (!tok || tok.length < 2) return false;
+  return hostnameLabelSegments(domain).some((seg) => seg === tok);
+}
+
+const ENTITY_DISCOVER_BRAND_QUERIES = {
+  Ling: ["inclusionAI", "Ling Studio"],
+  Qwen: ["Qwen DashScope", "通义千问 Qwen"],
+  GLM: ["智谱 GLM", "Zhipu GLM"],
+  MiniMax: ["MiniMax"],
+  OpenRouter: ["OpenRouter"],
+};
+
+export function officialDiscoverQueriesForEntity(entity) {
+  const raw = String(entity || "").trim();
+  if (!raw) return [];
+  for (const rule of VENDOR_INFER_RULES) {
+    if (rule.re.test(raw)) {
+      const list = ENTITY_DISCOVER_BRAND_QUERIES[rule.entity];
+      if (list && list.length) return list.slice();
+    }
+  }
+  return [];
+}
+
+const MULTI_VENDOR_MESSAGE_RE =
+  /三者|多家|多厂商|多个厂商|对比|排序|分别|各家|以及.*和/i;
+
+export function messageImpliesMultiVendor(message) {
+  return MULTI_VENDOR_MESSAGE_RE.test(String(message || ""));
+}
+
+function inferVendorEntitiesFromBlob(blob) {
   const seen = new Set();
   const out = [];
   for (const rule of VENDOR_INFER_RULES) {
@@ -124,6 +167,18 @@ export function inferVendorEntitiesFromContext(message, history) {
     }
   }
   return out.slice(0, 4);
+}
+
+export function inferVendorEntitiesFromMessage(message) {
+  return inferVendorEntitiesFromBlob(String(message || ""));
+}
+
+export function resolveVendorsForCoerce(message, history) {
+  const current = inferVendorEntitiesFromMessage(message);
+  if (current.length === 1 && !messageImpliesMultiVendor(message)) {
+    return current;
+  }
+  return inferVendorEntitiesFromContext(message, history);
 }
 
 export function defaultOfficialQueries(entity) {
