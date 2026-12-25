@@ -12,8 +12,9 @@ import {
 import { getEnterpriseQa, updateEnterpriseQaReview } from "./agent-qa-d1.js";
 
 export const WX_QA_FORMAT_HELP =
-  "查看原文（任选，例 45）：全文 45、45 全文、原文 45、45 原文、45全文、全文45（有无空格均可）。" +
-  "提交修订：编号 空格 答案正文，或 答案正文 空格 编号。";
+  "查看原文（拉取，例 67）：67原文、原文67、全文 67、45全文 等八种（有无空格均可）。" +
+  "提交修订（可照抄）：67新回复：正文、67新回答：正文。" +
+  "亦可用：编号 空格 正文，或 正文 空格 编号。不必用「」包住口令。";
 
 const REPLY_RE = /^(?:【(\d{1,6})】\s*[:：,，、.。]?|(\d{1,6})\s*[:：,，、.。\s])\s*([\s\S]{2,})$/;
 
@@ -24,12 +25,29 @@ const FETCH_PATTERNS = [
   /^(?:全文|原文)(\d{1,6})\s*$/u,
 ];
 
+const NEW_REPLY_CODE_FIRST_RE = /^(\d{1,6})\s*(新回复|新回答)\s*[:：]\s*([\s\S]*)$/u;
+const NEW_REPLY_TRAILING_RE = /^(新回复|新回答)\s*[:：]\s*([\s\S]+?)\s+(\d{1,6})\s*$/u;
+
 function normalizeIncomingText(text) {
   return String(text || "")
     .trim()
     .replace(/^「/, "")
     .replace(/」$/, "")
     .trim();
+}
+
+/** 修订正文：剥前缀后须 ≥2 字，否则调用方返回 null */
+export function stripReviseAnswerBody(answer) {
+  let s = String(answer || "").trim();
+  s = s.replace(/^(新回复|新回答|新答案)\s*[:：]?\s*/u, "");
+  s = s.replace(/^(标准答案|标准答|答案)\s*[:：]?\s*/u, "");
+  return s.trim();
+}
+
+function finalizeReviseParse(code, rawAnswer) {
+  const answer = stripReviseAnswerBody(rawAnswer);
+  if (answer.length < 2) return null;
+  return { code: Number(code), answer: answer.slice(0, 8000) };
 }
 
 /** 拉取全文口令（八种等价，先 trim） */
@@ -43,12 +61,20 @@ export function parseFetchFullTextCommand(text) {
   return null;
 }
 
+/** 67新回复：/67新回答： 等专用修订口令 */
+export function parseQaNewReplyReviseCommand(text) {
+  const s = normalizeIncomingText(text);
+  let m = s.match(NEW_REPLY_CODE_FIRST_RE);
+  if (m) return finalizeReviseParse(m[1], m[3]);
+  m = s.match(NEW_REPLY_TRAILING_RE);
+  if (m) return finalizeReviseParse(m[3], m[2]);
+  return null;
+}
+
 export function parseQaReply(text) {
   const m = normalizeIncomingText(text).match(REPLY_RE);
   if (!m) return null;
-  const answer = m[3].trim().replace(/^(标准答案|标准答|答案)\s*[:：]?\s*/, "").trim();
-  if (answer.length < 2) return null;
-  return { code: Number(m[1] || m[2]), answer: answer.slice(0, 8000) };
+  return finalizeReviseParse(m[1] || m[2], m[3]);
 }
 
 /** 倒置修订：答案正文 空格 编号（必须有空格） */
@@ -56,9 +82,7 @@ export function parseQaReplyTrailingCode(text) {
   const s = normalizeIncomingText(text);
   const m = s.match(/^([\s\S]{2,}?)\s+(\d{1,6})\s*$/u);
   if (!m) return null;
-  const answer = m[1].trim();
-  if (answer.length < 2) return null;
-  return { code: Number(m[2]), answer: answer.slice(0, 8000) };
+  return finalizeReviseParse(m[2], m[1]);
 }
 
 function normalizeAnswerForSafetyBelt(answer) {
@@ -76,7 +100,11 @@ export function isMisclassifiedFetchAsRevise(parsed) {
 }
 
 export function parseDevTeamQaCommand(text) {
-  return parseQaReply(text) || parseQaReplyTrailingCode(text);
+  return (
+    parseQaNewReplyReviseCommand(text) ||
+    parseQaReply(text) ||
+    parseQaReplyTrailingCode(text)
+  );
 }
 
 /**

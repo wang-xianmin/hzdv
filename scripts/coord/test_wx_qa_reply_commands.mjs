@@ -5,6 +5,7 @@ import {
   parseQaReplyTrailingCode,
   isMisclassifiedFetchAsRevise,
   parseDevTeamQaCommand,
+  parseQaNewReplyReviseCommand,
 } from "../../functions/lib/wx-qa-reply.js";
 
 const fetchCases = [
@@ -22,19 +23,37 @@ for (const s of fetchCases) {
   assert.ok(f && f.code === 45, "fetch fail: " + s);
 }
 
+assert.deepEqual(parseFetchFullTextCommand("67原文"), { code: 67 });
+
 assert.equal(parseFetchFullTextCommand("45 价格改为 199"), null);
 
-assert.equal(parseQaReply("45 新答案").code, 45);
-assert.equal(parseQaReply("45 新答案").answer, "新答案");
-assert.equal(parseQaReplyTrailingCode("新答案 45").answer, "新答案");
+assert.equal(parseDevTeamQaCommand("45 新答案"), null);
+assert.equal(parseQaReplyTrailingCode("新答案 45"), null);
 
-assert.equal(parseQaReply("45 价格改为 199").answer, "价格改为 199");
 assert.equal(parseDevTeamQaCommand("45 价格改为 199").code, 45);
+assert.equal(parseDevTeamQaCommand("45 价格改为 199").answer, "价格改为 199");
 
 assert.equal(isMisclassifiedFetchAsRevise(parseQaReply("45：全文")), true);
 assert.equal(isMisclassifiedFetchAsRevise(parseQaReply("45：全文。")), true);
 assert.equal(isMisclassifiedFetchAsRevise(parseQaReply("45 新答案")), false);
 
 assert.equal(parseQaReplyTrailingCode("答案正文45"), null);
+
+const expected = { code: 67, answer: "价格改为199" };
+assert.deepEqual(parseDevTeamQaCommand("67新回复：价格改为199"), expected);
+assert.deepEqual(parseDevTeamQaCommand("67新回答：价格改为199"), expected);
+assert.deepEqual(parseQaNewReplyReviseCommand("67新回复：价格改为199"), expected);
+assert.deepEqual(parseQaNewReplyReviseCommand("67新回答：价格改为199"), expected);
+
+assert.equal(parseDevTeamQaCommand("67新回复："), null);
+assert.equal(parseDevTeamQaCommand("67新回答："), null);
+
+assert.deepEqual(parseDevTeamQaCommand("67 新回复：价格改为199"), expected);
+assert.deepEqual(parseDevTeamQaCommand("67新回复:价格改为199"), expected);
+assert.deepEqual(parseDevTeamQaCommand("67 新回答：价格改为199"), expected);
+assert.deepEqual(parseDevTeamQaCommand("67新回答:价格改为199"), expected);
+
+assert.deepEqual(parseDevTeamQaCommand("新回复：价格改为199 67"), expected);
+assert.deepEqual(parseDevTeamQaCommand("新回答：价格改为199 67"), expected);
 
 console.log("test_wx_qa_reply_commands.mjs OK");
