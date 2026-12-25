@@ -19,6 +19,8 @@ import { resolveGenerateProxy } from "./route-mode.js";
 import {
   userExplicitOfficialIntent,
   inferVendorEntitiesFromContext,
+  inferVendorEntitiesFromMessage,
+  resolveVendorsForCoerce,
   isJunkOfficialEntity,
   defaultOfficialQueries,
   normalizePlannerEntity,
@@ -511,13 +513,19 @@ export async function runWebResearchPlanner(env, ctx, deps) {
   }
 }
 
-export { normalizePlannerEntity, isJunkOfficialEntity, inferVendorEntitiesFromContext };
+export {
+  normalizePlannerEntity,
+  isJunkOfficialEntity,
+  inferVendorEntitiesFromContext,
+  inferVendorEntitiesFromMessage,
+  resolveVendorsForCoerce,
+} from "./official-web-discover.js";
 
 export function coerceOfficialPlanAfterPlanner(plan, ctx) {
   const message = String((ctx && ctx.message) || "");
   const history = (ctx && ctx.history) || [];
   const uiLang = (ctx && ctx.uiLang) || "zh";
-  const vendors = inferVendorEntitiesFromContext(message, history);
+  const vendors = resolveVendorsForCoerce(message, history);
   const explicit = userExplicitOfficialIntent(message, history);
   const seed =
     plan && typeof plan === "object"

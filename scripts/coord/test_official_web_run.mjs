@@ -54,7 +54,11 @@ assert.ok(webPack.results.length <= 8);
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isLikelyOfficialDiscoverResult } from "../../agent/functions/lib/official-web-run.js";
+import {
+  isLikelyOfficialDiscoverResult,
+  buildDiscoverOfficialQueries,
+} from "../../agent/functions/lib/official-web-run.js";
+import { collectBrandDiscoverPhrases } from "../../agent/functions/lib/official-web-discover.js";
 
 const root2 = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const runSrc = fs.readFileSync(
@@ -109,7 +113,16 @@ assert.equal(
     title: "Ling official",
     content: "inclusionAI",
   }),
-  true
+  true,
+  "inclusionai×Ling must pass via brand alias"
+);
+assert.equal(
+  isLikelyOfficialDiscoverResult("awamihasaling.org", "Ling-3.1-flash", {
+    title: "Ling official",
+    content: "ling",
+  }),
+  false,
+  "substring ling in awamihasaling must not pass segment gate"
 );
 assert.equal(
   isLikelyOfficialDiscoverResult("threejs.org", "three", {
@@ -124,6 +137,22 @@ assert.equal(
     content: "three",
   }),
   false
+);
+
+
+const lingPhrases = collectBrandDiscoverPhrases(
+  "上 Ling 官网看看",
+  [
+    { role: "user", content: "Qwen 官网定价多少" },
+    { role: "assistant", content: "通义千问官网…" },
+  ],
+  ["Ling"]
+);
+assert.ok(!/inclusion/i.test(lingPhrases.join(" ")), "blob must not add inclusion via collectBrand alone");
+const lingQueries = buildDiscoverOfficialQueries("Ling", lingPhrases);
+assert.ok(
+  lingQueries.some((q) => /inclusionai/i.test(q)),
+  "Ling discover must include inclusionAI query even when user only says Ling"
 );
 
 console.log("test_official_web_run.mjs OK");

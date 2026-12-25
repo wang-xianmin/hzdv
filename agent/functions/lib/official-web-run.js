@@ -16,7 +16,9 @@ import {
   balanceOfficialWebCtxSections,
 } from "./official-web-ctx.js";
 import {
+  domainAsciiTokenMatch,
   domainMatchesEntityBrand,
+  officialDiscoverQueriesForEntity,
   isBlockedDiscoverPair,
   isJunkOfficialEntity,
   collectBrandDiscoverPhrases,
@@ -74,7 +76,7 @@ export function isLikelyOfficialDiscoverResult(domain, entity, result) {
   const tokens = extractEntityAsciiTokens(ent);
   let domainRelated = false;
   if (tokens.length) {
-    domainRelated = tokens.some((tok) => dom.includes(tok));
+    domainRelated = tokens.some((tok) => domainAsciiTokenMatch(dom, tok));
   }
   if (!domainRelated) {
     domainRelated = domainMatchesEntityBrand(dom, ent, textRaw);
@@ -85,7 +87,7 @@ export function isLikelyOfficialDiscoverResult(domain, entity, result) {
       OFFICIAL_TEXT_KW.test(textRaw) ||
       domainMatchesEntityBrand(dom, ent, textRaw);
     if (!textHit) {
-      const needSnippet = !tokens.some((tok) => dom.includes(tok));
+      const needSnippet = !tokens.some((tok) => domainAsciiTokenMatch(dom, tok));
       if (
         needSnippet &&
         !(
@@ -144,12 +146,19 @@ export function officialStepTimeoutMs(budget, hasMaterial, maxMs = 8000) {
 
 async function discoverFromTavilyPack(env, ent, budget, opts, pack) {
   if (!pack.ok || !pack.results.length) return null;
+  const passing = [];
   for (const r of pack.results) {
     const host = extractPublicHttpsHost(r.url);
     if (!host) continue;
     const dom = normalizeOfficialDomain(host);
     if (!dom) continue;
     if (!isLikelyOfficialDiscoverResult(dom, ent, r)) continue;
+    const textRaw = officialResultText(r);
+    const brandHit = domainMatchesEntityBrand(dom, ent, textRaw) ? 1 : 0;
+    passing.push({ r, dom, brandHit });
+  }
+  passing.sort((a, b) => b.brandHit - a.brandHit);
+  for (const { r, dom } of passing) {
     const dohTmo = officialStepTimeoutMs(budget, false, 2500);
     if (dohTmo < 400) break;
     const v = await validatePublicHostname(dom, {
@@ -162,17 +171,35 @@ async function discoverFromTavilyPack(env, ent, budget, opts, pack) {
   return null;
 }
 
+export function buildDiscoverOfficialQueries(entity, brandPhrases) {
+  const ent = String(entity || "").trim().slice(0, 80);
+  const queries = [];
+  const seenQ = new Set();
+  function pushQuery(q) {
+    const s = String(q || "").trim().slice(0, 200);
+    const k = s.toLowerCase();
+    if (!s || seenQ.has(k) || queries.length >= 3) return;
+    seenQ.add(k);
+    queries.push(s);
+  }
+  if (!ent) return queries;
+  pushQuery(ent + " official website");
+  for (const ph of officialDiscoverQueriesForEntity(ent)) {
+    pushQuery(ph + " official website");
+  }
+  const extra = Array.isArray(brandPhrases) ? brandPhrases : [];
+  for (const phrase of extra) {
+    pushQuery(String(phrase || "").trim() + " official website");
+  }
+  return queries;
+}
+
 export async function discoverOfficialDomain(env, entity, budget, opts) {
   const ent = String(entity || "").trim().slice(0, 80);
   const searchTmo = officialStepTimeoutMs(budget, false, 8000);
   if (!ent || searchTmo < OFFICIAL_MIN_STEP_MS) return { ok: false, error: "budget" };
   if (isJunkOfficialEntity(ent, null)) return { ok: false, error: "discover_invalid" };
-  const queries = [ent + " official website"];
-  const extra = (opts && opts.brandPhrases) || [];
-  for (const phrase of extra) {
-    const ph = String(phrase || "").trim();
-    if (ph && queries.length < 3) queries.push(ph + " official website");
-  }
+  const queries = buildDiscoverOfficialQueries(ent, opts && opts.brandPhrases);
   for (const q of queries) {
     const tmo = officialStepTimeoutMs(budget, false, 8000);
     if (tmo < OFFICIAL_MIN_STEP_MS) break;
