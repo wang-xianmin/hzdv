@@ -13,9 +13,10 @@ import { MASK_CLASS_A, PERSIST_MIN_UA_TIER } from "./agent-session.js";
 import { writeAdminAudit } from "./agent-chat-store.js";
 
 export const WX_NOTIFY_TEMPLATE_ID_DEFAULT = "uJJfsDsMiUSzPv8tn8pxOozm29AR3Y9gBlzWd2JJ9So";
-const NOTIFY_LINK = "https://hzdv.net/";
 const QUESTION_VALUE_MAX = 28;
 const ANSWER_MAX = 200;
+const NOTIFY_CUSTOM_MAX_BYTES = 2048;
+const NOTIFY_CUSTOM_TRUNC_SUFFIX = "…（已截断）";
 const QA_SEQ_KEY = "wxqa:seq";
 const QA_CODE_PREFIX = "wxqa:n:";
 const QA_CODE_TTL = 30 * 24 * 3600;
@@ -139,7 +140,6 @@ function sendTemplate(env, kv, openid, data) {
   return postMp(env, kv, "message/template/send", {
     touser: openid,
     template_id: env.WX_NOTIFY_TEMPLATE_ID || WX_NOTIFY_TEMPLATE_ID_DEFAULT,
-    url: NOTIFY_LINK,
     data,
   });
 }
@@ -150,6 +150,113 @@ export function sendCustomText(env, kv, openid, content) {
     msgtype: "text",
     text: { content: String(content || "") },
   });
+}
+
+function utf8ByteLength(str) {
+  return new TextEncoder().encode(String(str || "")).length;
+}
+
+function buildNotifyCustomUsage(code) {
+  return (
+    "用法：复制上方「原回复」修改后，按「" +
+    code +
+    " 新答案」发回（勿以【" +
+    code +
+    "】或整段粘贴开头）。点击服务通知不会打开网站。"
+  );
+}
+
+function assembleNotifyCustomBody(code, q, aLine) {
+  return (
+    "编号：" +
+    code +
+    "\n问题：" +
+    q +
+    "\n原回复：" +
+    aLine +
+    "\n\n" +
+    buildNotifyCustomUsage(code)
+  );
+}
+
+function buildNotifyCustomBody(code, qa) {
+  const q0 = String((qa && qa.question) || "").trim();
+  let a0 = String((qa && qa.reply_text) || "").trim();
+  if (!a0) a0 = "（无）";
+
+  let body = assembleNotifyCustomBody(code, q0, a0);
+  if (utf8ByteLength(body) <= NOTIFY_CUSTOM_MAX_BYTES) return body;
+
+  let q = q0;
+  let a = a0;
+  let aLine = a;
+  let needTruncSuffix = false;
+
+  let aChars = Array.from(a);
+  while (
+    aChars.length > 0 &&
+    utf8ByteLength(assembleNotifyCustomBody(code, q, aChars.join(""))) > NOTIFY_CUSTOM_MAX_BYTES
+  ) {
+    aChars.pop();
+    needTruncSuffix = true;
+  }
+  a = aChars.join("");
+
+  if (!needTruncSuffix && utf8ByteLength(assembleNotifyCustomBody(code, q, a)) <= NOTIFY_CUSTOM_MAX_BYTES) {
+    return assembleNotifyCustomBody(code, q, a);
+  }
+
+  if (needTruncSuffix || utf8ByteLength(assembleNotifyCustomBody(code, q, a)) > NOTIFY_CUSTOM_MAX_BYTES) {
+    needTruncSuffix = true;
+    aLine = a + NOTIFY_CUSTOM_TRUNC_SUFFIX;
+    body = assembleNotifyCustomBody(code, q, aLine);
+    if (utf8ByteLength(body) <= NOTIFY_CUSTOM_MAX_BYTES) return body;
+
+    aChars = Array.from(a);
+    while (
+      aChars.length > 0 &&
+      utf8ByteLength(assembleNotifyCustomBody(code, q, aChars.join("") + NOTIFY_CUSTOM_TRUNC_SUFFIX)) >
+        NOTIFY_CUSTOM_MAX_BYTES
+    ) {
+      aChars.pop();
+    }
+    a = aChars.join("");
+    aLine = a + NOTIFY_CUSTOM_TRUNC_SUFFIX;
+    body = assembleNotifyCustomBody(code, q, aLine);
+    if (utf8ByteLength(body) <= NOTIFY_CUSTOM_MAX_BYTES) return body;
+  }
+
+  let qChars = Array.from(q);
+  while (
+    qChars.length > 0 &&
+    utf8ByteLength(assembleNotifyCustomBody(code, qChars.join(""), aLine)) > NOTIFY_CUSTOM_MAX_BYTES
+  ) {
+    qChars.pop();
+  }
+  q = qChars.join("");
+  body = assembleNotifyCustomBody(code, q, aLine);
+  if (utf8ByteLength(body) > NOTIFY_CUSTOM_MAX_BYTES) return null;
+  return body;
+}
+
+async function writeWxNotifyCustomFailedAudit(d1, env, qaId, code, openid, detail) {
+  const openid_tail = String(openid || "").slice(-6);
+  const noteObj = {
+    wx_code: code,
+    openid_tail,
+  };
+  if (detail && detail.errcode != null) noteObj.errcode = detail.errcode;
+  if (detail && detail.error) noteObj.error = String(detail.error).slice(0, 200);
+  const note = JSON.stringify(noteObj).slice(0, 480);
+  await writeAdminAudit(d1, {
+    admin_phone: String((env && env.MAINTENANCE_ADMIN_PHONE) || "wx-notify"),
+    action: "wx_notify_custom_send_failed",
+    target_type: "qa",
+    target_id: String(qaId),
+    ip: "",
+    user_agent: "",
+    note,
+  }).catch(() => {});
 }
 
 export async function allocQaCode(kv, qaId) {
@@ -220,7 +327,10 @@ export async function notifyDevTeamOfNewQuestion(env, kv, d1, qa) {
     answer: { value: a ? (a.length > ANSWER_MAX ? a.slice(0, ANSWER_MAX) + "…" : a) : "（无）" },
     hint: {
       value:
-        "要发布标准答，直接回复：" + code + " 加空格再写答案" + attachNote,
+        "复制完整原回复，修改后按「" +
+        code +
+        " 空格 新答案」发回本对话框（勿整段粘贴回复）。点击通知不会打开网站。" +
+        attachNote,
     },
     category: { value: CATEGORY_LABEL[qa.category] || qa.category || "其他" },
     mode: { value: MODE_LABEL[qa.answer_mode] || qa.answer_mode || "未知" },
@@ -229,12 +339,39 @@ export async function notifyDevTeamOfNewQuestion(env, kv, d1, qa) {
   };
 
   let sent = 0;
+  let custom_sent = 0;
   const failed = [];
+  const custom_failed = [];
+  const customBody = buildNotifyCustomBody(code, qa);
   for (const openid of openids) {
     try {
       const j = await sendTemplate(env, kv, openid, data);
-      if (j && j.errcode === 0) sent++;
-      else failed.push(j && j.errcode != null ? j.errcode : "no_response");
+      if (j && j.errcode === 0) {
+        sent++;
+        if (!customBody) {
+          custom_failed.push({ openid_tail: String(openid).slice(-6), errcode: "body_too_long" });
+          await writeWxNotifyCustomFailedAudit(d1, env, qa.id, code, openid, {
+            errcode: "body_too_long",
+          });
+          continue;
+        }
+        try {
+          const cj = await sendCustomText(env, kv, openid, customBody);
+          if (cj && cj.errcode === 0) {
+            custom_sent++;
+          } else {
+            const errcode = cj && cj.errcode != null ? cj.errcode : "no_response";
+            custom_failed.push({ openid_tail: String(openid).slice(-6), errcode });
+            await writeWxNotifyCustomFailedAudit(d1, env, qa.id, code, openid, { errcode });
+          }
+        } catch (e) {
+          const error = String((e && e.message) || e);
+          custom_failed.push({ openid_tail: String(openid).slice(-6), error });
+          await writeWxNotifyCustomFailedAudit(d1, env, qa.id, code, openid, { error });
+        }
+      } else {
+        failed.push(j && j.errcode != null ? j.errcode : "no_response");
+      }
     } catch (e) {
       failed.push(String((e && e.message) || e));
     }
@@ -259,6 +396,10 @@ export async function notifyDevTeamOfNewQuestion(env, kv, d1, qa) {
       note: note.slice(0, 2000),
     }).catch(() => {});
   }
-  console.log("[wx-notify]", qa.id, JSON.stringify({ recipients: openids.length, sent, failed, code }));
-  return { recipients: openids.length, sent, failed, code };
+  console.log(
+    "[wx-notify]",
+    qa.id,
+    JSON.stringify({ recipients: openids.length, sent, custom_sent, failed, custom_failed, code })
+  );
+  return { recipients: openids.length, sent, custom_sent, failed, custom_failed, code };
 }
