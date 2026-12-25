@@ -324,7 +324,7 @@ export async function deleteEnterpriseQa(d1, id) {
 }
 
 function mapQaRow(r) {
-  return {
+  const out = {
     id: r.id,
     created_at: Number(r.created_at) || 0,
     session_id: r.session_id || "",
@@ -356,6 +356,10 @@ function mapQaRow(r) {
     deleted_at: r.deleted_at != null ? Number(r.deleted_at) : null,
     updated_at: r.updated_at != null ? Number(r.updated_at) : Number(r.created_at) || 0,
   };
+  if (r.insert_seq != null && r.insert_seq !== "") {
+    out.insert_seq = Number(r.insert_seq) || 0;
+  }
+  return out;
 }
 
 function mapGoldRow(r) {
@@ -378,28 +382,44 @@ function mapGoldRow(r) {
   };
 }
 
-export async function listEnterpriseQa(d1, opts) {
-  await ensureAgentQaTables(d1);
-  const limit = Math.min(100, Math.max(1, Number(opts && opts.limit) || 50));
+function enterpriseQaListFilters(opts) {
+  let mainFilter = "";
+  let subFilter = "";
+  const binds = [];
+  if (!(opts && opts.include_deleted)) {
+    mainFilter += " AND deleted_at IS NULL";
+    subFilter += " AND q2.deleted_at IS NULL";
+  }
   const status = opts && opts.review_status ? normalizeReviewStatus(opts.review_status) : "";
   const category = opts && opts.category ? normalizeCategory(opts.category) : "";
-
-  let sql = `SELECT * FROM agent_enterprise_qa WHERE 1=1`;
-  const binds = [];
-  if (!(opts && opts.include_deleted)) sql += ` AND deleted_at IS NULL`;
   if (status) {
-    sql += ` AND review_status = ?`;
+    mainFilter += " AND review_status = ?";
+    subFilter += " AND q2.review_status = ?";
     binds.push(status);
   }
   if (category && category !== "other") {
-    sql += ` AND category = ?`;
+    mainFilter += " AND category = ?";
+    subFilter += " AND q2.category = ?";
     binds.push(category);
   } else if (opts && opts.category === "other") {
-    sql += ` AND category = 'other'`;
+    mainFilter += " AND category = 'other'";
+    subFilter += " AND q2.category = 'other'";
   }
-  sql += ` ORDER BY created_at DESC LIMIT ?`;
-  binds.push(limit);
+  return { mainFilter, subFilter, binds };
+}
 
+export async function listEnterpriseQa(d1, opts) {
+  await ensureAgentQaTables(d1);
+  const limit = Math.min(100, Math.max(1, Number(opts && opts.limit) || 50));
+  const { mainFilter, subFilter, binds: filterBinds } = enterpriseQaListFilters(opts);
+  const sql =
+    `SELECT agent_enterprise_qa.*,` +
+    `(SELECT COUNT(*) FROM agent_enterprise_qa q2 WHERE 1=1${subFilter}` +
+    ` AND (q2.created_at < agent_enterprise_qa.created_at` +
+    ` OR (q2.created_at = agent_enterprise_qa.created_at AND q2.id < agent_enterprise_qa.id))) + 1` +
+    ` AS insert_seq FROM agent_enterprise_qa WHERE 1=1${mainFilter}` +
+    ` ORDER BY created_at DESC, id DESC LIMIT ?`;
+  const binds = filterBinds.concat(filterBinds).concat([limit]);
   const stmt = d1.prepare(sql);
   const rs = await stmt.bind(...binds).all();
   return ((rs && rs.results) || []).map(mapQaRow);
