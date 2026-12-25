@@ -179,7 +179,7 @@ function assembleNotifyCustomBody(code, q, aLine) {
   );
 }
 
-function buildNotifyCustomBody(code, qa) {
+export function buildNotifyCustomBody(code, qa) {
   const q0 = String((qa && qa.question) || "").trim();
   let a0 = String((qa && qa.reply_text) || "").trim();
   if (!a0) a0 = "（无）";
@@ -327,9 +327,15 @@ export async function notifyDevTeamOfNewQuestion(env, kv, d1, qa) {
     answer: { value: a ? (a.length > ANSWER_MAX ? a.slice(0, ANSWER_MAX) + "…" : a) : "（无）" },
     hint: {
       value:
-        "复制完整原回复，修改后按「" +
+        "模板仅摘要。查看原文：全文 " +
         code +
-        " 空格 新答案」发回本对话框（勿整段粘贴回复）。点击通知不会打开网站。" +
+        "、" +
+        code +
+        " 全文等（有无空格均可）；修订：" +
+        code +
+        " 空格 答案正文，或 答案正文 空格 " +
+        code +
+        "。" +
         attachNote,
     },
     category: { value: CATEGORY_LABEL[qa.category] || qa.category || "其他" },
