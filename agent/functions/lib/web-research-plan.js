@@ -16,6 +16,13 @@ import {
   parseHttpUrl,
 } from "./official-web-guard.js";
 import { resolveGenerateProxy } from "./route-mode.js";
+import {
+  userExplicitOfficialIntent,
+  inferVendorEntitiesFromContext,
+  isJunkOfficialEntity,
+  defaultOfficialQueries,
+  normalizePlannerEntity,
+} from "./official-web-discover.js";
 
 export const PLANNER_TIMEOUT_MS = 12000;
 export const PLANNER_RETRY_MIN_MS = 1500;
@@ -503,3 +510,101 @@ export async function runWebResearchPlanner(env, ctx, deps) {
     };
   }
 }
+
+export { normalizePlannerEntity, isJunkOfficialEntity, inferVendorEntitiesFromContext };
+
+export function coerceOfficialPlanAfterPlanner(plan, ctx) {
+  const message = String((ctx && ctx.message) || "");
+  const history = (ctx && ctx.history) || [];
+  const uiLang = (ctx && ctx.uiLang) || "zh";
+  const vendors = inferVendorEntitiesFromContext(message, history);
+  const explicit = userExplicitOfficialIntent(message, history);
+  const seed =
+    plan && typeof plan === "object"
+      ? plan
+      : {
+          strategy: "general",
+          entity: "",
+          official_domain: "",
+          official_urls: [],
+          queries: [],
+          steps: [],
+          reason: "",
+        };
+  const junkOrEmpty = isJunkOfficialEntity(seed.entity, { message, history });
+
+  const noteZh =
+    "② 服务端：明示官网，覆盖 planner " + String(seed.strategy || "general");
+  const noteEn =
+    "② Server: explicit official → override planner " + String(seed.strategy || "general");
+  const note = uiLang === "en" ? noteEn : noteZh;
+
+  function buildSubPlan(entity) {
+    const queries =
+      Array.isArray(seed.queries) && seed.queries.filter(Boolean).length >= 2
+        ? seed.queries.slice(0, 3)
+        : defaultOfficialQueries(entity);
+    return {
+      strategy: "official",
+      entity,
+      official_domain: "",
+      official_urls: [],
+      queries,
+      steps: seed.steps || [],
+      reason: seed.reason || "",
+    };
+  }
+
+  function officialMulti(vendorList, reasonTag) {
+    const plans = vendorList.slice(0, 4).map((v) => buildSubPlan(v));
+    return {
+      coerced: true,
+      note,
+      webPlan: {
+        strategy: "official_multi",
+        entity: plans.map((x) => x.entity).join(", "),
+        official_domain: "",
+        official_urls: [],
+        queries: [],
+        steps: seed.steps || [],
+        reason: reasonTag || seed.reason || "",
+        plans,
+        domains: [],
+        result_hosts: [],
+      },
+    };
+  }
+
+  if (vendors.length >= 2) {
+    if (junkOrEmpty || seed.strategy === "general" || explicit) {
+      return officialMulti(vendors, "multi-vendor");
+    }
+    if (seed.strategy === "official" && !junkOrEmpty) {
+      const ent = String(seed.entity || "").toLowerCase();
+      const hit = vendors.filter((v) => ent.includes(String(v).toLowerCase()));
+      if (hit.length < vendors.length) return officialMulti(vendors, "infer-multi");
+    }
+  }
+
+  if (vendors.length === 1 && (explicit || junkOrEmpty) && seed.strategy === "general") {
+    return { coerced: true, note, webPlan: buildSubPlan(vendors[0]) };
+  }
+
+  if (seed.strategy === "official" && junkOrEmpty && vendors.length === 1) {
+    return { coerced: true, note, webPlan: buildSubPlan(vendors[0]) };
+  }
+
+  if (explicit && !vendors.length && seed.strategy === "general") {
+    return {
+      coerced: false,
+      note:
+        uiLang === "en"
+          ? "② Server: explicit official but no vendor anchor → general"
+          : "② 服务端：明示官网但未抽出厂商 → 保持全站",
+      webPlan: { ...seed, strategy: "general" },
+    };
+  }
+
+  return { coerced: false, webPlan: { ...seed } };
+}
+

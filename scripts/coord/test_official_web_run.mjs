@@ -103,4 +103,27 @@ assert.equal(
 assert.equal(isLikelyOfficialDiscoverResult("", "OpenRouter", orTitle), false);
 assert.equal(isLikelyOfficialDiscoverResult("openrouter.ai", "", orTitle), false);
 
+
+assert.equal(
+  isLikelyOfficialDiscoverResult("inclusionai.com", "Ling-3.1-flash", {
+    title: "Ling official",
+    content: "inclusionAI",
+  }),
+  true
+);
+assert.equal(
+  isLikelyOfficialDiscoverResult("threejs.org", "three", {
+    title: "three.js official",
+    content: "",
+  }),
+  false
+);
+assert.equal(
+  isLikelyOfficialDiscoverResult("threejs.org", "三者的官网", {
+    title: "Official",
+    content: "three",
+  }),
+  false
+);
+
 console.log("test_official_web_run.mjs OK");

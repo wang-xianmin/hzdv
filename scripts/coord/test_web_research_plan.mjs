@@ -12,6 +12,9 @@ import {
   runWebResearchPlanner,
   pickWebPlannerTargets,
   prioritizeWebPlannerTargets,
+  coerceOfficialPlanAfterPlanner,
+  isJunkOfficialEntity,
+  inferVendorEntitiesFromContext,
 } from "../../agent/functions/lib/web-research-plan.js";
 import { WEBSEARCH_TOTAL_MS } from "../../agent/functions/api/llm-websearch.js";
 import { POLICY_MODEL_IDS } from "../../agent/functions/lib/model-policy.js";
@@ -22,6 +25,22 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 assert.ok(PLANNER_TIMEOUT_MS > 8000 && PLANNER_TIMEOUT_MS <= 12000);
 assert.ok(PLANNER_RETRY_MIN_MS >= 1500);
 assert.ok(WEBSEARCH_TOTAL_MS >= 25000 && WEBSEARCH_TOTAL_MS <= 30000);
+
+assert.equal(isJunkOfficialEntity("", { message: "x" }), true);
+assert.equal(isJunkOfficialEntity("三者的价格", { message: "Qwen GLM MiniMax" }), true);
+const inferredVendors = inferVendorEntitiesFromContext(
+  "到三者官网查 Qwen GLM MiniMax 价格",
+  []
+);
+assert.ok(inferredVendors.length >= 2);
+const coercedPlan = coerceOfficialPlanAfterPlanner(
+  { strategy: "general", entity: "three", queries: [], steps: [], reason: "" },
+  { message: "请到官网查 Qwen 和 GLM 定价", history: [], uiLang: "zh" }
+);
+assert.ok(coercedPlan.coerced);
+assert.equal(coercedPlan.webPlan.strategy, "official_multi");
+
+
 
 const basePlan = {
   strategy: "general",
