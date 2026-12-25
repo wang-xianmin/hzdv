@@ -1,11 +1,10 @@
 /**
- * 开发小组在测试号对话框回复「编号 + 标准答案」→ 写入企业问答并直接发布为标准答
+ * 开发小组在测试号对话框回复「编号 + 标准答案」→ 仅写入企业问答修订（不直接发布黄金问答）
  */
 import { readWxuIndex } from "./wx-index.js";
 import { readKvUser } from "./kv-secure.js";
 import { isDevTeamMember, resolveQaCode, sendCustomText } from "./wx-notify.js";
-import { getEnterpriseQa, updateEnterpriseQaReview, publishQaFromReview } from "./agent-qa-d1.js";
-import { indexQaGold } from "./catalog-vectorize.js";
+import { getEnterpriseQa, updateEnterpriseQaReview } from "./agent-qa-d1.js";
 
 const REPLY_RE = /^(?:【(\d{1,6})】\s*[:：,，、.。]?|(\d{1,6})\s*[:：,，、.。\s])\s*([\s\S]{2,})$/;
 
@@ -18,7 +17,7 @@ export function parseQaReply(text) {
 }
 
 /**
- * @returns {Promise<{ skipped?: string, published?: string, vector_error?: string }>}
+ * @returns {Promise<{ skipped?: string, revised?: string }>}
  */
 export async function handleDevTeamReply(env, kv, d1, openid, text) {
   if (!kv || !d1 || !openid) return { skipped: "no_binding" };
@@ -34,7 +33,7 @@ export async function handleDevTeamReply(env, kv, d1, openid, text) {
 
   const parsed = parseQaReply(text);
   if (!parsed) {
-    await reply("要发布标准答，请按「编号 空格 标准答案」回复，例如：7 我们的注射装置支持顶部注射");
+    await reply("请按「编号 空格 标准答案」回复，例如：7 我们的注射装置支持顶部注射");
     return { skipped: "format" };
   }
   const qaId = await resolveQaCode(kv, parsed.code);
@@ -50,18 +49,12 @@ export async function handleDevTeamReply(env, kv, d1, openid, text) {
     corrected_reply: parsed.answer,
     review_note: "微信回答：" + who,
   });
-  const gold = await publishQaFromReview(d1, qa.id, {});
-  let vector_error = "";
-  try {
-    await indexQaGold(env, gold);
-  } catch (e) {
-    vector_error = String((e && e.message) || e);
-  }
   const qShort = String(qa.question || "").slice(0, 40);
   await reply(
-    vector_error
-      ? "已发布【" + parsed.code + "】标准答（" + qShort + "），但向量回灌失败：" + vector_error
-      : "已发布【" + parsed.code + "】为标准答：" + qShort
+    "已写入企业问答修订、尚未发布黄金问答。请到系统运维→企业问答点「发布回灌」。【" +
+      parsed.code +
+      "】" +
+      qShort
   );
-  return { published: gold && gold.id, vector_error };
+  return { revised: String(qa.id) };
 }
