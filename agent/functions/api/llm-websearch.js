@@ -34,8 +34,14 @@ import {
   WEB_CTX_HARD_CAP,
   clampWebCtx,
   buildOfficialWebPack,
+  assembleWebCtxHardCap,
 } from "../lib/official-web-ctx.js";
 import { clientCountryFromRequest } from "../lib/route-mode.js";
+import {
+  resolveWebIntelLevel,
+  buildWebIntelLevel2SupplementaryQuery,
+} from "../lib/web-intel-level.js";
+import { formatWebContext } from "../lib/tavily.js";
 
 export const WEBSEARCH_TOTAL_MS = 28000;
 
@@ -198,6 +204,49 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
   };
 }
 
+
+
+async function maybeApplyWebIntelLevel2Supplementary(
+  env,
+  message,
+  webPlan,
+  runCtx,
+  general,
+  afterOfficialFallback
+) {
+  if (!afterOfficialFallback || !general) return general;
+  if (general.skipped === "search_failed") return general;
+  if (resolveWebIntelLevel(runCtx.systemSettings) !== 2) return general;
+  const planForQuery =
+    webPlan && typeof webPlan === "object" ? webPlan : { entity: "" };
+  const query = buildWebIntelLevel2SupplementaryQuery(message, planForQuery);
+  const msg = String(message || "").trim();
+  if (!query || String(query).trim() === msg) return general;
+  if (!runCtx.budget.canSpend(3000)) return general;
+
+  const supPack = await searchTavily(env, query, {
+    maxResults: runCtx.maxResults,
+    searchDepth: runCtx.searchDepth,
+    timeoutMs: Math.min(10000, runCtx.budget.remaining()),
+    rules: runCtx.refineRules,
+  });
+  if (!supPack.ok) {
+    runCtx.notes.push(
+      runCtx.uiLang === "en"
+        ? "② Supplementary Tavily failed"
+        : "② 档2 补搜失败"
+    );
+    return general;
+  }
+  appendTavilyNotes(supPack, runCtx.uiLang, runCtx.searchDepth, runCtx.notes);
+  const baseCtx = general.webCtx || "";
+  const supSection = formatWebContext(supPack, runCtx.replyLang);
+  const webCtx = assembleWebCtxHardCap(
+    [baseCtx, supSection].filter(Boolean),
+    WEB_CTX_HARD_CAP
+  );
+  return Object.assign({}, general, { webCtx });
+}
 async function executeGeneralOnly(env, message, ctx) {
   const pack = await runGeneralTavily(env, message, ctx);
   if (!pack.ok) {
@@ -308,6 +357,21 @@ export async function onRequest(context) {
   }
 
   const ss = body.systemSettings || body.system_settings || {};
+  if (resolveWebIntelLevel(ss) === 0) {
+    notes.push(
+      uiLang === "en"
+        ? "② Web search disabled (webIntelLevel=0)"
+        : "② 联网已关闭（webIntelLevel=0）"
+    );
+    return jsonResponse({
+      success: true,
+      phase: "websearch",
+      skipped: "web_off",
+      webCtx: "",
+      webSearch: null,
+      notes,
+    });
+  }
   const maxResults = clampInt(ss.tavilyMaxResults, 1, 10, 5);
   const depthFlag = ss.tavilySearchDepth;
   const searchDepth =
@@ -489,7 +553,15 @@ export async function onRequest(context) {
       officialHandled = true;
     }
 
-    const general = await executeGeneralOnly(env, message, runCtx);
+    let general = await executeGeneralOnly(env, message, runCtx);
+    general = await maybeApplyWebIntelLevel2Supplementary(
+      env,
+      message,
+      webPlan,
+      runCtx,
+      general,
+      officialHandled
+    );
     notes.push(
       uiLang === "en"
         ? "Step 2/3 web search done → next: generate"
@@ -517,7 +589,15 @@ export async function onRequest(context) {
     );
     try {
       if (budget.canSpend(3000)) {
-        const general = await executeGeneralOnly(env, message, runCtx);
+        let general = await executeGeneralOnly(env, message, runCtx);
+        general = await maybeApplyWebIntelLevel2Supplementary(
+          env,
+          message,
+          webPlan,
+          runCtx,
+          general,
+          officialHandled
+        );
         notes.push(
           uiLang === "en"
             ? "Step 2/3 web search done → next: generate"

@@ -110,6 +110,7 @@ import {
   searchTavily,
   tavilyConfigured,
 } from "../lib/tavily.js";
+import { resolveWebIntelLevel } from "../lib/web-intel-level.js";
 import { createSseResponse } from "../lib/sse.js";
 import { appendSrvBuildMark } from "../lib/build-stamp.js";
 import {
@@ -1028,6 +1029,18 @@ async function resolveWebContext(env, message, replyLang, opts) {
     };
   }
   const ss = (opts && opts.systemSettings) || {};
+  if (resolveWebIntelLevel(ss) === 0) {
+    return {
+      webCtx: "",
+      pack: null,
+      used: false,
+      skipped: "web_off",
+      note:
+        replyLang === "en"
+          ? "Web search disabled (webIntelLevel=0)"
+          : "联网已关闭（webIntelLevel=0）",
+    };
+  }
   const maxResults = ss.tavilyMaxResults;
   const depthFlag = ss.tavilySearchDepth;
   const searchDepth =

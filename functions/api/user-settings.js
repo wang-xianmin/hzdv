@@ -33,6 +33,8 @@ const DEFAULT_SETTINGS = {
   tavilyMaxResults: 5,
   /** Tavily：0=basic，1=advanced */
   tavilySearchDepth: 0,
+  /** 0关联网 / 1现网 Tavily+官网 / 2最聪明（默认） */
+  webIntelLevel: 2,
   /** 1=AI 助手气泡显示意图/调用跟踪；0=不显示 */
   llmShowPipelineTrace: 0,
   /** 1=强制模拟③生成墙钟失败（测失败恢复）；0=正常 */
@@ -70,6 +72,12 @@ function mergeSettings(saved) {
     out.asrMicMode = legacy === 0 ? 0 : 1;
   }
   return out;
+}
+
+function clampWebIntelLevel(v, fallback) {
+  var n = parseInt(v, 10);
+  if (n === 0 || n === 1) return n;
+  return fallback != null ? fallback : 2;
 }
 
 function clampInt(v, min, max, fallback) {
@@ -137,6 +145,7 @@ function sanitizeIncoming(incoming) {
       1,
       base.tavilySearchDepth
     ),
+    webIntelLevel: clampWebIntelLevel(incoming.webIntelLevel, base.webIntelLevel),
     llmShowPipelineTrace: clampInt(
       incoming.llmShowPipelineTrace,
       0,
