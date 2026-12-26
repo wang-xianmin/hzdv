@@ -86,16 +86,16 @@ function formatOpenFailedBlock(urls, uiLang) {
 }
 
 export function appendOpenFailedUrlBlock(webCtx, url, uiLang) {
+  const raw = String(webCtx || "");
   const parsed = parseHttpUrl(String(url || ""), "");
   const canonical = parsed ? parsed.url : String(url || "").trim();
-  if (!canonical) return String(webCtx || "");
+  if (!canonical) return raw;
 
-  const base = stripIntelTransientBlocks(webCtx);
-  const existing = parseOpenFailedUrls(base);
+  const existing = parseOpenFailedUrls(raw);
   if (!existing.includes(canonical)) existing.push(canonical);
   const deduped = [...new Set(existing)].slice(0, MAX_OPEN_FAILED_URLS);
   const block = formatOpenFailedBlock(deduped, uiLang);
-  const body = stripOpenFailedBlock(base);
+  const body = stripIntelTransientBlocks(raw);
   return assembleIntelWebCtx([block, body].filter(Boolean), WEB_CTX_HARD_CAP);
 }
 

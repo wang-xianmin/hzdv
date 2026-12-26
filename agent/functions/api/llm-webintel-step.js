@@ -213,12 +213,18 @@ export async function onRequest(context) {
           })
         );
       }
-      await putWebIntelLoop(kv, loop);
+      loop.webCtx = applyInsufficientPrefixIfNeeded(
+        loop.webCtx,
+        uiLang,
+        loop.message,
+        true
+      );
+      await deleteWebIntelLoop(kv, loopId);
       return jsonResponse(
         stepPayload(loop, {
           continueLoop: false,
           lastPhase: "decide",
-          decision: { action: "stop" },
+          decision: { action: "stop", reason: "decision_failed" },
           error: "decision_failed",
           notes,
         })
@@ -250,6 +256,12 @@ export async function onRequest(context) {
 
     if (loop.stepCount >= MAX_EXTRA_STEPS) {
       loop.pendingDecision = null;
+      loop.webCtx = applyInsufficientPrefixIfNeeded(
+        loop.webCtx,
+        uiLang,
+        loop.message,
+        true
+      );
       await deleteWebIntelLoop(kv, loopId);
       notes.push(
         uiLang === "en"
@@ -343,8 +355,15 @@ export async function onRequest(context) {
     loop.pendingDecision = null;
     loop.stepCount = (Number(loop.stepCount) || 0) + 1;
     const atLimit = loop.stepCount >= MAX_EXTRA_STEPS;
-    if (atLimit) await deleteWebIntelLoop(kv, loopId);
-    else await putWebIntelLoop(kv, loop);
+    if (atLimit) {
+      loop.webCtx = applyInsufficientPrefixIfNeeded(
+        loop.webCtx,
+        uiLang,
+        loop.message,
+        true
+      );
+      await deleteWebIntelLoop(kv, loopId);
+    } else await putWebIntelLoop(kv, loop);
     return jsonResponse(
       stepPayload(loop, {
         continueLoop: !atLimit && !isLoopExpired(loop),
@@ -419,8 +438,15 @@ export async function onRequest(context) {
     loop.pendingDecision = null;
     loop.stepCount = (Number(loop.stepCount) || 0) + 1;
     const atLimit = loop.stepCount >= MAX_EXTRA_STEPS;
-    await putWebIntelLoop(kv, loop);
-    if (atLimit) await deleteWebIntelLoop(kv, loopId);
+    if (atLimit) {
+      loop.webCtx = applyInsufficientPrefixIfNeeded(
+        loop.webCtx,
+        uiLang,
+        loop.message,
+        true
+      );
+      await deleteWebIntelLoop(kv, loopId);
+    } else await putWebIntelLoop(kv, loop);
     return jsonResponse(
       stepPayload(loop, {
         continueLoop: !atLimit && !isLoopExpired(loop),
