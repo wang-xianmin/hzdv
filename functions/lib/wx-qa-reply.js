@@ -13,7 +13,7 @@ import { getEnterpriseQa, updateEnterpriseQaReview } from "./agent-qa-d1.js";
 
 export const WX_QA_FORMAT_HELP =
   "查看原文（拉取，例 67）：67原文、原文67、全文 67、45全文 等八种（有无空格均可）。" +
-  "提交修订（可照抄）：67新回复：正文、67新回答：正文。" +
+  "提交修订（可照抄）：67新回复：正文、67新回答：正文、67新答复：正文。" +
   "亦可用：编号 空格 正文，或 正文 空格 编号。不必用「」包住口令。";
 
 const REPLY_RE = /^(?:【(\d{1,6})】\s*[:：,，、.。]?|(\d{1,6})\s*[:：,，、.。\s])\s*([\s\S]{2,})$/;
@@ -25,8 +25,8 @@ const FETCH_PATTERNS = [
   /^(?:全文|原文)(\d{1,6})\s*$/u,
 ];
 
-const NEW_REPLY_CODE_FIRST_RE = /^(\d{1,6})\s*(新回复|新回答)\s*[:：]\s*([\s\S]*)$/u;
-const NEW_REPLY_TRAILING_RE = /^(新回复|新回答)\s*[:：]\s*([\s\S]+?)\s+(\d{1,6})\s*$/u;
+const NEW_REPLY_CODE_FIRST_RE = /^(\d{1,6})\s*(新回复|新回答|新答复)\s*[:：]\s*([\s\S]*)$/u;
+const NEW_REPLY_TRAILING_RE = /^(新回复|新回答|新答复)\s*[:：]\s*([\s\S]+?)\s+(\d{1,6})\s*$/u;
 
 function normalizeIncomingText(text) {
   return String(text || "")
@@ -39,7 +39,7 @@ function normalizeIncomingText(text) {
 /** 修订正文：剥前缀后须 ≥2 字，否则调用方返回 null */
 export function stripReviseAnswerBody(answer) {
   let s = String(answer || "").trim();
-  s = s.replace(/^(新回复|新回答|新答案)\s*[:：]?\s*/u, "");
+  s = s.replace(/^(新回复|新回答|新答复|新答案)\s*[:：]?\s*/u, "");
   s = s.replace(/^(标准答案|标准答|答案)\s*[:：]?\s*/u, "");
   return s.trim();
 }
