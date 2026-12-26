@@ -2502,7 +2502,9 @@
         return runWebIntelLoopAfterWebsearch(
           webPack,
           reqBody,
-          null
+          null,
+          postJsonCall,
+          mergeNotesCall
         ).then(function (loopInfo) {
           allNotes = mergeNotesCall(allNotes, loopInfo.notes || []);
           return streamChat(
@@ -2538,7 +2540,7 @@
   }
 
 
-  function runWebIntelLoopAfterWebsearch(webPack, reqBody, abortSignal) {
+  function runWebIntelLoopAfterWebsearch(webPack, reqBody, abortSignal, postJsonFn, mergeNotesFn) {
     var wj = (webPack && webPack.j) || webPack || {};
   var webCtx = typeof wj.webCtx === "string" ? wj.webCtx : "";
   var loop = wj.webIntelLoop;
@@ -2561,16 +2563,12 @@
     return typeof j.stepCount === "number" ? j.stepCount : null;
   }
   function mergeLoopNotes(n, more) {
-    return typeof mergeNotes === "function"
-      ? mergeNotes(n, more || [])
-      : typeof mergeNotesCall === "function"
-        ? mergeNotesCall(n, more || [])
-        : (n || []).concat(more || []);
+    return mergeNotesFn(n, more || []);
   }
   function runDecide() {
     if (abortSignal && abortSignal.aborted) return Promise.resolve(null);
     if (Date.now() - t0 >= maxWall) return Promise.resolve(null);
-    return postJson("/api/llm-webintel-step", {
+    return postJsonFn("/api/llm-webintel-step", {
       phone: reqBody.phone,
       message: reqBody.message,
       lang: reqBody.lang,
@@ -2590,7 +2588,7 @@
       var action = decision.action || (j.action && j.action) || "stop";
       if (action === "stop" || j.continueLoop === false) return res;
       if (action === "search" && decision.query) {
-        return postJson("/api/llm-webintel-step", {
+        return postJsonFn("/api/llm-webintel-step", {
           phone: reqBody.phone,
           message: reqBody.message,
           lang: reqBody.lang,
@@ -2608,7 +2606,7 @@
         });
       }
       if (action === "open" && decision.url) {
-        return postJson("/api/llm-webintel-step", {
+        return postJsonFn("/api/llm-webintel-step", {
           phone: reqBody.phone,
           message: reqBody.message,
           lang: reqBody.lang,
@@ -4021,7 +4019,13 @@
               )).then(function (webPack) {
                 var wj = (webPack && webPack.j) || {};
                 allNotes = mergeNotes(allNotes, wj.notes);
-                return runWebIntelLoopAfterWebsearch(webPack, reqBody, null).then(
+                return runWebIntelLoopAfterWebsearch(
+                  webPack,
+                  reqBody,
+                  null,
+                  postJson,
+                  mergeNotes
+                ).then(
                   function (loopInfo) {
                     allNotes = mergeNotes(allNotes, loopInfo.notes || []);
                     if (loopInfo.webCtx) webCtx = loopInfo.webCtx;
@@ -4274,7 +4278,9 @@
                   return runWebIntelLoopAfterWebsearch(
                     webPack,
                     reqBody,
-                    null
+                    null,
+                    postJson,
+                    mergeNotes
                   ).then(function (loopInfo) {
                     return {
                       webCtx:
