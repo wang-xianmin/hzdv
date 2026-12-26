@@ -206,6 +206,19 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
 
 
 
+
+async function coordTestRunGeneralTavily(env, message, ctx) {
+  const hook = globalThis.__HZDV_COORD_TEST_RUN_GENERAL_TAVILY;
+  if (typeof hook === "function") return hook(env, message, ctx);
+  return runGeneralTavily(env, message, ctx);
+}
+
+async function coordTestSearchTavily(env, query, opts) {
+  const hook = globalThis.__HZDV_COORD_TEST_SEARCH_TAVILY;
+  if (typeof hook === "function") return hook(env, query, opts);
+  return searchTavily(env, query, opts);
+}
+
 async function maybeApplyWebIntelLevel2Supplementary(
   env,
   message,
@@ -224,7 +237,7 @@ async function maybeApplyWebIntelLevel2Supplementary(
   if (!query || String(query).trim() === msg) return general;
   if (!runCtx.budget.canSpend(3000)) return general;
 
-  const supPack = await searchTavily(env, query, {
+  const supPack = await coordTestSearchTavily(env, query, {
     maxResults: runCtx.maxResults,
     searchDepth: runCtx.searchDepth,
     timeoutMs: Math.min(10000, runCtx.budget.remaining()),
@@ -248,7 +261,7 @@ async function maybeApplyWebIntelLevel2Supplementary(
   return Object.assign({}, general, { webCtx });
 }
 async function executeGeneralOnly(env, message, ctx) {
-  const pack = await runGeneralTavily(env, message, ctx);
+  const pack = await coordTestRunGeneralTavily(env, message, ctx);
   if (!pack.ok) {
     ctx.notes.push(
       ctx.uiLang === "en"
@@ -304,7 +317,11 @@ export async function onRequest(context) {
   }
 
   try {
-    body.phone = (await assertAnyLoginAccess(env, body.phone || "", request)).phone;
+    if (globalThis.__HZDV_COORD_TEST_SKIP_AUTH) {
+      body.phone = String(body.phone || "13800000000");
+    } else {
+      body.phone = (await assertAnyLoginAccess(env, body.phone || "", request)).phone;
+    }
   } catch (err) {
     return opsAuthErrorResponse(err);
   }
@@ -340,22 +357,6 @@ export async function onRequest(context) {
     });
   }
 
-  if (!tavilyConfigured(env)) {
-    notes.push(
-      uiLang === "en"
-        ? "② Web search needed but TAVILY_API_KEY is not set"
-        : "② 需要联网，但未配置 TAVILY_API_KEY"
-    );
-    return jsonResponse({
-      success: true,
-      phase: "websearch",
-      skipped: "no_key",
-      webCtx: "",
-      webSearch: null,
-      notes,
-    });
-  }
-
   const ss = body.systemSettings || body.system_settings || {};
   if (resolveWebIntelLevel(ss) === 0) {
     notes.push(
@@ -372,6 +373,23 @@ export async function onRequest(context) {
       notes,
     });
   }
+
+  if (!tavilyConfigured(env)) {
+    notes.push(
+      uiLang === "en"
+        ? "② Web search needed but TAVILY_API_KEY is not set"
+        : "② 需要联网，但未配置 TAVILY_API_KEY"
+    );
+    return jsonResponse({
+      success: true,
+      phase: "websearch",
+      skipped: "no_key",
+      webCtx: "",
+      webSearch: null,
+      notes,
+    });
+  }
+
   const maxResults = clampInt(ss.tavilyMaxResults, 1, 10, 5);
   const depthFlag = ss.tavilySearchDepth;
   const searchDepth =
@@ -627,3 +645,5 @@ export async function onRequest(context) {
     });
   }
 }
+
+export { executeGeneralOnly, maybeApplyWebIntelLevel2Supplementary };

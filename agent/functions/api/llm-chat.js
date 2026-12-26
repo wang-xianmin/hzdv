@@ -1016,18 +1016,6 @@ async function resolveWebContext(env, message, replyLang, opts) {
   if (!want) {
     return { webCtx: "", pack: null, used: false, skipped: "not_needed" };
   }
-  if (!tavilyConfigured(env)) {
-    return {
-      webCtx: "",
-      pack: null,
-      used: false,
-      skipped: "no_key",
-      note:
-        replyLang === "en"
-          ? "Web search needed but TAVILY_API_KEY is not set"
-          : "问题可能需要联网，但未配置 TAVILY_API_KEY",
-    };
-  }
   const ss = (opts && opts.systemSettings) || {};
   if (resolveWebIntelLevel(ss) === 0) {
     return {
@@ -1039,6 +1027,18 @@ async function resolveWebContext(env, message, replyLang, opts) {
         replyLang === "en"
           ? "Web search disabled (webIntelLevel=0)"
           : "联网已关闭（webIntelLevel=0）",
+    };
+  }
+  if (!tavilyConfigured(env)) {
+    return {
+      webCtx: "",
+      pack: null,
+      used: false,
+      skipped: "no_key",
+      note:
+        replyLang === "en"
+          ? "Web search needed but TAVILY_API_KEY is not set"
+          : "问题可能需要联网，但未配置 TAVILY_API_KEY",
     };
   }
   const maxResults = ss.tavilyMaxResults;
@@ -1102,6 +1102,8 @@ async function resolveWebContext(env, message, replyLang, opts) {
           "ms）",
   };
 }
+
+export { resolveWebContext };
 
 /**
  * 真实上游 host（与 openai-compat.js 的 upstreamErrorHost 同源）：
