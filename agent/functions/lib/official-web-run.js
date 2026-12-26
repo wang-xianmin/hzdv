@@ -33,6 +33,7 @@ import {
 export const GENERAL_FALLBACK_RESERVE_MS = 4000;
 export const OFFICIAL_MIN_STEP_MS = 1500;
 export const OFFICIAL_FETCH_MAX_MS = 7000;
+export const OFFICIAL_MAX_DIRECT_ATTEMPTS = 4;
 
 
 const OFFICIAL_ENTITY_STOPWORDS = new Set([
@@ -395,7 +396,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
     plan.official_urls,
     allResults,
     domain,
-    2
+    OFFICIAL_MAX_DIRECT_ATTEMPTS
   );
   let direct = null;
   const fetchDeadline = officialOpDeadlineMs(budget, hasMaterial);
@@ -455,7 +456,13 @@ export async function runOfficialWebPath(env, plan, ctx) {
     if (directSection) {
       directSection = domainLine + "\n\n" + directSection;
     } else if (searchSection) {
-      const disclaimer = formatOfficialNoDirectDisclaimer(uiLang);
+      let disclaimer = formatOfficialNoDirectDisclaimer(uiLang);
+      if (!direct && candidates.length) {
+        disclaimer +=
+          uiLang === "en"
+            ? " All direct-read candidates failed (empty/JS-only pages)."
+            : " 直读候选均未读到正文。";
+      }
       searchSection = disclaimer + "\n\n" + domainLine + "\n\n" + searchSection;
     }
   }

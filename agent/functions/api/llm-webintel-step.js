@@ -16,6 +16,13 @@ import {
   parseOfficialDomainFromWebCtx,
   filterTavilyPackByOfficialDomain,
 } from "../lib/official-web-ctx.js";
+import {
+  appendOpenFailedUrlBlock,
+  applyInsufficientPrefixIfNeeded,
+  assembleIntelWebCtx,
+  stripWebIntelInsufficientMark,
+} from "../lib/intel-webctx-prefix.js";
+import { enforceIntelDecisionGuard } from "../lib/web-intel-material-hints.js";
 import { clientCountryFromRequest } from "../lib/route-mode.js";
 import { decideWebIntelNextStep } from "../lib/web-intel-level-decide.js";
 import {
@@ -152,9 +159,61 @@ export async function onRequest(context) {
       uiLang,
       systemSettings: ss,
       country,
+      stepCount: Number(loop.stepCount) || 0,
+      maxSteps: MAX_EXTRA_STEPS,
     });
 
     if (!decided.ok) {
+      loop.stepCount = (Number(loop.stepCount) || 0) + 1;
+      const atLimit =
+        loop.stepCount >= MAX_EXTRA_STEPS || isLoopExpired(loop);
+      if (atLimit) {
+        loop.webCtx = applyInsufficientPrefixIfNeeded(
+          loop.webCtx,
+          uiLang,
+          loop.message,
+          true
+        );
+        await deleteWebIntelLoop(kv, loopId);
+        return jsonResponse(
+          stepPayload(loop, {
+            continueLoop: false,
+            lastPhase: "decide",
+            decision: { action: "stop", reason: "decision_failed" },
+            error: "decision_failed",
+            notes,
+          })
+        );
+      }
+      const fallback = enforceIntelDecisionGuard({
+        decision: { action: "stop", reason: "decision_failed" },
+        message: loop.message,
+        webCtx: loop.webCtx,
+        stepCount: loop.stepCount,
+        maxSteps: MAX_EXTRA_STEPS,
+      });
+      if (fallback.action === "search" || fallback.action === "open") {
+        loop.pendingDecision = {
+          action: fallback.action,
+          query: fallback.query || "",
+          url: fallback.url || "",
+        };
+        await putWebIntelLoop(kv, loop);
+        return jsonResponse(
+          stepPayload(loop, {
+            continueLoop: true,
+            lastPhase: "decide",
+            decision: {
+              action: fallback.action,
+              query: fallback.query || "",
+              url: fallback.url || "",
+              reason: fallback.reason || "",
+            },
+            notes,
+          })
+        );
+      }
+      await putWebIntelLoop(kv, loop);
       return jsonResponse(
         stepPayload(loop, {
           continueLoop: false,
@@ -169,6 +228,12 @@ export async function onRequest(context) {
     loop.stepCount = (Number(loop.stepCount) || 0) + 1;
     if (decided.action === "stop") {
       loop.pendingDecision = null;
+      loop.webCtx = applyInsufficientPrefixIfNeeded(
+        loop.webCtx,
+        uiLang,
+        loop.message,
+        true
+      );
       await deleteWebIntelLoop(kv, loopId);
       return jsonResponse(
         stepPayload(loop, {
@@ -267,7 +332,9 @@ export async function onRequest(context) {
       );
     }
 
-    const section = formatWebContext(pack, uiLang === "en" ? "en" : "zh");
+    const section = formatWebContext(pack, uiLang === "en" ? "en" : "zh", {
+      context: "intel_step",
+    });
     const merged = assembleWebCtxHardCap(
       [String(loop.webCtx || ""), section].filter(Boolean),
       WEB_CTX_HARD_CAP
@@ -298,14 +365,37 @@ export async function onRequest(context) {
       focusText: loop.message,
     });
     if (!opened.ok || (opened.text && isJsShellText(opened.text))) {
+      loop.webCtx = appendOpenFailedUrlBlock(loop.webCtx, gotU, uiLang);
+      loop.webCtx = stripWebIntelInsufficientMark(loop.webCtx);
       loop.pendingDecision = null;
-      await putWebIntelLoop(kv, loop);
+      loop.stepCount = (Number(loop.stepCount) || 0) + 1;
+      const atLimitOpen =
+        loop.stepCount >= MAX_EXTRA_STEPS || isLoopExpired(loop);
       notes.push(
         uiLang === "en" ? "② Step open failed" : "② 分步打开失败"
       );
+      if (atLimitOpen) {
+        loop.webCtx = applyInsufficientPrefixIfNeeded(
+          loop.webCtx,
+          uiLang,
+          loop.message,
+          true
+        );
+        await deleteWebIntelLoop(kv, loopId);
+        return jsonResponse(
+          stepPayload(loop, {
+            continueLoop: false,
+            lastPhase: "open",
+            decision: { action: "stop", reason: "open_failed" },
+            error: opened.error || "open_failed",
+            notes,
+          })
+        );
+      }
+      await putWebIntelLoop(kv, loop);
       return jsonResponse(
         stepPayload(loop, {
-          continueLoop: false,
+          continueLoop: true,
           lastPhase: "open",
           error: opened.error || "open_failed",
           notes,
@@ -319,8 +409,10 @@ export async function onRequest(context) {
       text: opened.text || "",
     };
     const directSection = formatOfficialDirectSection(directRow, uiLang);
-    const merged = assembleWebCtxHardCap(
-      [String(loop.webCtx || ""), directSection].filter(Boolean),
+    const merged = assembleIntelWebCtx(
+      [directSection, stripWebIntelInsufficientMark(String(loop.webCtx || ""))].filter(
+        Boolean
+      ),
       WEB_CTX_HARD_CAP
     );
     loop.webCtx = merged;

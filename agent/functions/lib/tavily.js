@@ -810,10 +810,11 @@ export async function searchTavily(env, query, opts) {
 }
 
 /** 拼进 system / user 的检索材料（控制长度） */
-export function formatWebContext(pack, replyLang) {
+export function formatWebContext(pack, replyLang, opts) {
   if (!pack || !pack.results || !pack.results.length) return "";
   const lines = [];
   const en = replyLang === "en";
+  const intel = opts && opts.context === "intel_step";
   const via =
     pack.source === "hn"
       ? "Hacker News API"
@@ -822,16 +823,28 @@ export function formatWebContext(pack, replyLang) {
         : pack.source === "bloomberg"
           ? "Bloomberg RSS"
           : "Tavily";
-  lines.push(
-    en
-      ? "CURRENT materials (via " +
-        via +
-        "). These ARE the latest/front-page items to report. Copy each title and URL verbatim. Do not say materials are empty."
-      : "【当前联网材料·来源：" +
-        via +
-        "】下列即为最新/首页热门。请用中文汇报：中文译名 + 原文标题 + 原样 URL。" +
-        "URL 必须逐字符复制。禁止说材料为空或没有今天的新闻。"
-  );
+  if (intel) {
+    lines.push(
+      en
+        ? "Step research materials (via " +
+          via +
+          "). Copy titles/URLs verbatim. Say if materials cannot answer the question."
+        : "【分步调研材料·来源：" +
+          via +
+          "】摘录标题与 URL；若不足以回答问题可说明材料不足。"
+    );
+  } else {
+    lines.push(
+      en
+        ? "CURRENT materials (via " +
+          via +
+          "). These ARE the latest/front-page items to report. Copy each title and URL verbatim. Do not say materials are empty."
+        : "【当前联网材料·来源：" +
+          via +
+          "】下列即为最新/首页热门。请用中文汇报：中文译名 + 原文标题 + 原样 URL。" +
+          "URL 必须逐字符复制。禁止说材料为空或没有今天的新闻。"
+    );
+  }
   lines.push("Query: " + (pack.query || ""));
   pack.results.forEach((r, i) => {
     lines.push(
