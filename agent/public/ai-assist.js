@@ -2499,20 +2499,32 @@
       ).then(function (webPack) {
         var wj = (webPack && webPack.j) || {};
         allNotes = mergeNotesCall(allNotes, wj.notes || []);
-        return streamChat(
-          Object.assign({}, reqBody, {
-            intent: intentObj,
-            plan: plan,
-            webProvided: true,
-            webCtx: typeof wj.webCtx === "string" ? wj.webCtx : "",
-            webSkipped: wj.skipped || null,
-            webSearch: wj.webSearch || null,
-            webPack: wj.webPack || null,
-            catalogCandidates: [],
-            candidates_status: "empty",
-          }),
-          allNotes
-        );
+        var abortRef =
+          typeof abortSignal !== "undefined"
+            ? abortSignal
+            : webPack && webPack.abortSignal;
+        return runWebIntelLoopAfterWebsearch(
+          webPack,
+          reqBody,
+          abortRef
+        ).then(function (loopInfo) {
+          allNotes = mergeNotesCall(allNotes, loopInfo.notes || []);
+          return streamChat(
+            Object.assign({}, reqBody, {
+              intent: intentObj,
+              plan: plan,
+              webProvided: true,
+              webCtx:
+                typeof loopInfo.webCtx === "string" ? loopInfo.webCtx : "",
+              webSkipped: loopInfo.webSkipped || wj.skipped || null,
+              webSearch: loopInfo.webSearch || wj.webSearch || null,
+              webPack: loopInfo.webPack || wj.webPack || null,
+              catalogCandidates: [],
+              candidates_status: "empty",
+            }),
+            allNotes
+          );
+        });
       });
     }
     return streamChat(
@@ -2528,6 +2540,108 @@
       allNotes
     );
   }
+
+
+  function runWebIntelLoopAfterWebsearch(webPack, reqBody, abortSignal) {
+    var wj = (webPack && webPack.j) || webPack || {};
+  var webCtx = typeof wj.webCtx === "string" ? wj.webCtx : "";
+  var loop = wj.webIntelLoop;
+  var extraNotes = [];
+  if (!loop || !loop.eligible || !loop.loopId) {
+    return Promise.resolve({
+      webCtx: webCtx,
+      notes: [],
+      webSkipped: wj.skipped || null,
+      webSearch: wj.webSearch || null,
+      webPack: wj.webPack || null,
+    });
+  }
+  var loopId = loop.loopId;
+  var maxSteps = loop.maxExtraSteps || 4;
+  var maxWall = loop.maxLoopWallMs || 90000;
+  var t0 = Date.now();
+  function stepCountFrom(res) {
+    var j = (res && res.j) || {};
+    return typeof j.stepCount === "number" ? j.stepCount : null;
+  }
+  function mergeLoopNotes(n, more) {
+    return typeof mergeNotes === "function"
+      ? mergeNotes(n, more || [])
+      : typeof mergeNotesCall === "function"
+        ? mergeNotesCall(n, more || [])
+        : (n || []).concat(more || []);
+  }
+  function runDecide() {
+    if (abortSignal && abortSignal.aborted) return Promise.resolve(null);
+    if (Date.now() - t0 >= maxWall) return Promise.resolve(null);
+    return postJson("/api/llm-webintel-step", {
+      phone: reqBody.phone,
+      message: reqBody.message,
+      lang: reqBody.lang,
+      loopId: loopId,
+      phase: "decide",
+      systemSettings: reqBody.systemSettings,
+      webCtx: "",
+    }).then(function (res) {
+      if (!res || !res.ok || res.status === 403) return null;
+      var j = res.j || {};
+      if (j.success === false) return null;
+      if (typeof j.webCtx === "string") webCtx = j.webCtx;
+      extraNotes = mergeLoopNotes(extraNotes, j.notes || []);
+      var sc = stepCountFrom(res);
+      if (sc != null && sc >= maxSteps) return res;
+      var decision = j.decision || {};
+      var action = decision.action || (j.action && j.action) || "stop";
+      if (action === "stop" || j.continueLoop === false) return res;
+      if (action === "search" && decision.query) {
+        return postJson("/api/llm-webintel-step", {
+          phone: reqBody.phone,
+          message: reqBody.message,
+          lang: reqBody.lang,
+          loopId: loopId,
+          phase: "search",
+          query: decision.query,
+          systemSettings: reqBody.systemSettings,
+        }).then(function (sres) {
+          if (!sres || !sres.ok || sres.status === 403) return sres;
+          var sj = sres.j || {};
+          if (typeof sj.webCtx === "string") webCtx = sj.webCtx;
+          extraNotes = mergeLoopNotes(extraNotes, sj.notes || []);
+          if (!sj.continueLoop) return sres;
+          return runDecide();
+        });
+      }
+      if (action === "open" && decision.url) {
+        return postJson("/api/llm-webintel-step", {
+          phone: reqBody.phone,
+          message: reqBody.message,
+          lang: reqBody.lang,
+          loopId: loopId,
+          phase: "open",
+          url: decision.url,
+          systemSettings: reqBody.systemSettings,
+        }).then(function (ores) {
+          if (!ores || !ores.ok || ores.status === 403) return ores;
+          var oj = ores.j || {};
+          if (typeof oj.webCtx === "string") webCtx = oj.webCtx;
+          extraNotes = mergeLoopNotes(extraNotes, oj.notes || []);
+          if (!oj.continueLoop) return ores;
+          return runDecide();
+        });
+      }
+      return res;
+    });
+  }
+  return runDecide().then(function () {
+    return {
+      webCtx: webCtx,
+      notes: extraNotes,
+      webSkipped: wj.skipped || null,
+      webSearch: wj.webSearch || null,
+      webPack: wj.webPack || null,
+    };
+  });
+}
 
   function clientContextFields() {
     var out = {};
@@ -3911,14 +4025,20 @@
               )).then(function (webPack) {
                 var wj = (webPack && webPack.j) || {};
                 allNotes = mergeNotes(allNotes, wj.notes);
-                if (wj.webCtx) webCtx = wj.webCtx;
-                if (wantPipelineTrace()) {
-                  messages[thinkingIdx].modelNote = formatPipelineNote({
-                    notes: allNotes,
-                  });
-                  renderThread();
-                }
-                return nextStep();
+                return runWebIntelLoopAfterWebsearch(webPack, reqBody, null).then(
+                  function (loopInfo) {
+                    allNotes = mergeNotes(allNotes, loopInfo.notes || []);
+                    if (loopInfo.webCtx) webCtx = loopInfo.webCtx;
+                    else if (wj.webCtx) webCtx = wj.webCtx;
+                    if (wantPipelineTrace()) {
+                      messages[thinkingIdx].modelNote = formatPipelineNote({
+                        notes: allNotes,
+                      });
+                      renderThread();
+                    }
+                    return nextStep();
+                  }
+                );
               });
             }
 
@@ -4155,13 +4275,22 @@
                       notes: wj.notes || [],
                     };
                   }
-                  return {
-                    webCtx: typeof wj.webCtx === "string" ? wj.webCtx : "",
-                    webSkipped: wj.skipped || null,
-                    notes: wj.notes || [],
-                    webSearch: wj.webSearch || null,
-                    webPack: wj.webPack || null,
-                  };
+                  return runWebIntelLoopAfterWebsearch(
+                    webPack,
+                    reqBody,
+                    abortSignal
+                  ).then(function (loopInfo) {
+                    return {
+                      webCtx:
+                        typeof loopInfo.webCtx === "string"
+                          ? loopInfo.webCtx
+                          : "",
+                      webSkipped: loopInfo.webSkipped || wj.skipped || null,
+                      notes: mergeNotes(wj.notes || [], loopInfo.notes || []),
+                      webSearch: loopInfo.webSearch || wj.webSearch || null,
+                      webPack: loopInfo.webPack || wj.webPack || null,
+                    };
+                  });
                 });
               }
 

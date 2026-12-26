@@ -104,3 +104,5 @@ export function buildWebIntelLevel2SupplementaryQuery(message, plan) {
   if (q === msg) q = q + " 官网 产品";
   return q;
 }
+
+export { decideWebIntelNextStep, DECIDE_TIMEOUT_MS } from "./web-intel-level-decide.js";

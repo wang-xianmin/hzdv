@@ -91,20 +91,12 @@ async function runOfficialFallbackPipeline(webIntelLevel) {
     };
   };
   try {
-    const { executeGeneralOnly, maybeApplyWebIntelLevel2Supplementary } = await import(
+    const { executeGeneralOnly } = await import(
       path("agent/functions/api/llm-websearch.js")
     );
     const env = { TAVILY_API_KEY: "test-key" };
     const runCtx = makeRunCtx({ webIntelLevel, tavilyMaxResults: 5, tavilySearchDepth: 0 });
-    let general = await executeGeneralOnly(env, msgBench, runCtx);
-    general = await maybeApplyWebIntelLevel2Supplementary(
-      env,
-      msgBench,
-      planDual,
-      runCtx,
-      general,
-      true
-    );
+    const general = await executeGeneralOnly(env, msgBench, runCtx);
     return { general, tavilyCalls, webCtx: general.webCtx || "" };
   } finally {
     if (prevGeneral === undefined) delete globalThis.__HZDV_COORD_TEST_RUN_GENERAL_TAVILY;
@@ -121,14 +113,10 @@ assert.ok(level1.webCtx.includes(ORIGINAL_MARKER));
 assert.ok(!level1.webCtx.includes(SUPP_MARKER));
 
 const level2 = await runOfficialFallbackPipeline(2);
-assert.equal(level2.tavilyCalls.length, 2, "level2 general + supplementary");
+assert.equal(level2.tavilyCalls.length, 1, "level2 phase_a same Tavily count as level1");
 assert.equal(level2.tavilyCalls[0].query, msgBench);
-assert.equal(level2.tavilyCalls[0].kind, "general");
-assert.notEqual(level2.tavilyCalls[1].query, msgBench);
-assert.equal(level2.tavilyCalls[1].kind, "supplementary");
-assert.equal(level2.tavilyCalls[1].opts.includeDomains, undefined);
 assert.ok(level2.webCtx.includes(ORIGINAL_MARKER));
-assert.ok(level2.webCtx.includes(SUPP_MARKER));
+assert.ok(!level2.webCtx.includes(SUPP_MARKER));
 
 let websearchTavilyCalls = 0;
 const prevGeneral2 = globalThis.__HZDV_COORD_TEST_RUN_GENERAL_TAVILY;

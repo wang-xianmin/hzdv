@@ -42,6 +42,11 @@ import {
   buildWebIntelLevel2SupplementaryQuery,
 } from "../lib/web-intel-level.js";
 import { formatWebContext } from "../lib/tavily.js";
+import {
+  issueWebIntelLoop,
+  MAX_EXTRA_STEPS,
+  MAX_LOOP_WALL_MS,
+} from "../lib/web-intel-loop-store.js";
 
 export const WEBSEARCH_TOTAL_MS = 28000;
 
@@ -260,6 +265,34 @@ async function maybeApplyWebIntelLevel2Supplementary(
   );
   return Object.assign({}, general, { webCtx });
 }
+
+
+async function attachWebIntelLoopMeta(env, phone, message, systemSettings, payload) {
+  if (!payload || payload.success !== true) return payload;
+  if (resolveWebIntelLevel(systemSettings) !== 2) return payload;
+  const kv = pickKvBinding(env);
+  if (!kv) return payload;
+  const webCtx = typeof payload.webCtx === "string" ? payload.webCtx : "";
+  try {
+    const rec = await issueWebIntelLoop(kv, {
+      phone,
+      message,
+      webCtx,
+    });
+    return Object.assign({}, payload, {
+      webIntelLoop: {
+        eligible: true,
+        loopId: rec.loopId,
+        stepCount: 0,
+        maxExtraSteps: MAX_EXTRA_STEPS,
+        maxLoopWallMs: MAX_LOOP_WALL_MS,
+      },
+    });
+  } catch (e) {
+    return payload;
+  }
+}
+
 async function executeGeneralOnly(env, message, ctx) {
   const pack = await coordTestRunGeneralTavily(env, message, ctx);
   if (!pack.ok) {
@@ -492,7 +525,8 @@ export async function onRequest(context) {
             ? "Step 2/3 web search done → next: generate"
             : "② 搜网完成 → 下一步：生成回答"
         );
-        return jsonResponse({
+        return jsonResponse(
+          await attachWebIntelLoopMeta(env, body.phone, message, ss, {
           success: true,
           phase: "websearch",
           webCtx: multi.webCtx,
@@ -507,7 +541,8 @@ export async function onRequest(context) {
           },
           notes,
           latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
-        });
+        })
+        );
       }
       notes.push(
         uiLang === "en"
@@ -547,7 +582,8 @@ export async function onRequest(context) {
             ? "Step 2/3 web search done → next: generate"
             : "② 搜网完成 → 下一步：生成回答"
         );
-        return jsonResponse({
+        return jsonResponse(
+          await attachWebIntelLoopMeta(env, body.phone, message, ss, {
           success: true,
           phase: "websearch",
           webCtx,
@@ -562,7 +598,8 @@ export async function onRequest(context) {
           },
           notes,
           latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
-        });
+        })
+        );
       }
       notes.push(
         uiLang === "en" ? "② Official path empty → general Tavily" : "② 官网路径无材料 → 回落 Tavily"
@@ -571,22 +608,15 @@ export async function onRequest(context) {
       officialHandled = true;
     }
 
-    let general = await executeGeneralOnly(env, message, runCtx);
-    general = await maybeApplyWebIntelLevel2Supplementary(
-      env,
-      message,
-      webPlan,
-      runCtx,
-      general,
-      officialHandled
-    );
+    const general = await executeGeneralOnly(env, message, runCtx);
     notes.push(
       uiLang === "en"
         ? "Step 2/3 web search done → next: generate"
         : "② 搜网完成 → 下一步：生成回答"
     );
     const webCtx = clampWebCtx(general.webCtx || "");
-    return jsonResponse({
+    return jsonResponse(
+      await attachWebIntelLoopMeta(env, body.phone, message, ss, {
       success: true,
       phase: "websearch",
       skipped: general.skipped,
@@ -597,7 +627,8 @@ export async function onRequest(context) {
       webSearch: general.webSearch,
       notes,
       latencyMs: general.latencyMs,
-    });
+    })
+    );
   } catch (e) {
     console.error("llm-websearch:", e);
     notes.push(
@@ -607,21 +638,14 @@ export async function onRequest(context) {
     );
     try {
       if (budget.canSpend(3000)) {
-        let general = await executeGeneralOnly(env, message, runCtx);
-        general = await maybeApplyWebIntelLevel2Supplementary(
-          env,
-          message,
-          webPlan,
-          runCtx,
-          general,
-          officialHandled
-        );
+        const general = await executeGeneralOnly(env, message, runCtx);
         notes.push(
           uiLang === "en"
             ? "Step 2/3 web search done → next: generate"
             : "② 搜网完成 → 下一步：生成回答"
         );
-        return jsonResponse({
+        return jsonResponse(
+          await attachWebIntelLoopMeta(env, body.phone, message, ss, {
           success: true,
           phase: "websearch",
           skipped: general.skipped || "recovered",
@@ -631,7 +655,8 @@ export async function onRequest(context) {
           notes,
           latencyMs: general.latencyMs,
           error: String((e && e.message) || e),
-        });
+        })
+        );
       }
     } catch (e2) {}
     return jsonResponse({
