@@ -2499,14 +2499,10 @@
       ).then(function (webPack) {
         var wj = (webPack && webPack.j) || {};
         allNotes = mergeNotesCall(allNotes, wj.notes || []);
-        var abortRef =
-          typeof abortSignal !== "undefined"
-            ? abortSignal
-            : webPack && webPack.abortSignal;
         return runWebIntelLoopAfterWebsearch(
           webPack,
           reqBody,
-          abortRef
+          null
         ).then(function (loopInfo) {
           allNotes = mergeNotesCall(allNotes, loopInfo.notes || []);
           return streamChat(
@@ -4278,7 +4274,7 @@
                   return runWebIntelLoopAfterWebsearch(
                     webPack,
                     reqBody,
-                    abortSignal
+                    null
                   ).then(function (loopInfo) {
                     return {
                       webCtx:
