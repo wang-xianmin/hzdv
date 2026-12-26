@@ -12,9 +12,13 @@ import {
   assembleWebCtxHardCap,
   formatOfficialDirectSection,
   formatOfficialSearchSection,
+  formatOfficialDomainLine,
+  formatOfficialNoDirectDisclaimer,
+  filterOfficialSearchPacks,
   WEB_CTX_HARD_CAP,
   balanceOfficialWebCtxSections,
 } from "./official-web-ctx.js";
+import { parseHttpUrl } from "./official-web-guard.js";
 import {
   domainAsciiTokenMatch,
   domainMatchesEntityBrand,
@@ -122,6 +126,29 @@ export class WebsearchBudget {
   canSpend(ms) {
     return this.remaining() >= ms;
   }
+}
+
+
+
+export function listOfficialFetchCandidates(planUrls, searchResults, domain, maxUrls) {
+  const maxN = maxUrls != null ? maxUrls : 2;
+  const out = [];
+  const seen = new Set();
+  function add(raw) {
+    if (out.length >= maxN) return;
+    const p = parseHttpUrl(raw, domain);
+    if (!p) return;
+    const key = String(p.url);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(key);
+  }
+  const first = pickFirstOfficialUrl(planUrls, searchResults, domain);
+  if (first) add(first);
+  for (const u of planUrls || []) add(u);
+  for (const r of searchResults || []) add(r && r.url);
+  if (!out.length && domain) add("https://" + domain + "/");
+  return out.slice(0, maxN);
 }
 
 export function officialHasMaterial(searchPacks, direct) {
@@ -355,52 +382,87 @@ export async function runOfficialWebPath(env, plan, ctx) {
     if (p && p.results) allResults.push(...p.results);
   }
   hasMaterial = officialHasMaterial(searchPacks, null);
-  let fetchUrl = pickFirstOfficialUrl(plan.official_urls, allResults, domain);
-  if (!fetchUrl && domain) {
-    fetchUrl = "https://" + domain + "/";
+  const filterOut = filterOfficialSearchPacks(searchPacks, domain);
+  const filteredSearchPacks = filterOut.packs;
+  if (filterOut.dropped > 0) {
+    notes.push(
+      uiLang === "en"
+        ? "② Official search: dropped " + filterOut.dropped + " off-domain result(s)"
+        : "② 官网检索：丢弃 " + filterOut.dropped + " 条域外结果"
+    );
   }
+  const candidates = listOfficialFetchCandidates(
+    plan.official_urls,
+    allResults,
+    domain,
+    2
+  );
   let direct = null;
   const fetchDeadline = officialOpDeadlineMs(budget, hasMaterial);
-  if (fetchUrl && fetchDeadline) {
+  for (let fi = 0; fi < candidates.length; fi++) {
+    if (budget.remaining() < OFFICIAL_MIN_STEP_MS) break;
+    const fetchUrl = candidates[fi];
+    if (!fetchUrl || !fetchDeadline) break;
     const fetchCap = Math.min(
       OFFICIAL_FETCH_MAX_MS,
       Math.max(0, Math.min(budget.deadline, fetchDeadline) - Date.now())
     );
-    if (fetchCap >= OFFICIAL_MIN_STEP_MS) {
-      const t0 = Date.now();
-      direct = await fetchOfficialPage(fetchUrl, domain, {
-        deadlineMs: Date.now() + fetchCap,
-        fetchImpl: ctx.fetchImpl,
-        focusText: buildOfficialFetchFocus(ctx, plan),
-      });
-      const ms = Date.now() - t0;
-      if (direct.ok) {
-        official.urls = [direct.url];
-        official.fetched = { url: direct.url, fetchedAt: direct.fetchedAt, ms };
-        const homeOnly =
-          !officialHasMaterial(searchPacks, null) && String(direct.url).replace(/\/$/, "") === "https://" + domain;
-        notes.push(
-          uiLang === "en"
-            ? homeOnly
-              ? "② Official homepage read (search empty): 1 page (" + ms + "ms)"
-              : "② Official direct read: 1 page (" + ms + "ms)"
-            : homeOnly
-              ? "② 站内检索空 → 直读官网首页（" + ms + "ms）"
-              : "② 官网直读：1 页（" + ms + "ms）"
-        );
-      } else {
-        notes.push(
-          uiLang === "en"
-            ? "② Official direct read skipped: " + (direct.error || "fail")
-            : "② 官网直读跳过：" + (direct.error || "失败")
-        );
-        direct = null;
-      }
+    if (fetchCap < OFFICIAL_MIN_STEP_MS) break;
+    if (fi > 0) {
+      notes.push(
+        uiLang === "en"
+          ? "② Official direct read retry: " + fetchUrl
+          : "② 官网直读重试：" + fetchUrl
+      );
     }
+    const t0 = Date.now();
+    const attempt = await fetchOfficialPage(fetchUrl, domain, {
+      deadlineMs: Date.now() + fetchCap,
+      fetchImpl: ctx.fetchImpl,
+      focusText: buildOfficialFetchFocus(ctx, plan),
+    });
+    const ms = Date.now() - t0;
+    if (attempt.ok) {
+      direct = attempt;
+      official.urls = [direct.url];
+      official.fetched = { url: direct.url, fetchedAt: direct.fetchedAt, ms };
+      const homeOnly =
+        !officialHasMaterial(searchPacks, null) &&
+        String(direct.url).replace(/\/$/, "") === "https://" + domain;
+      notes.push(
+        uiLang === "en"
+          ? homeOnly
+            ? "② Official homepage read (search empty): 1 page (" + ms + "ms)"
+            : "② Official direct read: 1 page (" + ms + "ms)"
+          : homeOnly
+            ? "② 站内检索空 → 直读官网首页（" + ms + "ms）"
+            : "② 官网直读：1 页（" + ms + "ms）"
+      );
+      break;
+    }
+    notes.push(
+      uiLang === "en"
+        ? "② Official direct read skipped: " + (attempt.error || "fail")
+        : "② 官网直读跳过：" + (attempt.error || "失败")
+    );
+    direct = null;
   }
 
-  const directSection = formatOfficialDirectSection(direct, uiLang);
-  const searchSection = formatOfficialSearchSection(searchPacks, uiLang);
+  const domainLine = formatOfficialDomainLine(domain, uiLang);
+  let directSection = formatOfficialDirectSection(direct, uiLang);
+  let searchSection = formatOfficialSearchSection(filteredSearchPacks, uiLang, domain);
+  if (domainLine) {
+    if (directSection) {
+      directSection = domainLine + "\n\n" + directSection;
+    } else if (searchSection) {
+      const disclaimer = formatOfficialNoDirectDisclaimer(uiLang);
+      searchSection = disclaimer + "\n\n" + domainLine + "\n\n" + searchSection;
+    }
+  }
+  if (!domainLine || (!directSection && !searchSection)) {
+    official.fallback = true;
+    return { ok: false, official, officialSearchPacks: searchPacks, direct };
+  }
   const hasOfficial = !!(directSection || searchSection);
   if (!hasOfficial) {
     official.fallback = true;

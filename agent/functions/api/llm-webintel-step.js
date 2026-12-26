@@ -13,6 +13,8 @@ import {
   WEB_CTX_HARD_CAP,
   assembleWebCtxHardCap,
   formatOfficialDirectSection,
+  parseOfficialDomainFromWebCtx,
+  filterTavilyPackByOfficialDomain,
 } from "../lib/official-web-ctx.js";
 import { clientCountryFromRequest } from "../lib/route-mode.js";
 import { decideWebIntelNextStep } from "../lib/web-intel-level-decide.js";
@@ -229,11 +231,26 @@ export async function onRequest(context) {
     const gotQ = normalizePendingQuery(body.query);
     if (!wantQ || wantQ !== gotQ) return forbidResponse("query_mismatch");
 
-    const pack = await coordTestSearchTavily(env, gotQ, {
+    const officialDom = parseOfficialDomainFromWebCtx(loop.webCtx);
+    const tavilyOpts = {
       maxResults: 5,
       searchDepth: "basic",
       timeoutMs: TAVILY_STEP_MS,
-    });
+    };
+    if (officialDom) tavilyOpts.includeDomains = [officialDom];
+    let pack = await coordTestSearchTavily(env, gotQ, tavilyOpts);
+    if (officialDom && pack && pack.ok) {
+      const before = (pack.results || []).length;
+      pack = filterTavilyPackByOfficialDomain(pack, officialDom);
+      const dropped = before - (pack.results || []).length;
+      if (dropped > 0) {
+        notes.push(
+          uiLang === "en"
+            ? "② Step search: dropped " + dropped + " off-domain (official domain " + officialDom + ")"
+            : "② 分步检索：丢弃 " + dropped + " 条域外（官网域 " + officialDom + "）"
+        );
+      }
+    }
     if (!pack.ok) {
       loop.pendingDecision = null;
       await putWebIntelLoop(kv, loop);

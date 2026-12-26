@@ -1,4 +1,67 @@
+import { normalizeHostname, hostMatchesOfficialDomain } from "./official-web-guard.js";
+
 export const WEB_CTX_HARD_CAP = 3500;
+
+
+
+export function formatOfficialDomainLine(domain, uiLang) {
+  const d = normalizeHostname(domain);
+  if (!d) return "";
+  return uiLang === "en" ? "Official domain: " + d : "官网域：" + d;
+}
+
+export function formatOfficialNoDirectDisclaimer(uiLang) {
+  if (uiLang === "en") {
+    return (
+      "[Web material note] Official page body was not read. [Official site search] below is Tavily in-site snippets only; " +
+      "do not treat snippet model names or “flagship” wording as confirmed official facts."
+    );
+  }
+  return (
+    "【材料说明】未读到官网页面正文。【官网搜索】以下为 Tavily 站内摘要，不得将摘要中的型号或「旗舰」表述为官网已确认事实。"
+  );
+}
+
+export function parseOfficialDomainFromWebCtx(webCtx) {
+  const s = String(webCtx || "");
+  const m = s.match(/官网域：\s*(\S+)/) || s.match(/Official domain:\s*(\S+)/i);
+  if (!m) return "";
+  return normalizeHostname(m[1]);
+}
+
+export function filterTavilyPackByOfficialDomain(pack, officialDomain) {
+  if (!pack || !officialDomain) return pack;
+  const d = normalizeHostname(officialDomain);
+  if (!d) return pack;
+  const results = Array.isArray(pack.results) ? pack.results : [];
+  const kept = [];
+  for (const r of results) {
+    let host = "";
+    try {
+      host = normalizeHostname(new URL(String((r && r.url) || "")).hostname);
+    } catch (e) {
+      continue;
+    }
+    if (hostMatchesOfficialDomain(host, d)) kept.push(r);
+  }
+  return Object.assign({}, pack, { results: kept });
+}
+
+export function filterOfficialSearchPacks(packs, officialDomain) {
+  const list = Array.isArray(packs) ? packs : [];
+  if (!officialDomain) return list;
+  let dropped = 0;
+  const out = [];
+  for (const pack of list) {
+    if (!pack) continue;
+    const before = (pack.results || []).length;
+    const filtered = filterTavilyPackByOfficialDomain(pack, officialDomain);
+    const after = (filtered.results || []).length;
+    dropped += Math.max(0, before - after);
+    out.push(filtered);
+  }
+  return { packs: out, dropped };
+}
 
 export const OFFICIAL_DIRECT_MAX_WITH_SEARCH = 2200;
 export const OFFICIAL_SEARCH_RESERVE_WITH_DIRECT = 1300;
@@ -72,8 +135,14 @@ export function formatOfficialDirectSection(row, uiLang) {
   );
 }
 
-export function formatOfficialSearchSection(packs, uiLang) {
-  const list = Array.isArray(packs) ? packs : [];
+export function formatOfficialSearchSection(packs, uiLang, officialDomain) {
+  const filtered =
+    officialDomain && String(officialDomain).trim()
+      ? filterOfficialSearchPacks(packs, officialDomain).packs
+      : Array.isArray(packs)
+        ? packs
+        : [];
+  const list = filtered;
   if (!list.length) return "";
   const lines = [];
   lines.push(uiLang === "en" ? "[Official site search]" : "【官网搜索】");
@@ -83,6 +152,15 @@ export function formatOfficialSearchSection(packs, uiLang) {
     if (!pack || !pack.ok) continue;
     for (const r of pack.results || []) {
       const url = String((r && r.url) || "");
+      if (officialDomain) {
+        let host = "";
+        try {
+          host = normalizeHostname(new URL(url).hostname);
+        } catch (e) {
+          continue;
+        }
+        if (!hostMatchesOfficialDomain(host, officialDomain)) continue;
+      }
       const key = canonicalOfficialSearchKey(url);
       if (key && seen.has(key)) continue;
       if (key) seen.add(key);
