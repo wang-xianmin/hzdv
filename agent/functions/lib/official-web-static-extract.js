@@ -341,3 +341,18 @@ export function tierRank(tier) {
   if (tier === "snippet") return 1;
   return 0;
 }
+
+/** 仅标题+通用 meta，无正文/日期/feed 条目，不得作唯一直查依据。 */
+export function isPublishQualityWeak(attempt) {
+  if (!attempt || !attempt.ok) return false;
+  if (attempt.materialTier !== "snippet") return false;
+  const vis = Number(attempt.visibleLen ?? attempt.visibleMainArticlePlain) || 0;
+  const body = Number(attempt.ldJsonArticleBodyLen) || 0;
+  if (vis >= 100 || body >= 100) return false;
+  if (maxCalendarDateFromText(attempt.text) != null) return false;
+  if (attempt.feedParsed && /#\d+\s*\|/.test(String(attempt.text || ""))) return false;
+  const src = attempt.extractSources || [];
+  if (!src.length) return true;
+  if (src.some((s) => s === "feed")) return false;
+  return src.every((s) => s === "meta");
+}

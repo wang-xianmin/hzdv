@@ -78,6 +78,8 @@ assert.equal(
 // two-segment list hub without page= is NOT index (rev3: 不扩两段列表)
 assert.equal(isOfficialIndexUrl("https://example.test/blog/list-page"), false);
 
+assert.equal(isOfficialIndexUrl("https://example.test/"), false);
+
 // C: feed CT → index
 assert.ok(isFeedContentType("application/atom+xml"));
 const atom =

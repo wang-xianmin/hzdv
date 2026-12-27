@@ -105,6 +105,6 @@ const out2 = await runOfficialWebPath(
 );
 globalThis.__HZDV_COORD_TEST_OFFICIAL_SEARCH_TAVILY = searchPacksHook;
 assert.ok(gets >= 2);
-assert.match(out2.direct.url, /new-post/);
+assert.ok(/new-post/.test(out2.partialSections.directSection || ""));
 
 console.log("test_official_direct_loop.mjs OK");

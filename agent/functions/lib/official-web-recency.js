@@ -52,7 +52,7 @@ export function hasDeepIdQuery(search) {
   return false;
 }
 
-function lastSegmentLooksLikeId(seg) {
+export function lastSegmentLooksLikeId(seg) {
   const s = String(seg || "");
   if (/^[0-9a-f]{16,}$/i.test(s)) return true;
   if (/^\d{8,}$/.test(s)) return true;
@@ -117,13 +117,12 @@ export function isOfficialIndexUrl(url) {
   if (u.protocol !== "https:" && u.protocol !== "http:") return false;
   const path = u.pathname || "/";
   const segments = path.split("/").filter(Boolean);
-  if (path === "/" || segments.length === 0) return true;
   const params = new URLSearchParams(u.search.startsWith("?") ? u.search.slice(1) : u.search);
   for (const key of params.keys()) {
     const kl = String(key).toLowerCase();
     if (kl === "page" || kl === "p" || kl === "offset") return true;
   }
   if (hasDeepIdQuery(u.search)) return false;
-  if (segments.length <= 1) return true;
+  if (path !== "/" && segments.length === 1) return true;
   return false;
 }

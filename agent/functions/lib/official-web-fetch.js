@@ -378,7 +378,7 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         truncated,
         materialTier,
         extractSources: built.extractSources,
-        visibleLen: built.visibleMainArticlePlain,
+        visibleLen: built.visibleMainArticlePlain, ldJsonArticleBodyLen: built.ldJsonArticleBodyLen, feedParsed: built.feedParsed,
       };
     } catch (e) {
       if (e && e.name === "AbortError") return { ok: false, error: "timeout" };

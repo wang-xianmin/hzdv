@@ -17,6 +17,8 @@ import {
   filterOfficialSearchPacks,
   WEB_CTX_HARD_CAP,
   balanceOfficialWebCtxSections,
+  trimSectionToCap,
+  OFFICIAL_DIRECT_MAX_WITH_SEARCH,
 } from "./official-web-ctx.js";
 import { parseHttpUrl } from "./official-web-guard.js";
 import {
@@ -33,11 +35,14 @@ import {
   buildOfficialSearchQueries,
   sortUrlsByRecencyScore,
   scoreOfficialDirectUrl,
+  hasDeepIdQuery,
+  lastSegmentLooksLikeId,
 } from "./official-web-recency.js";
 import { isQuestionNeedsAuthoritativeAnswer } from "./web-intel-material-hints.js";
 import {
   maxCalendarDateFromText,
   tierRank,
+  isPublishQualityWeak,
 } from "./official-web-static-extract.js";
 
 export const GENERAL_FALLBACK_RESERVE_MS = 4000;
@@ -65,44 +70,131 @@ function computeConflictSwap(allResults, attempt, fi, candidates, budget) {
   );
 }
 
-function pickBestDirectAttempt(attempts) {
-  const list = Array.isArray(attempts) ? attempts : [];
+function compareOfficialDirectAttempts(a, b) {
+  if (!a || !a.ok) return 1;
+  if (!b || !b.ok) return -1;
+  const wA = isPublishQualityWeak(a);
+  const wB = isPublishQualityWeak(b);
+  if (wA !== wB) return wA ? 1 : -1;
+  const da = maxCalendarDateFromText(a.text) || 0;
+  const db = maxCalendarDateFromText(b.text) || 0;
+  if (!wA && da !== db) return db - da;
+  const tr = tierRank(a.materialTier) - tierRank(b.materialTier);
+  if (tr !== 0) return -tr;
+  const sc = scoreOfficialDirectUrl(a.url) - scoreOfficialDirectUrl(b.url);
+  if (sc !== 0) return -sc;
+  if (da !== db) return db - da;
+  const ia = a._loopIdx != null ? a._loopIdx : 0;
+  const ib = b._loopIdx != null ? b._loopIdx : 0;
+  return ib - ia;
+}
+
+function pickPrimaryDirectAttempt(attempts) {
+  const list = (Array.isArray(attempts) ? attempts : []).filter((a) => a && a.ok);
+  if (!list.length) return null;
+  const nonWeak = list.filter((a) => !isPublishQualityWeak(a));
+  const pool = nonWeak.length ? nonWeak : list;
+  const sorted = pool.slice().sort((a, b) => compareOfficialDirectAttempts(a, b));
+  return sorted[0] || null;
+}
+
+function mergeRetainedDirectAttempts(attempts, uiLang) {
+  const seen = new Set();
+  const list = [];
+  for (let i = 0; i < (attempts || []).length; i++) {
+    const a = attempts[i];
+    if (!a || !a.ok || seen.has(a.url)) continue;
+    seen.add(a.url);
+    list.push({ ...a, _loopIdx: i });
+  }
+  list.sort((a, b) => compareOfficialDirectAttempts(a, b));
+  const capped = list.slice(0, OFFICIAL_MAX_DIRECT_ATTEMPTS);
+  const n = capped.length;
+  if (!n) return { section: "", urls: [] };
+  const perCap = Math.max(400, Math.floor(OFFICIAL_DIRECT_MAX_WITH_SEARCH / n));
+  let rows = capped.map((a) => ({
+    a,
+    weak: isPublishQualityWeak(a),
+    part: trimSectionToCap(formatOfficialDirectSection(a, uiLang), perCap),
+  }));
+  let section = rows.map((r) => r.part).join("\n\n---\n\n");
+  while (section.length > OFFICIAL_DIRECT_MAX_WITH_SEARCH && rows.some((r) => r.weak)) {
+    const wi = rows.findIndex((r) => r.weak);
+    rows.splice(wi, 1);
+    section = rows.map((r) => r.part).join("\n\n---\n\n");
+  }
+  if (section.length > OFFICIAL_DIRECT_MAX_WITH_SEARCH) {
+    section = trimSectionToCap(section, OFFICIAL_DIRECT_MAX_WITH_SEARCH);
+  }
+  return { section, urls: rows.map((r) => r.a.url) };
+}
+
+function allAttemptsPublishWeak(attempts) {
+  const oks = (attempts || []).filter((a) => a && a.ok);
+  return oks.length > 0 && oks.every((a) => isPublishQualityWeak(a));
+}
+
+function isDeepPageUrl(url) {
+  try {
+    const u = new URL(String(url || ""));
+    if (hasDeepIdQuery(u.search)) return true;
+    const segs = (u.pathname || "/").split("/").filter(Boolean);
+    return lastSegmentLooksLikeId(segs[segs.length - 1] || "");
+  } catch (e) {
+    return false;
+  }
+}
+
+function pickDeepPageFromSearch(deepUrls, searchResults) {
+  if (!deepUrls || !deepUrls.length) return null;
   let best = null;
-  let bestIdx = -1;
-  list.forEach((a, idx) => {
-    if (!a || !a.ok) return;
-    if (!best) {
-      best = a;
-      bestIdx = idx;
-      return;
+  let bestDate = -1;
+  let bestScore = -1e9;
+  for (const url of deepUrls) {
+    let rowText = url;
+    for (const r of searchResults || []) {
+      if (r && String(r.url).trim() === String(url).trim()) {
+        rowText = [r.title, r.content, r.url].filter(Boolean).join(" ");
+        break;
+      }
     }
-    const tr = tierRank(a.materialTier) - tierRank(best.materialTier);
-    if (tr > 0) {
-      best = a;
-      bestIdx = idx;
-      return;
+    const d = maxCalendarDateFromText(rowText) || 0;
+    const sc = scoreOfficialDirectUrl(url);
+    if (d > bestDate || (d === bestDate && sc > bestScore)) {
+      bestDate = d;
+      bestScore = sc;
+      best = url;
     }
-    if (tr < 0) return;
-    const sc = scoreOfficialDirectUrl(a.url) - scoreOfficialDirectUrl(best.url);
-    if (sc > 0) {
-      best = a;
-      bestIdx = idx;
-      return;
-    }
-    if (sc < 0) return;
-    const da = maxCalendarDateFromText(a.text) || 0;
-    const db = maxCalendarDateFromText(best.text) || 0;
-    if (da > db) {
-      best = a;
-      bestIdx = idx;
-      return;
-    }
-    if (da === db && idx > bestIdx) {
-      best = a;
-      bestIdx = idx;
-    }
-  });
-  return best;
+  }
+  return best || deepUrls[0];
+}
+
+function assembleAuthoritativeCandidates(pool, maxN, searchResults) {
+  const shallowOrdered = sortUrlsByRecencyScore(pool.slice());
+  const deepUrls = pool.filter(isDeepPageUrl);
+  const deepPick = pickDeepPageFromSearch(deepUrls, searchResults);
+  if (!deepPick || !deepUrls.length) {
+    return shallowOrdered.slice(0, maxN);
+  }
+  const out = [];
+  const seen = new Set();
+  function push(u) {
+    if (!u || seen.has(u) || out.length >= maxN) return;
+    seen.add(u);
+    out.push(u);
+  }
+  if (shallowOrdered[0]) push(shallowOrdered[0]);
+  push(deepPick);
+  for (const u of shallowOrdered) {
+    if (out.length >= maxN) break;
+    push(u);
+  }
+  let di = out.indexOf(deepPick);
+  if (di > 1) {
+    out.splice(di, 1);
+    out.splice(Math.min(1, out.length), 0, deepPick);
+  }
+  return out.slice(0, maxN);
 }
 
 const OFFICIAL_ENTITY_STOPWORDS = new Set([
@@ -227,7 +319,7 @@ export function listOfficialFetchCandidates(
   for (const r of searchResults || []) collect(r && r.url);
   if (!pool.length && dom) collect("https://" + dom + "/");
   if (authoritative && pool.length > 1) {
-    return sortUrlsByRecencyScore(pool).slice(0, maxN);
+    return assembleAuthoritativeCandidates(pool, maxN, searchResults);
   }
   const out = [];
   if (first && seen.has(first)) out.push(first);
@@ -540,9 +632,10 @@ export async function runOfficialWebPath(env, plan, ctx) {
         );
         continue;
       }
-      direct = pickBestDirectAttempt(directAttempts) || attempt;
-      official.urls = [direct.url];
-      official.fetched = { url: direct.url, fetchedAt: direct.fetchedAt, ms };
+      direct = pickPrimaryDirectAttempt(directAttempts) || attempt;
+      if (direct) {
+        official.fetched = { url: direct.url, fetchedAt: direct.fetchedAt, ms };
+      }
       const homeOnly =
         !officialHasMaterial(searchPacks, null) &&
         String(direct.url).replace(/\/$/, "") === "https://" + domain;
@@ -564,9 +657,8 @@ export async function runOfficialWebPath(env, plan, ctx) {
     );
   }
   if (!direct && directAttempts.length) {
-    direct = pickBestDirectAttempt(directAttempts);
+    direct = pickPrimaryDirectAttempt(directAttempts);
     if (direct) {
-      official.urls = [direct.url];
       official.fetched = {
         url: direct.url,
         fetchedAt: direct.fetchedAt,
@@ -576,7 +668,21 @@ export async function runOfficialWebPath(env, plan, ctx) {
   }
 
   const domainLine = formatOfficialDomainLine(domain, uiLang);
-  let directSection = formatOfficialDirectSection(direct, uiLang);
+  let directSection = "";
+  if (allAttemptsPublishWeak(directAttempts)) {
+    direct = null;
+    official.directReadEligible = false;
+    official.urls = [];
+  } else if (directAttempts.length) {
+    const merged = mergeRetainedDirectAttempts(directAttempts, uiLang);
+    directSection = merged.section;
+    official.urls = merged.urls;
+    official.directReadEligible = true;
+    direct = pickPrimaryDirectAttempt(directAttempts) || direct;
+  } else {
+    official.directReadEligible = false;
+    official.urls = [];
+  }
   let searchSection = formatOfficialSearchSection(filteredSearchPacks, uiLang, domain, {
     sortByRecencyScore: authoritativeQ,
   });
@@ -588,8 +694,8 @@ export async function runOfficialWebPath(env, plan, ctx) {
       if (!direct && candidates.length) {
         disclaimer +=
           uiLang === "en"
-            ? " All direct-read candidates failed (empty/JS-only pages)."
-            : " 直读候选均未读到正文。";
+            ? " All direct-read candidates failed or only generic page descriptions (no publish body)."
+            : " 直读候选均未读到可引用发布正文（或仅为站点通用描述）。";
       }
       searchSection = disclaimer + "\n\n" + domainLine + "\n\n" + searchSection;
     }
