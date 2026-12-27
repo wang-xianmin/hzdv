@@ -29,6 +29,11 @@ import {
   isJunkOfficialEntity,
   collectBrandDiscoverPhrases,
 } from "./official-web-discover.js";
+import {
+  buildOfficialSearchQueries,
+  sortUrlsByRecencyScore,
+} from "./official-web-recency.js";
+import { isQuestionNeedsAuthoritativeAnswer } from "./web-intel-material-hints.js";
 
 export const GENERAL_FALLBACK_RESERVE_MS = 4000;
 export const OFFICIAL_MIN_STEP_MS = 1500;
@@ -131,24 +136,41 @@ export class WebsearchBudget {
 
 
 
-export function listOfficialFetchCandidates(planUrls, searchResults, domain, maxUrls) {
+export function listOfficialFetchCandidates(
+  planUrls,
+  searchResults,
+  domain,
+  maxUrls,
+  opts
+) {
   const maxN = maxUrls != null ? maxUrls : 2;
-  const out = [];
+  const authoritative = !!(opts && opts.authoritativeQuestion);
   const seen = new Set();
-  function add(raw) {
-    if (out.length >= maxN) return;
+  const pool = [];
+  function collect(raw) {
     const p = parseHttpUrl(raw, domain);
     if (!p) return;
     const key = String(p.url);
     if (seen.has(key)) return;
     seen.add(key);
-    out.push(key);
+    pool.push(key);
   }
+  const dom = String(domain || "").trim();
+  if (dom) collect("https://" + dom.replace(/^https?:\/\//, "").replace(/\/$/, "") + "/");
   const first = pickFirstOfficialUrl(planUrls, searchResults, domain);
-  if (first) add(first);
-  for (const u of planUrls || []) add(u);
-  for (const r of searchResults || []) add(r && r.url);
-  if (!out.length && domain) add("https://" + domain + "/");
+  if (first) collect(first);
+  for (const u of planUrls || []) collect(u);
+  for (const r of searchResults || []) collect(r && r.url);
+  if (!pool.length && dom) collect("https://" + dom + "/");
+  if (authoritative && pool.length > 1) {
+    return sortUrlsByRecencyScore(pool).slice(0, maxN);
+  }
+  const out = [];
+  if (first && seen.has(first)) out.push(first);
+  for (const u of pool) {
+    if (out.length >= maxN) break;
+    if (!out.includes(u)) out.push(u);
+  }
   return out.slice(0, maxN);
 }
 
@@ -310,6 +332,12 @@ function buildOfficialFetchFocus(ctx, plan) {
   return parts.join(" ").replace(/\s+/g, " ").trim().slice(0, 800);
 }
 
+async function coordTestOfficialSearchTavily(env, q, opts) {
+  const hook = globalThis.__HZDV_COORD_TEST_OFFICIAL_SEARCH_TAVILY;
+  if (typeof hook === "function") return hook(env, q, opts);
+  return searchTavily(env, q, opts);
+}
+
 export async function runOfficialWebPath(env, plan, ctx) {
   const uiLang = ctx.uiLang || "zh";
   const replyLang = ctx.replyLang || uiLang;
@@ -355,12 +383,14 @@ export async function runOfficialWebPath(env, plan, ctx) {
   }
 
   const searchPacks = [];
-  const queries = (plan.queries || []).slice(0, 2);
+  const userMessage = String((ctx && ctx.message) || "");
+  const authoritativeQ = isQuestionNeedsAuthoritativeAnswer(userMessage);
+  const queries = buildOfficialSearchQueries(plan, userMessage);
   let hasMaterial = false;
   for (const q of queries) {
     const tmo = officialStepTimeoutMs(budget, hasMaterial, 8000);
     if (tmo < OFFICIAL_MIN_STEP_MS) break;
-    const pack = await searchTavily(env, q, {
+    const pack = await coordTestOfficialSearchTavily(env, q, {
       skipRefine: true,
       includeDomains: [domain],
       maxResults: Math.min(ctx.maxResults || 5, 5),
@@ -396,7 +426,8 @@ export async function runOfficialWebPath(env, plan, ctx) {
     plan.official_urls,
     allResults,
     domain,
-    OFFICIAL_MAX_DIRECT_ATTEMPTS
+    OFFICIAL_MAX_DIRECT_ATTEMPTS,
+    { authoritativeQuestion: authoritativeQ }
   );
   let direct = null;
   const fetchDeadline = officialOpDeadlineMs(budget, hasMaterial);
@@ -451,7 +482,9 @@ export async function runOfficialWebPath(env, plan, ctx) {
 
   const domainLine = formatOfficialDomainLine(domain, uiLang);
   let directSection = formatOfficialDirectSection(direct, uiLang);
-  let searchSection = formatOfficialSearchSection(filteredSearchPacks, uiLang, domain);
+  let searchSection = formatOfficialSearchSection(filteredSearchPacks, uiLang, domain, {
+    sortByRecencyScore: authoritativeQ,
+  });
   if (domainLine) {
     if (directSection) {
       directSection = domainLine + "\n\n" + directSection;

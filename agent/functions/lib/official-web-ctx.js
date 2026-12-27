@@ -1,4 +1,5 @@
 import { normalizeHostname, hostMatchesOfficialDomain } from "./official-web-guard.js";
+import { sortSearchResultsByRecencyScore } from "./official-web-recency.js";
 
 export const WEB_CTX_HARD_CAP = 3500;
 
@@ -135,7 +136,7 @@ export function formatOfficialDirectSection(row, uiLang) {
   );
 }
 
-export function formatOfficialSearchSection(packs, uiLang, officialDomain) {
+export function formatOfficialSearchSection(packs, uiLang, officialDomain, fmtOpts) {
   const filtered =
     officialDomain && String(officialDomain).trim()
       ? filterOfficialSearchPacks(packs, officialDomain).packs
@@ -143,6 +144,8 @@ export function formatOfficialSearchSection(packs, uiLang, officialDomain) {
         ? packs
         : [];
   const list = filtered;
+  const sortByScore = !!(fmtOpts && fmtOpts.sortByRecencyScore);
+
   if (!list.length) return "";
   const lines = [];
   lines.push(uiLang === "en" ? "[Official site search]" : "【官网搜索】");
@@ -150,7 +153,11 @@ export function formatOfficialSearchSection(packs, uiLang, officialDomain) {
   const seen = new Set();
   for (const pack of list) {
     if (!pack || !pack.ok) continue;
-    for (const r of pack.results || []) {
+    let packResults = pack.results || [];
+    if (sortByScore && packResults.length > 1) {
+      packResults = sortSearchResultsByRecencyScore(packResults);
+    }
+    for (const r of packResults) {
       const url = String((r && r.url) || "");
       if (officialDomain) {
         let host = "";
