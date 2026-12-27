@@ -40,7 +40,7 @@ export function recencyQueryLooksGeneric(q) {
   return RECENCY_ZH.test(s) || RECENCY_EN.test(s);
 }
 
-function hasDeepIdQuery(search) {
+export function hasDeepIdQuery(search) {
   if (!search || search === "?") return false;
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   for (const [key, val] of params.entries()) {
@@ -104,4 +104,26 @@ export function sortSearchResultsByRecencyScore(results) {
       scoreOfficialDirectUrl((a && a.url) || "")
   );
   return list;
+}
+
+/** 列表/根/分页 URL：禁止升格 substantive（深 id query 除外）。 */
+export function isOfficialIndexUrl(url) {
+  let u;
+  try {
+    u = new URL(String(url || ""));
+  } catch (e) {
+    return false;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+  const path = u.pathname || "/";
+  const segments = path.split("/").filter(Boolean);
+  if (path === "/" || segments.length === 0) return true;
+  const params = new URLSearchParams(u.search.startsWith("?") ? u.search.slice(1) : u.search);
+  for (const key of params.keys()) {
+    const kl = String(key).toLowerCase();
+    if (kl === "page" || kl === "p" || kl === "offset") return true;
+  }
+  if (hasDeepIdQuery(u.search)) return false;
+  if (segments.length <= 1) return true;
+  return false;
 }

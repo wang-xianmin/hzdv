@@ -32,14 +32,78 @@ import {
 import {
   buildOfficialSearchQueries,
   sortUrlsByRecencyScore,
+  scoreOfficialDirectUrl,
 } from "./official-web-recency.js";
 import { isQuestionNeedsAuthoritativeAnswer } from "./web-intel-material-hints.js";
+import {
+  maxCalendarDateFromText,
+  tierRank,
+} from "./official-web-static-extract.js";
 
 export const GENERAL_FALLBACK_RESERVE_MS = 4000;
 export const OFFICIAL_MIN_STEP_MS = 1500;
 export const OFFICIAL_FETCH_MAX_MS = 7000;
 export const OFFICIAL_MAX_DIRECT_ATTEMPTS = 4;
 
+function searchResultsBlob(results) {
+  const list = Array.isArray(results) ? results : [];
+  return list
+    .map((r) => [r && r.title, r && r.content, r && r.url].filter(Boolean).join(" "))
+    .join("\n");
+}
+
+function computeConflictSwap(allResults, attempt, fi, candidates, budget) {
+  const searchMaxDate = maxCalendarDateFromText(searchResultsBlob(allResults));
+  const directMaxDate = maxCalendarDateFromText(attempt && attempt.text);
+  const hasMoreCandidates = fi + 1 < candidates.length;
+  const budgetOk = budget.remaining() >= OFFICIAL_MIN_STEP_MS;
+  return (
+    searchMaxDate != null &&
+    (directMaxDate == null || searchMaxDate > directMaxDate) &&
+    hasMoreCandidates &&
+    budgetOk
+  );
+}
+
+function pickBestDirectAttempt(attempts) {
+  const list = Array.isArray(attempts) ? attempts : [];
+  let best = null;
+  let bestIdx = -1;
+  list.forEach((a, idx) => {
+    if (!a || !a.ok) return;
+    if (!best) {
+      best = a;
+      bestIdx = idx;
+      return;
+    }
+    const tr = tierRank(a.materialTier) - tierRank(best.materialTier);
+    if (tr > 0) {
+      best = a;
+      bestIdx = idx;
+      return;
+    }
+    if (tr < 0) return;
+    const sc = scoreOfficialDirectUrl(a.url) - scoreOfficialDirectUrl(best.url);
+    if (sc > 0) {
+      best = a;
+      bestIdx = idx;
+      return;
+    }
+    if (sc < 0) return;
+    const da = maxCalendarDateFromText(a.text) || 0;
+    const db = maxCalendarDateFromText(best.text) || 0;
+    if (da > db) {
+      best = a;
+      bestIdx = idx;
+      return;
+    }
+    if (da === db && idx > bestIdx) {
+      best = a;
+      bestIdx = idx;
+    }
+  });
+  return best;
+}
 
 const OFFICIAL_ENTITY_STOPWORDS = new Set([
   "ai",
@@ -430,6 +494,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
     { authoritativeQuestion: authoritativeQ }
   );
   let direct = null;
+  const directAttempts = [];
   const fetchDeadline = officialOpDeadlineMs(budget, hasMaterial);
   for (let fi = 0; fi < candidates.length; fi++) {
     if (budget.remaining() < OFFICIAL_MIN_STEP_MS) break;
@@ -455,7 +520,27 @@ export async function runOfficialWebPath(env, plan, ctx) {
     });
     const ms = Date.now() - t0;
     if (attempt.ok) {
-      direct = attempt;
+      directAttempts.push(attempt);
+      const conflictSwap = computeConflictSwap(allResults, attempt, fi, candidates, budget);
+      const shouldStopDirectLoop =
+        attempt.materialTier === "substantive" && conflictSwap === false;
+      if (!shouldStopDirectLoop) {
+        const why =
+          attempt.materialTier !== "substantive"
+            ? uiLang === "en"
+              ? "tier=" + (attempt.materialTier || "snippet")
+              : "档位=" + (attempt.materialTier || "snippet")
+            : uiLang === "en"
+              ? "conflict_swap"
+              : "检索日期新于直读";
+        notes.push(
+          uiLang === "en"
+            ? "② Official direct read continue: " + why
+            : "② 官网直读继续：" + why
+        );
+        continue;
+      }
+      direct = pickBestDirectAttempt(directAttempts) || attempt;
       official.urls = [direct.url];
       official.fetched = { url: direct.url, fetchedAt: direct.fetchedAt, ms };
       const homeOnly =
@@ -477,7 +562,17 @@ export async function runOfficialWebPath(env, plan, ctx) {
         ? "② Official direct read skipped: " + (attempt.error || "fail")
         : "② 官网直读跳过：" + (attempt.error || "失败")
     );
-    direct = null;
+  }
+  if (!direct && directAttempts.length) {
+    direct = pickBestDirectAttempt(directAttempts);
+    if (direct) {
+      official.urls = [direct.url];
+      official.fetched = {
+        url: direct.url,
+        fetchedAt: direct.fetchedAt,
+        ms: 0,
+      };
+    }
   }
 
   const domainLine = formatOfficialDomainLine(domain, uiLang);

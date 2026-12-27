@@ -3,10 +3,14 @@ import {
   parseHttpUrl,
   validatePublicHostname,
 } from "./official-web-guard.js";
+import {
+  buildOfficialPageText,
+  classifyMaterialTier,
+} from "./official-web-static-extract.js";
 
 const MAX_BYTES = 300 * 1024;
 const ALLOWED_CT =
-  /^(text\/html|application\/json|text\/plain|application\/xml|text\/xml|application\/xhtml\+xml)/i;
+  /^(text\/html|application\/json|text\/plain|application\/xml|text\/xml|application\/xhtml\+xml|application\/rss\+xml|application\/atom\+xml)/i;
 
 export function trimIncompleteHtml(html) {
   let s = String(html || "");
@@ -316,8 +320,7 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
       if (truncated && /html/i.test(ct)) {
         raw = trimIncompleteHtml(raw);
       }
-      let text = "";
-      if (/json/i.test(ct)) {
+      if (/^application\/json/i.test(ct)) {
         if (truncated) {
           try {
             JSON.parse(raw);
@@ -325,9 +328,47 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
             return { ok: false, error: "json_truncated", url: current.url };
           }
         }
-        text = summarizeJsonText(raw);
-      } else text = stripHtmlToText(raw);
-      if (isJsShellText(text)) return { ok: false, error: "js_shell", url: current.url };
+        const text = summarizeJsonText(raw);
+        if (isJsShellText(text)) {
+          return { ok: false, error: "js_shell", url: current.url };
+        }
+        const materialTier = classifyMaterialTier({
+          url: current.url,
+          contentType: ct,
+          html: "",
+          visibleMainArticlePlain: 0,
+          ldJsonArticleBodyLen: 0,
+          feedParsed: false,
+        });
+        return {
+          ok: true,
+          url: current.url,
+          fetchedAt: Date.now(),
+          text: selectRelevantExcerpt(text, opts && opts.focusText, 3000),
+          contentType: ct,
+          truncated,
+          materialTier,
+          extractSources: [],
+          visibleLen: 0,
+        };
+      }
+      const built = buildOfficialPageText(
+        { raw, contentType: ct, url: current.url },
+        isJsShellText
+      );
+      let text = built.text;
+      if (isJsShellText(text)) {
+        return { ok: false, error: "js_shell", url: current.url, visibleLen: built.visibleMainArticlePlain };
+      }
+      const materialTier = classifyMaterialTier({
+        url: current.url,
+        contentType: ct,
+        html: raw,
+        mergedText: text,
+        visibleMainArticlePlain: built.visibleMainArticlePlain,
+        ldJsonArticleBodyLen: built.ldJsonArticleBodyLen,
+        feedParsed: built.feedParsed,
+      });
       return {
         ok: true,
         url: current.url,
@@ -335,6 +376,9 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         text: selectRelevantExcerpt(text, opts && opts.focusText, 3000),
         contentType: ct,
         truncated,
+        materialTier,
+        extractSources: built.extractSources,
+        visibleLen: built.visibleMainArticlePlain,
       };
     } catch (e) {
       if (e && e.name === "AbortError") return { ok: false, error: "timeout" };
