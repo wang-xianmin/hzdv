@@ -2,7 +2,8 @@
  * 档2 材料标记解析、权威问句信号、decide 确定性护栏（禁止厂商/站点写死表）。
  */
 
-import { parseHttpUrl } from "./official-web-guard.js";
+import { parseHttpUrl, isOfficialSiteRootUrl } from "./official-web-guard.js";
+import { parseOfficialDomainFromWebCtx } from "./official-web-ctx.js";
 import { normalizePendingQuery } from "./web-intel-loop-store.js";
 
 export const OPEN_FAILED_BLOCK_ZH = "【调研·打开失败】";
@@ -62,6 +63,45 @@ export function parseOpenFailedUrls(webCtx) {
   return out;
 }
 
+const DIRECT_SECTION_START_ZH = "【官网直查】";
+const DIRECT_SECTION_START_EN = /\[Official direct read\]/i;
+const WEB_CTX_SECTION_BREAK =
+  /^(【官网搜索】|【材料说明】|【联网材料不足】|\[Official site search\]|\[Web material note\]|\[Web material insufficient\])/;
+
+export function extractOfficialDirectReadUrls(webCtx) {
+  const lines = String(webCtx || "").split("\n");
+  let inDirect = false;
+  const out = [];
+  const seen = new Set();
+  for (const raw of lines) {
+    const t = raw.trim();
+    if (!inDirect) {
+      if (t === DIRECT_SECTION_START_ZH || DIRECT_SECTION_START_EN.test(t)) {
+        inDirect = true;
+      }
+      continue;
+    }
+    if (WEB_CTX_SECTION_BREAK.test(t)) break;
+    const m = /^URL:\s*(https:\/\/\S+)/i.exec(t) || /^URL：\s*(https:\/\/\S+)/.exec(t);
+    if (m) {
+      const u = m[1].trim();
+      if (!seen.has(u)) {
+        seen.add(u);
+        out.push(u);
+      }
+    }
+  }
+  return out;
+}
+
+export function officialRootAlreadyInDirectRead(webCtx, officialDomain) {
+  const dom = String(officialDomain || "").trim();
+  if (!dom) return false;
+  return extractOfficialDirectReadUrls(webCtx).some((u) =>
+    isOfficialSiteRootUrl(u, dom)
+  );
+}
+
 export function extractMaterialUrls(webCtx) {
   const s = String(webCtx || "");
   const out = [];
@@ -80,10 +120,20 @@ export function extractMaterialUrls(webCtx) {
 
 export function pickNextOpenCandidate(webCtx) {
   const failed = new Set(parseOpenFailedUrls(webCtx));
+  const dom = parseOfficialDomainFromWebCtx(webCtx);
+  let root = null;
+  let rootDone = false;
+  if (dom) {
+    root = parseHttpUrl("https://" + dom + "/", dom);
+    rootDone = officialRootAlreadyInDirectRead(webCtx, dom);
+    if (root && !failed.has(root.url) && !rootDone) return root.url;
+  }
   for (const u of extractMaterialUrls(webCtx)) {
     if (failed.has(u)) continue;
-    const p = parseHttpUrl(u, "");
+    if (dom && isOfficialSiteRootUrl(u, dom) && (rootDone || (root && !failed.has(root.url)))) continue;
+    const p = parseHttpUrl(u, dom || "");
     if (p) return p.url;
+    return u;
   }
   return "";
 }
@@ -102,6 +152,22 @@ export function extractSeriesAnchors(message, entity) {
     if (!anchors.some((a) => a.toLowerCase() === w.toLowerCase())) anchors.push(w);
   }
   return anchors;
+}
+
+export function bestMainGenerationFromAttempt(attempt, message, entity) {
+  const anchors = extractSeriesAnchors(message, entity);
+  if (!anchors.length) return null;
+  const text = String((attempt && attempt.text) || "");
+  let skus = extractTieredSkuCandidates(text, anchors);
+  skus = skus.filter((s) =>
+    anchors.some((a) => s.sku.toLowerCase().includes(a.toLowerCase()))
+  );
+  if (!skus.length) return null;
+  const maxRank = Math.max(...skus.map((s) => TIER_WORD_RANK[s.tier] || 0));
+  const top = skus.filter((s) => (TIER_WORD_RANK[s.tier] || 0) === maxRank);
+  const gens = top.map((s) => s.gen).filter((g) => g != null);
+  if (!gens.length) return null;
+  return Math.max(...gens);
 }
 
 export function parseSkuMainGeneration(skuFragment) {
@@ -134,18 +200,27 @@ function extractTieredSkuCandidates(text, anchors) {
 /**
  * 权威问、无【官网直查】时，摘要是否允许点名 SKU（非众数、锚对齐、世代比价）。
  */
-export function officialSearchAllowsNamedSku({ message, webCtx, entity }) {
+function resolveAuthoritativeNamedSkuCore({
+  message,
+  webCtx,
+  entity,
+  requireNoDirectSection,
+}) {
   const flags = parseWebCtxMaterialFlags(webCtx);
   if (!isQuestionNeedsAuthoritativeAnswer(message)) {
     return { allow: false, reason: "not_authoritative" };
   }
-  if (flags.hasOfficialDirectSection) {
+  if (requireNoDirectSection && flags.hasOfficialDirectSection) {
     return { allow: false, reason: "has_direct" };
   }
   if (flags.hasInsufficientMark) {
     return { allow: false, reason: "insufficient" };
   }
-  if (!flags.hasOfficialSearchSection && !flags.hasDisclaimer) {
+  if (
+    !flags.hasOfficialSearchSection &&
+    !flags.hasDisclaimer &&
+    !flags.hasOfficialDirectSection
+  ) {
     return { allow: false, reason: "no_search" };
   }
   const anchors = extractSeriesAnchors(message, entity);
@@ -182,6 +257,24 @@ export function officialSearchAllowsNamedSku({ message, webCtx, entity }) {
     return { allow: false, reason: "incomparable" };
   }
   return { allow: true, chosenSku: chosen.sku, reason: "ok" };
+}
+
+export function resolveAuthoritativeNamedSku({ message, webCtx, entity }) {
+  return resolveAuthoritativeNamedSkuCore({
+    message,
+    webCtx,
+    entity,
+    requireNoDirectSection: false,
+  });
+}
+
+export function officialSearchAllowsNamedSku({ message, webCtx, entity }) {
+  return resolveAuthoritativeNamedSkuCore({
+    message,
+    webCtx,
+    entity,
+    requireNoDirectSection: true,
+  });
 }
 
 /** B2：直读落地页是否与问句/entity 锚相关 */
@@ -252,6 +345,27 @@ export function enforceIntelDecisionGuard(input) {
       reason: "guard_search_no_direct",
       guarded: true,
     };
+  }
+
+  if (action === "open" && url && isQuestionNeedsAuthoritativeAnswer(message)) {
+    const dom = parseOfficialDomainFromWebCtx(webCtx);
+    const stepsLeft = maxSteps - stepCount;
+    if (dom && stepsLeft > 1 && !officialRootAlreadyInDirectRead(webCtx, dom)) {
+      const parsedOpen = parseHttpUrl(url, dom);
+      if (parsedOpen && !isOfficialSiteRootUrl(parsedOpen.url, dom)) {
+        const root = parseHttpUrl("https://" + dom + "/", dom);
+        const failedRoot = parseOpenFailedUrls(webCtx);
+        if (root && !failedRoot.includes(root.url)) {
+          return {
+            action: "open",
+            query: "",
+            url: root.url,
+            reason: "guard_open_root_before_deep",
+            guarded: true,
+          };
+        }
+      }
+    }
   }
 
   if (action === "open" && url) {

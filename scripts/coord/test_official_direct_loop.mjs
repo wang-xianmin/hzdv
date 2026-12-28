@@ -121,4 +121,34 @@ assert.ok(/old-post/.test(sec2), "conflict merge must retain both URLs");
 const urlLines2 = (sec2.match(/URL：[^\n]+/g) || []).length;
 assert.ok(urlLines2 >= 2);
 
+
+
+// authoritative: deep substantive must not stop before root substantive
+const rootUrl = "https://example.test/";
+const deepId = "https://example.test/blog?id=77";
+gets = 0;
+const fetchAuth = makeFetch({
+  [rootUrl]: metaHtml,
+  [deepId]: articleHtml,
+});
+await runOfficialWebPath(
+  {},
+  {
+    strategy: "official",
+    official_domain: "example.test",
+    official_urls: [deepId, rootUrl],
+    queries: [],
+  },
+  {
+    budget: new WebsearchBudget(60000),
+    notes: [],
+    uiLang: "zh",
+    message: "Which SeriesX flagship model is current?",
+    fetchImpl: fetchAuth,
+    maxResults: 5,
+    searchDepth: "basic",
+  }
+);
+assert.ok(gets >= 2, "auth gate: must read root after deep substantive");
+
 console.log("test_official_direct_loop.mjs OK");

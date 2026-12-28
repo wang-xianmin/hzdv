@@ -1,3 +1,5 @@
+import { hasDeepIdQuery } from "./official-web-recency.js";
+
 /**
  * 官网直读 SSRF：公网域名校验 + Cloudflare DoH（A/AAAA）
  */
@@ -67,6 +69,24 @@ export function parseHttpUrl(url, officialDomain) {
     if (!hostMatchesOfficialDomain(host, officialDomain)) return null;
   }
   return { url: u.href, host };
+}
+
+export function isOfficialSiteRootUrl(url, officialDomain) {
+  const s = String(url || "").trim();
+  if (!s) return false;
+  let u;
+  try {
+    u = new URL(s);
+  } catch (e) {
+    return false;
+  }
+  if (u.protocol !== "https:") return false;
+  const host = normalizeHostname(u.hostname);
+  const d = normalizeHostname(officialDomain);
+  if (!host || !d || !hostMatchesOfficialDomain(host, d)) return false;
+  const path = u.pathname || "/";
+  if (path !== "/" && path !== "") return false;
+  return !hasDeepIdQuery(u.search || "");
 }
 
 export function isPrivateIpv4(ip) {

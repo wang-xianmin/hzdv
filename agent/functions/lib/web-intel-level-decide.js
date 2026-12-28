@@ -28,14 +28,14 @@ function decisionSystemPrompt(uiLang) {
       "Reply with ONE line of JSON only: " +
       '{"action":"stop"|"search"|"open","query":"...","url":"https://...","reason":"..."}. ' +
       "Use stop only when materials answer the user question. Without [Official direct read], do not stop just because snippets mention old names. " + "If body not read or snippets conflict, prefer search or open. Never open URLs listed under Open failed URLs. " + "Use stop when context is enough. search needs a short query (1-200 chars). " +
-      "open needs a full https URL to a public page. No markdown."
+      "open needs a full https URL to a public page. For flagship/current/latest official-model questions when an official domain is known, open https://{domain}/ first, then news or deep links to verify. No markdown."
     );
   }
   return (
     "你是联网调研助手，决定下一步动作。" +
     "只输出一行 JSON：{\"action\":\"stop\"|\"search\"|\"open\",\"query\":\"...\",\"url\":\"https://...\",\"reason\":\"...\"}。" +
     "仅当材料能回答问题才可 stop；无【官网直查】时不要因摘要出现旧称呼就 stop；正文未读到或材料冲突时应 search/open；勿打开【调研·打开失败】中列出的 URL。" +"材料足够则 stop。search 时 query 为短检索词（1-200 字）。" +
-    "open 时 url 为可公开访问的 https 完整链接。不要 Markdown。"
+    "open 时 url 为可公开访问的 https 完整链接。权威/旗舰/当前类问题且材料含官网域时，须先 open 官网根路径 https://{domain}/，再 open 深链核对。不要 Markdown。"
   );
 }
 
