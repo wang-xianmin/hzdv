@@ -1,6 +1,6 @@
 /**
  * 模型时段策略 + 冷却运行态（P1 纯函数；KV 读写薄封装）。
- * 严格时段优先级序（不轮换）；planner 首选 deepseek（minimax 备选）；vision 跳过免费。
+ * 严格时段优先级序（不轮换）；高峰 1→3→4→deepseek；非高峰 deepseek 首选；planner 与 chat 同序；vision 跳过免费。
  */
 
 import { suggestedCooldownMs } from "./model-health.js";
@@ -13,27 +13,28 @@ export const MODEL_RUNTIME_KV_PREFIX = "hzdv:model_runtime_v1:";
 /** 与 confirmed_policy 一致（按 registry modelId 匹配，缺失则跳过） */
 export const POLICY_MODEL_IDS = {
   chatBusiness: [
-    "deepseek-flash",
     "qwen3.8-flash",
     "minimax-m3.1-flash",
     "gemini-3-flash-preview",
+    "deepseek-flash",
   ],
   chatOffHours: [
-    "qwen3.8-flash",
     "deepseek-flash",
+    "qwen3.8-flash",
     "minimax-m3.1-flash",
     "gemini-3-flash-preview",
   ],
-  /** planner 首选 deepseek-flash，minimax 备选，qwen3.8 兜底（两时段同序） */
   plannerBusiness: [
-    "deepseek-flash",
-    "minimax-m3.1-flash",
     "qwen3.8-flash",
+    "minimax-m3.1-flash",
+    "gemini-3-flash-preview",
+    "deepseek-flash",
   ],
   plannerOffHours: [
     "deepseek-flash",
-    "minimax-m3.1-flash",
     "qwen3.8-flash",
+    "minimax-m3.1-flash",
+    "gemini-3-flash-preview",
   ],
   free: ["nvidia/nemotron-3-ultra-550b-a55b:free", "gemma-4-26b-a4b-it"],
 };

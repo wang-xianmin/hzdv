@@ -17,7 +17,10 @@ import {
   shouldQueryChatScopeMatch,
 } from "../../agent/functions/lib/agent-persist.js";
 import { chatCompletions } from "../../agent/functions/lib/openai-compat.js";
-import { POLICY_MODEL_IDS } from "../../agent/functions/lib/model-policy.js";
+import {
+  POLICY_MODEL_IDS,
+  pickModelQueue,
+} from "../../agent/functions/lib/model-policy.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const NOW_BIZ = Date.UTC(2026, 11, 15, 2, 0, 0); // 周二 10:00 上海
@@ -473,7 +476,7 @@ const ALL_KEYS = {
   const { kv } = mockModelsKv();
   const biz = await pickChatScopeJudgeTargets(ALL_KEYS, kv, NOW_BIZ);
   assert.equal(CHAT_SCOPE_JUDGE_MAX_CANDIDATES, 2);
-  assert.deepEqual(biz.map((m) => m.modelId), ["qwen3.8-flash", "deepseek-flash"]);
+  assert.deepEqual(biz.map((m) => m.modelId), ["qwen3.8-flash", "minimax-m3.1-flash"]);
   const off = await pickChatScopeJudgeTargets(ALL_KEYS, kv, NOW_OFF);
   assert.deepEqual(off.map((m) => m.modelId), ["deepseek-flash", "qwen3.8-flash"]);
   assert.ok(
@@ -492,20 +495,34 @@ const ALL_KEYS = {
     return JSON.stringify(payload);
   }).bind(dis.kv);
   const disTargets = await pickChatScopeJudgeTargets(ALL_KEYS, dis.kv, NOW_BIZ);
-  assert.equal(disTargets[0].modelId, "deepseek-flash");
+  assert.equal(disTargets[0].modelId, "minimax-m3.1-flash");
 
   // 首选冷却 → 回退
   const cool = mockModelsKv({ runtime: { "qwen3.8-flash": { cooldown_until: NOW_BIZ + 60000 } } });
   const coolTargets = await pickChatScopeJudgeTargets(ALL_KEYS, cool.kv, NOW_BIZ);
-  assert.equal(coolTargets[0].modelId, "deepseek-flash");
+  assert.equal(coolTargets[0].modelId, "minimax-m3.1-flash");
 
   // 首选缺 key → 回退
   const noQwenKey = { ...ALL_KEYS };
   delete noQwenKey.QWEN_KEY;
   const nk = mockModelsKv();
   const nkTargets = await pickChatScopeJudgeTargets(noQwenKey, nk.kv, NOW_BIZ);
-  assert.equal(nkTargets[0].modelId, "deepseek-flash");
+  assert.equal(nkTargets[0].modelId, "minimax-m3.1-flash");
   assert.equal(nk.kv.puts + nk.kv.deletes, 0);
+
+  const scopeModels = dis.models
+    .filter((m) => !POLICY_MODEL_IDS.free.includes(m.modelId))
+    .map((m) => ({ modelId: m.modelId, enabled: true, tier: 2 }));
+  const peakOrder = pickModelQueue({
+    models: scopeModels,
+    task: "chat",
+    now: NOW_BIZ,
+  });
+  assert.ok(peakOrder.meta.orderedIds.includes("gemini-3-flash-preview"));
+  assert.equal(
+    peakOrder.meta.orderedIds[peakOrder.meta.orderedIds.length - 1],
+    "deepseek-flash"
+  );
 }
 {
   // 真实 pickTargets + fake chatFn 全流程：business 首选 qwen 且零 KV 写
@@ -689,6 +706,7 @@ const topicsSrc = fs.readFileSync(
 assert.ok(topicsSrc.includes("buildChatScopeJudgeMessages"));
 assert.ok(topicsSrc.includes("parseChatScopeJudgeOutput"));
 assert.ok(topicsSrc.includes("pickChatScopeJudgeTargets"));
+assert.ok(!topicsSrc.includes('preferredId = isBusinessHours'), 'scope judge must not bubble preferredId');
 assert.ok(topicsSrc.includes("CHAT_SCOPE_JUDGE_MIN_CONFIDENCE"));
 assert.ok(!/\.put\(/.test(topicsSrc), "话题模块不得写 KV（put）");
 assert.ok(!topicsSrc.includes("markModelCooldown"));

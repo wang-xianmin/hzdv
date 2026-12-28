@@ -595,13 +595,7 @@ export async function pickChatScopeJudgeTargets(env, kv, nowMs) {
   const paidQueue = (picked.queue || []).filter(
     (m) => !POLICY_MODEL_IDS.free.includes(String(m.modelId || "").trim())
   );
-  const preferredId = isBusinessHours(now) ? "qwen3.8-flash" : "deepseek-flash";
-  const prefIdx = paidQueue.findIndex((m) => String(m.modelId) === preferredId);
-  const ordered =
-    prefIdx > 0
-      ? [paidQueue[prefIdx], ...paidQueue.filter((_, i) => i !== prefIdx)]
-      : paidQueue;
-  return ordered.slice(0, CHAT_SCOPE_JUDGE_MAX_CANDIDATES);
+  return paidQueue.slice(0, CHAT_SCOPE_JUDGE_MAX_CANDIDATES);
 }
 
 async function callChatWithTimeout(chatFn, args, timeoutMs) {

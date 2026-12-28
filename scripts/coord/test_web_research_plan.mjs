@@ -305,7 +305,7 @@ for (const idx of webIdx) {
   assert.ok(/history:\s*reqBody\.history/.test(slice), "history near websearch call");
 }
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
-assert.ok(html.includes("ai-assist.js?v=20261219webhistory"));
+assert.ok(html.includes("ai-assist.js?v=20261226webintel-postjson-fn"));
 
 
 assert.ok(planSrc.includes("collections/free-models") || planSrc.includes("集合") || planSrc.includes("列表"));
@@ -510,7 +510,7 @@ assert.equal(ccCalls, 1);
 
 
 
-// --- web planner target priority: deepseek-flash first, preserve paid order, drop free ---
+// --- web planner targets: policy order, filter free, no deepseek unshift ---
 {
   const realDateNow = Date.now;
   const offHoursNow = new Date("2026-12-20T12:00:00Z").getTime(); // Sunday 20:00 Asia/Shanghai
@@ -563,7 +563,7 @@ assert.equal(ccCalls, 1);
       OPENAI_API_KEY: "k",
       DEEPSEEK_API_KEY: "d",
     }).map((m) => m.modelId),
-    ["deepseek-flash", "qwen3.8-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
+    ["qwen3.8-flash", "deepseek-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
   );
   assert.deepEqual(
     prioritizeWebPlannerTargets(helperInput, { OPENAI_API_KEY: "k" }).map(
@@ -612,12 +612,30 @@ assert.equal(ccCalls, 1);
         gemini,
       ])
     );
-    assert.equal(noKeyDeepseek[0].modelId, "qwen3.8-flash");
+    assert.equal(noKeyDeepseek[0].modelId, "deepseek-flash");
     assert.deepEqual(
       noKeyDeepseek.map((m) => m.modelId),
-      ["qwen3.8-flash", "deepseek-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
+      ["deepseek-flash", "qwen3.8-flash", "minimax-m3.1-flash", "gemini-3-flash-preview"]
     );
 
+
+    const businessNow = new Date("2026-12-16T02:00:00Z").getTime(); // Tuesday 10:00 Asia/Shanghai
+    Date.now = () => businessNow;
+    const bizPrimary = await pickWebPlannerTargets(
+      { OPENAI_API_KEY: "k", DEEPSEEK_API_KEY: "d" },
+      mkKv([qwen, deepseek, minimax, gemini, free])
+    );
+    assert.deepEqual(
+      bizPrimary.map((m) => m.modelId),
+      [
+        "qwen3.8-flash",
+        "minimax-m3.1-flash",
+        "gemini-3-flash-preview",
+        "deepseek-flash",
+      ]
+    );
+
+    Date.now = () => offHoursNow;
     const cooled = await pickWebPlannerTargets(
       paidEnv,
       mkKv([qwen, deepseek, minimax, gemini], {

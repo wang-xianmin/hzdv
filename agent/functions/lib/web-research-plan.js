@@ -248,19 +248,10 @@ function plannerSystemPrompt(uiLang) {
 }
 
 export function prioritizeWebPlannerTargets(queue, env) {
-  const paid = (Array.isArray(queue) ? queue : []).filter(
+  void env;
+  return (Array.isArray(queue) ? queue : []).filter(
     (m) => m && !FREE_IDS.has(String(m.modelId || "").trim())
   );
-  const idx = paid.findIndex(
-    (m) =>
-      String(m.modelId || "").trim() === "deepseek-flash" &&
-      !!resolveApiKey(env, m.apiKeyEnv)
-  );
-  if (idx <= 0) return paid;
-  const out = paid.slice();
-  const [preferred] = out.splice(idx, 1);
-  out.unshift(preferred);
-  return out;
 }
 
 export async function pickWebPlannerTargets(env, kv) {

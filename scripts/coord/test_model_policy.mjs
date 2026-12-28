@@ -41,9 +41,10 @@ const models = [
 const biz = shanghaiTime(2026, 12, 15, 10, 0);
 
 const planner = pickModelQueue({ models, task: "planner", now: biz });
-assert.equal(planner.queue[0].modelId, "deepseek-flash");
+assert.equal(planner.queue[0].modelId, "qwen3.8-flash");
 assert.equal(planner.queue[1].modelId, "minimax-m3.1-flash");
-assert.equal(planner.queue[2].modelId, "qwen3.8-flash");
+assert.equal(planner.queue[2].modelId, "gemini-3-flash-preview");
+assert.equal(planner.queue[3].modelId, "deepseek-flash");
 assert(!planner.queue.some((m) => POLICY_MODEL_IDS.free.includes(m.modelId)));
 
 const offPlanner = pickModelQueue({
@@ -52,10 +53,12 @@ const offPlanner = pickModelQueue({
   now: shanghaiTime(2026, 12, 15, 20, 0),
 });
 assert.equal(offPlanner.queue[0].modelId, "deepseek-flash");
-assert.equal(offPlanner.queue[1].modelId, "minimax-m3.1-flash");
-assert.equal(offPlanner.queue[2].modelId, "qwen3.8-flash");
+assert.equal(offPlanner.queue[1].modelId, "qwen3.8-flash");
+assert.equal(offPlanner.queue[2].modelId, "minimax-m3.1-flash");
+assert.equal(offPlanner.queue[3].modelId, "gemini-3-flash-preview");
 
 const chatBiz = pickModelQueue({ models, task: "chat", now: biz });
+assert.equal(chatBiz.queue[0].modelId, "qwen3.8-flash");
 assert.deepEqual(chatBiz.meta.orderedIds, POLICY_MODEL_IDS.chatBusiness);
 
 const chatOff = pickModelQueue({
@@ -63,6 +66,7 @@ const chatOff = pickModelQueue({
   task: "chat",
   now: shanghaiTime(2026, 12, 15, 20, 0),
 });
+assert.equal(chatOff.queue[0].modelId, "deepseek-flash");
 assert.deepEqual(chatOff.meta.orderedIds, POLICY_MODEL_IDS.chatOffHours);
 
 const vision = pickModelQueue({
@@ -110,8 +114,8 @@ const mixQueue = [
 const chatPick = pickModelQueue({ models, task: "chat", now: biz });
 const reordered = reorderMixedQueueByPolicy(mixQueue, chatPick.queue);
 assert.equal(reordered[0].target.modelId, "t1");
-assert.equal(reordered[1].target.modelId, "deepseek-flash");
-assert.equal(reordered[2].target.modelId, "qwen3.8-flash");
+assert.equal(reordered[1].target.modelId, "qwen3.8-flash");
+assert.equal(reordered[2].target.modelId, "deepseek-flash");
 assert.equal(reordered[3].target.modelId, "t3");
 
 const hotQueue = [
