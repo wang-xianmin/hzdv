@@ -200,8 +200,25 @@ const outR34 = await runOfficialWebPath(
   }
 );
 const secR34 = outR34.partialSections.directSection || "";
-assert.ok(secR34.includes(rootUrl.replace(/\/$/, "")) || secR34.includes("example.test/"));
-assert.ok(secR34.includes("feed.atom"), "R3/R4: feed URL in merge");
+const urlsR34 = outR34.official && outR34.official.urls;
+assert.ok(
+  Array.isArray(urlsR34) && urlsR34.includes("https://example.test/"),
+  "R3/R4: exact root https://example.test/ in official.urls"
+);
+assert.ok(
+  urlsR34.includes("https://example.test/feed.atom"),
+  "R3/R4: exact feed https://example.test/feed.atom in official.urls"
+);
+assert.match(
+  secR34,
+  /【官网直查】URL：https:\/\/example\.test\/(?:\s|$)/m,
+  "R3/R4: root URL line exact, not feed.atom prefix"
+);
+assert.match(
+  secR34,
+  /【官网直查】URL：https:\/\/example\.test\/feed\.atom(?:\s|$)/m,
+  "R3/R4: feed URL line exact"
+);
 assert.ok(secR34.includes(feedDate), "R3/R4: feed date sentence preserved");
 
 // T: 长 substantive + 带日期 index/feed，按段 cap 后仍保留 dated index 句
