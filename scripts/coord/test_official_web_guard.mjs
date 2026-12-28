@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  registrableDomain,
+  hostAllowedForOfficialRedirect,
   hostMatchesOfficialDomain,
   isPrivateIpv4,
   isPrivateIpv6,
@@ -157,5 +159,13 @@ const runSrc = fs.readFileSync(
   "utf8"
 );
 assert.ok(!runSrc.includes("plannerEnabled"));
+
+assert.equal(registrableDomain("help.aliyun.com"), "aliyun.com");
+assert.equal(registrableDomain("dashscope.aliyun.com"), "aliyun.com");
+assert.equal(
+  hostAllowedForOfficialRedirect("help.aliyun.com", "dashscope.aliyun.com"),
+  true
+);
+assert.equal(hostAllowedForOfficialRedirect("evil.com", "dashscope.aliyun.com"), false);
 
 console.log("test_official_web_guard.mjs OK");

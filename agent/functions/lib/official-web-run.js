@@ -38,7 +38,10 @@ import {
   hasDeepIdQuery,
   lastSegmentLooksLikeId,
 } from "./official-web-recency.js";
-import { isQuestionNeedsAuthoritativeAnswer } from "./web-intel-material-hints.js";
+import {
+  isQuestionNeedsAuthoritativeAnswer,
+  officialDirectLandingEntityRelevant,
+} from "./web-intel-material-hints.js";
 import {
   maxCalendarDateFromText,
   tierRank,
@@ -612,6 +615,21 @@ export async function runOfficialWebPath(env, plan, ctx) {
     });
     const ms = Date.now() - t0;
     if (attempt.ok) {
+      if (
+        !officialDirectLandingEntityRelevant({
+          url: attempt.url,
+          text: attempt.text,
+          entity: plan.entity,
+          message: userMessage,
+        })
+      ) {
+        notes.push(
+          uiLang === "en"
+            ? "② Official direct read skipped: redirect_unrelated"
+            : "② 官网直读跳过：redirect_unrelated"
+        );
+        continue;
+      }
       directAttempts.push(attempt);
       const conflictSwap = computeConflictSwap(allResults, attempt, fi, candidates, budget);
       const shouldStopDirectLoop =
