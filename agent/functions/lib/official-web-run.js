@@ -4,6 +4,9 @@ import {
   validatePublicHostname,
 } from "./official-web-guard.js";
 import {
+  brandSeedRootRejectsDomainLock,
+} from "./official-web-brand-seed.js";
+import {
   extractPublicHttpsHost,
   fetchOfficialPage,
   pickFirstOfficialUrl,
@@ -191,7 +194,7 @@ function isDeepPageUrl(url) {
   }
 }
 
-function pickDeepPageFromSearch(deepUrls, searchResults) {
+function pickDeepPageFromSearch(deepUrls, searchResults, scoreOpts) {
   if (!deepUrls || !deepUrls.length) return null;
   let best = null;
   let bestDate = -1;
@@ -205,7 +208,7 @@ function pickDeepPageFromSearch(deepUrls, searchResults) {
       }
     }
     const d = maxCalendarDateFromText(rowText) || 0;
-    const sc = scoreOfficialDirectUrl(url);
+    const sc = scoreOfficialDirectUrl(url, scoreOpts);
     if (d > bestDate || (d === bestDate && sc > bestScore)) {
       bestDate = d;
       bestScore = sc;
@@ -215,10 +218,10 @@ function pickDeepPageFromSearch(deepUrls, searchResults) {
   return best || deepUrls[0];
 }
 
-function assembleAuthoritativeCandidates(pool, maxN, searchResults) {
-  const shallowOrdered = sortUrlsByRecencyScore(pool.slice());
+function assembleAuthoritativeCandidates(pool, maxN, searchResults, scoreOpts) {
+  const shallowOrdered = sortUrlsByRecencyScore(pool.slice(), scoreOpts);
   const deepUrls = pool.filter(isDeepPageUrl);
-  const deepPick = pickDeepPageFromSearch(deepUrls, searchResults);
+  const deepPick = pickDeepPageFromSearch(deepUrls, searchResults, scoreOpts);
   if (!deepPick || !deepUrls.length) {
     return shallowOrdered.slice(0, maxN);
   }
@@ -365,7 +368,8 @@ export function listOfficialFetchCandidates(
   for (const r of searchResults || []) collect(r && r.url);
   if (!pool.length && dom) collect("https://" + dom + "/");
   if (authoritative && pool.length > 1) {
-    return assembleAuthoritativeCandidates(pool, maxN, searchResults);
+    const scoreOpts = authoritative ? { authoritativeQuestion: true } : null;
+    return assembleAuthoritativeCandidates(pool, maxN, searchResults, scoreOpts);
   }
   const out = [];
   if (first && seen.has(first)) out.push(first);
@@ -461,14 +465,23 @@ async function tryDiscoverBrandSeedDomains(env, ent, budget, opts) {
       deadlineMs: officialOpDeadlineMs(budget, false) || budget.deadline,
       timeoutMs: dohTmo,
     });
-    if (v.ok) {
-      return {
-        ok: true,
-        domain: dom,
-        sourceUrl: "https://" + dom + "/",
-        via: "brand_seed",
-      };
-    }
+    if (!v.ok) continue;
+    const fetchCap = Math.min(
+      5000,
+      Math.max(400, officialStepTimeoutMs(budget, false, 5000))
+    );
+    const probe = await fetchOfficialPage("https://" + dom + "/", dom, {
+      deadlineMs: Date.now() + fetchCap,
+      fetchImpl: opts && opts.fetchImpl,
+    });
+    const gate = brandSeedRootRejectsDomainLock(probe, ent);
+    if (gate.reject) continue;
+    return {
+      ok: true,
+      domain: dom,
+      sourceUrl: "https://" + dom + "/",
+      via: "brand_seed",
+    };
   }
   return null;
 }

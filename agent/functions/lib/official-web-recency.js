@@ -7,6 +7,22 @@ import { isQuestionNeedsAuthoritativeAnswer } from "./web-intel-material-hints.j
 const RECENCY_EN = /latest|release|changelog|news|announcement|update/i;
 const RECENCY_ZH = /最新|发布|更新|公告|新闻/;
 
+export function buildOfficialDeprecationModelsQuery(message, entity) {
+  const ent = String(entity || "").trim().slice(0, 60);
+  const prefix = ent ? ent + " " : "";
+  const msg = String(message || "");
+  if (/[\u4e00-\u9fff]/.test(msg)) {
+    return (prefix + "下架 deprecated models 型号列表").trim().slice(0, 200);
+  }
+  return (prefix + "deprecated models list deprecation").trim().slice(0, 200);
+}
+
+export function authoritativeDocsModelsPath(path, search) {
+  const blob = ((path || "") + " " + (search || "")).toLowerCase();
+  if (!/\/docs\//i.test(path || "")) return false;
+  return /models|deprecated|下架/.test(blob);
+}
+
 export function buildOfficialRecencyQuery(message, entity) {
   const ent = String(entity || "").trim().slice(0, 60);
   const prefix = ent ? ent + " " : "";
@@ -28,10 +44,9 @@ export function buildOfficialSearchQueries(plan, message) {
     if (q1) out.push(q1.slice(0, 200));
     return out.slice(0, 2);
   }
-  const q0 =
-    String(raw[0] || (plan && plan.entity) || "official").trim().slice(0, 200) ||
-    "official";
-  const q1 = buildOfficialRecencyQuery(msg, plan && plan.entity);
+  const ent = String((plan && plan.entity) || "").trim().slice(0, 200) || "official";
+  const q0 = String(raw[0] || ent).trim().slice(0, 200) || ent;
+  const q1 = buildOfficialDeprecationModelsQuery(msg, plan && plan.entity);
   return [q0, q1];
 }
 
@@ -60,7 +75,7 @@ export function lastSegmentLooksLikeId(seg) {
 }
 
 /** 分数越高越应先直读/先展示。 */
-export function scoreOfficialDirectUrl(url) {
+export function scoreOfficialDirectUrl(url, opts) {
   let u;
   try {
     u = new URL(String(url || ""));
@@ -78,7 +93,15 @@ export function scoreOfficialDirectUrl(url) {
   const deepQuery = hasDeepIdQuery(u.search);
   if (!deepQuery && segments.length <= 2) score += 55;
 
-  if (/\/docs(?:\/|$)/i.test(path) || /\/api(?:\/|$)/i.test(path)) score -= 85;
+  const auth = opts && opts.authoritativeQuestion;
+  const docsPenalty = /\/docs(?:\/|$)/i.test(path) || /\/api(?:\/|$)/i.test(path);
+  if (docsPenalty) {
+    if (auth && authoritativeDocsModelsPath(path, u.search)) {
+      score += 160;
+    } else {
+      score -= 85;
+    }
+  }
 
   if (deepQuery) score -= 70;
 
@@ -90,9 +113,9 @@ export function scoreOfficialDirectUrl(url) {
   return score;
 }
 
-export function sortUrlsByRecencyScore(urls) {
+export function sortUrlsByRecencyScore(urls, opts) {
   const list = Array.isArray(urls) ? urls.slice() : [];
-  list.sort((a, b) => scoreOfficialDirectUrl(b) - scoreOfficialDirectUrl(a));
+  list.sort((a, b) => scoreOfficialDirectUrl(b, opts) - scoreOfficialDirectUrl(a, opts));
   return list;
 }
 
@@ -100,8 +123,8 @@ export function sortSearchResultsByRecencyScore(results) {
   const list = Array.isArray(results) ? results.slice() : [];
   list.sort(
     (a, b) =>
-      scoreOfficialDirectUrl((b && b.url) || "") -
-      scoreOfficialDirectUrl((a && a.url) || "")
+      scoreOfficialDirectUrl((b && b.url) || "", null) -
+      scoreOfficialDirectUrl((a && a.url) || "", null)
   );
   return list;
 }

@@ -3,6 +3,7 @@
  */
 
 const OFFICIAL_DOMAIN_BRAND_SUFFIXES = [
+  { suffix: "developer.ant-ling.com", tokens: ["ling", "ant-ling", "antling", "百灵", "inclusion"] },
   { suffix: "inclusionai.com", tokens: ["inclusion", "inclusionai", "ling", "百灵", "蚂蚁"] },
   { suffix: "dashscope.aliyun.com", tokens: ["qwen", "dashscope", "通义", "千问", "阿里"] },
   { suffix: "aliyun.com", tokens: ["qwen", "dashscope", "通义", "千问", "阿里", "aliyun"] },
@@ -131,7 +132,7 @@ export function domainAsciiTokenMatch(domain, token) {
 }
 
 const ENTITY_DISCOVER_BRAND_QUERIES = {
-  Ling: ["inclusionAI", "Ling Studio"],
+  Ling: ["Ant Ling developer", "inclusionAI", "Ling Studio"],
   Qwen: ["Qwen DashScope", "通义千问 Qwen"],
   GLM: ["智谱 GLM", "Zhipu GLM"],
   MiniMax: ["MiniMax"],

@@ -196,6 +196,50 @@ export function parseSkuMainGeneration(skuFragment) {
   return m ? parseFloat(m[1]) : null;
 }
 
+const DEPRECATED_NEAR_RE =
+  /deprecated|deprecat|下架|已下线|停用|no longer available|\beol\b/i;
+
+export function isSkuMarkedDeprecatedInContext(text, sku) {
+  const blob = String(text || "");
+  const needle = String(sku || "");
+  if (!needle) return false;
+  const idx = blob.toLowerCase().indexOf(needle.toLowerCase());
+  if (idx < 0) return false;
+  const lineStart = blob.lastIndexOf("\n", idx) + 1;
+  let lineEnd = blob.indexOf("\n", idx + needle.length);
+  if (lineEnd < 0) lineEnd = blob.length;
+  const line = blob.slice(lineStart, lineEnd);
+  if (/available|可用|current|当前可/i.test(line)) return false;
+  return DEPRECATED_NEAR_RE.test(line);
+}
+
+export function extractVersionedModelSkus(text, anchors) {
+  const found = [];
+  for (const anchor of anchors) {
+    const esc = anchor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(
+      `${esc}[- ]?(\\d+(?:\\.\\d+)?)(?:[Tt]|-(?:flash|instruct|thinking|ultra|max|pro))?\\b`,
+      "gi"
+    );
+    let m;
+    while ((m = re.exec(text))) {
+      const sku = m[0];
+      let tier = "flash";
+      const sfx = (m[2] || "").toLowerCase();
+      if (["flash", "instruct", "thinking", "ultra", "max", "pro"].includes(sfx)) tier = sfx;
+      if (!found.some((f) => f.sku.toLowerCase() === sku.toLowerCase())) {
+        found.push({
+          sku,
+          tier,
+          gen: parseSkuMainGeneration(sku),
+          anchor,
+        });
+      }
+    }
+  }
+  return found;
+}
+
 function extractTieredSkuCandidates(text, anchors) {
   const found = [];
   for (const anchor of anchors) {
@@ -248,36 +292,45 @@ function resolveAuthoritativeNamedSkuCore({
   if (!anchors.length) return { allow: false, reason: "no_anchor" };
 
   const text = String(webCtx || "");
-  let skus = extractTieredSkuCandidates(text, anchors);
-  skus = skus.filter((s) =>
+  let tierSkus = extractTieredSkuCandidates(text, anchors).filter((s) =>
     anchors.some((a) => s.sku.toLowerCase().includes(a.toLowerCase()))
   );
-  if (!skus.length) {
-    if (/最强|顶级|领先|flagship|top[- ]?tier/i.test(text) && !/\b(Ultra|Max|Pro)\b/i.test(text)) {
-      return { allow: false, reason: "superlative_only" };
+  let verSkus = extractVersionedModelSkus(text, anchors).filter((s) =>
+    anchors.some((a) => s.sku.toLowerCase().includes(a.toLowerCase()))
+  );
+  tierSkus = tierSkus.filter((s) => !isSkuMarkedDeprecatedInContext(text, s.sku));
+  verSkus = verSkus.filter((s) => !isSkuMarkedDeprecatedInContext(text, s.sku));
+
+  if (tierSkus.length) {
+    let skus = tierSkus;
+    const maxRank = Math.max(...skus.map((s) => TIER_WORD_RANK[s.tier] || 0));
+    let top = skus.filter((s) => (TIER_WORD_RANK[s.tier] || 0) === maxRank);
+    if (!top.length) return { allow: false, reason: "no_tier" };
+    const dualFlagship =
+      /当前旗舰|并列旗舰|current flagship|both flagship/i.test(text) && top.length >= 2;
+    if (dualFlagship) {
+      const gens = top.map((s) => s.gen).filter((g) => g != null);
+      if (gens.length >= 2 && Math.max(...gens) === Math.min(...gens)) {
+        return { allow: false, reason: "flagship_conflict" };
+      }
     }
-    return { allow: false, reason: "no_tier_sku" };
-  }
-
-  const maxRank = Math.max(...skus.map((s) => TIER_WORD_RANK[s.tier] || 0));
-  let top = skus.filter((s) => (TIER_WORD_RANK[s.tier] || 0) === maxRank);
-  if (!top.length) return { allow: false, reason: "no_tier" };
-
-  const dualFlagship =
-    /当前旗舰|并列旗舰|current flagship|both flagship/i.test(text) && top.length >= 2;
-  if (dualFlagship) {
-    const gens = top.map((s) => s.gen).filter((g) => g != null);
-    if (gens.length >= 2 && Math.max(...gens) === Math.min(...gens)) {
-      return { allow: false, reason: "flagship_conflict" };
+    top.sort((a, b) => (b.gen ?? -1) - (a.gen ?? -1));
+    const chosen = top[0];
+    if (top.length >= 2 && chosen.gen == null && top[1].gen == null) {
+      return { allow: false, reason: "incomparable" };
     }
+    return { allow: true, chosenSku: chosen.sku, reason: "ok" };
   }
 
-  top.sort((a, b) => (b.gen ?? -1) - (a.gen ?? -1));
-  const chosen = top[0];
-  if (top.length >= 2 && chosen.gen == null && top[1].gen == null) {
-    return { allow: false, reason: "incomparable" };
+  if (verSkus.length) {
+    verSkus.sort((a, b) => (b.gen ?? -1) - (a.gen ?? -1));
+    return { allow: true, chosenSku: verSkus[0].sku, reason: "ok_versioned" };
   }
-  return { allow: true, chosenSku: chosen.sku, reason: "ok" };
+
+  if (/最强|顶级|领先|flagship|top[- ]?tier/i.test(text) && !/\b(Ultra|Max|Pro)\b/i.test(text)) {
+    return { allow: false, reason: "superlative_only" };
+  }
+  return { allow: false, reason: "no_tier_sku" };
 }
 
 export function resolveAuthoritativeNamedSku({ message, webCtx, entity }) {

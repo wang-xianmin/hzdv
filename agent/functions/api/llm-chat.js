@@ -582,6 +582,7 @@ export function buildWebMaterialRules(replyLang, webRuleCtx) {
     out += webMaterialRule7dPrime(replyLang, sku.chosenSku);
     if (flags.hasOfficialDirectSection) {
       out += webMaterialRule7h(replyLang);
+      out += webMaterialRule7i(replyLang);
     }
     return out;
   }
@@ -592,8 +593,20 @@ export function buildWebMaterialRules(replyLang, webRuleCtx) {
   out += webMaterialRule7g(replyLang, webCtx, message, sku.allow);
   if (flags.hasOfficialDirectSection && isQuestionNeedsAuthoritativeAnswer(String(message || ""))) {
     out += webMaterialRule7h(replyLang);
+    out += webMaterialRule7i(replyLang);
   }
   return out;
+}
+
+function webMaterialRule7i(replyLang) {
+  if (replyLang === "en") {
+    return (
+      "7i) When materials list Ultra/Max/Pro SKUs, tier rank wins over lower-tier flash/instruct lines; only when no tier SKU is available, pick the highest version among non-deprecated models. "
+    );
+  }
+  return (
+    "7i）材料含 Ultra/Max/Pro 时以档位优先于 flash 等低档位行；仅无档位型号时，在非下架型号中取最高版本；"
+  );
 }
 
 function webMaterialRule7h(replyLang) {

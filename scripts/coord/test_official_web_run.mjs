@@ -165,7 +165,10 @@ assert.equal(seedDomainMatchesEntity("Ling", "inclusionai.com"), true);
 assert.equal(seedDomainMatchesEntity("Ling", "dashscope.aliyun.com"), false);
 assert.equal(seedDomainMatchesEntity("Ling", "openrouter.ai"), false);
 assert.equal(seedDomainMatchesEntity("Ling", "try-qwen-ai.com"), false);
-assert.deepEqual(officialBrandSeedDomains("Ling-3.1-flash"), ["inclusionai.com"]);
+const lingSeeds = officialBrandSeedDomains("Ling-3.1-flash");
+assert.ok(lingSeeds.includes("developer.ant-ling.com"));
+assert.ok(lingSeeds.includes("inclusionai.com"));
+assert.notDeepEqual(lingSeeds, ["inclusionai.com"]);
 
 const r3Multi = evaluateOfficialMultiCompleteness(
   [{ entity: "Qwen" }, { entity: "Ling" }],
