@@ -33,4 +33,12 @@ const directCtx = {
 const directZh = buildWebMaterialRules("zh", directCtx);
 assert.ok(!directZh.includes("7c）若无【官网直查】"));
 
+const directHigh = {
+  message: "SeriesX 旗舰？",
+  entity: "SeriesX",
+  webCtx: "【官网直查】\nURL: https://seriesx.example/\nSeriesX3-Max\n【官网搜索】\nSeriesX4-Max\n",
+};
+const directHighZh = buildWebMaterialRules("zh", directHigh);
+assert.ok(directHighZh.includes("7h"));
+
 console.log("test_chat_rules_7d.mjs OK");

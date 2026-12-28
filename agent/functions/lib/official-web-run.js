@@ -20,7 +20,7 @@ import {
   trimSectionToCap,
   OFFICIAL_DIRECT_MAX_WITH_SEARCH,
 } from "./official-web-ctx.js";
-import { parseHttpUrl } from "./official-web-guard.js";
+import { parseHttpUrl, isOfficialSiteRootUrl } from "./official-web-guard.js";
 import {
   domainAsciiTokenMatch,
   domainMatchesEntityBrand,
@@ -41,6 +41,8 @@ import {
 import {
   isQuestionNeedsAuthoritativeAnswer,
   officialDirectLandingEntityRelevant,
+  extractSeriesAnchors,
+  bestMainGenerationFromAttempt,
 } from "./web-intel-material-hints.js";
 import {
   maxCalendarDateFromText,
@@ -73,9 +75,24 @@ function computeConflictSwap(allResults, attempt, fi, candidates, budget) {
   );
 }
 
+let directCompareOpts = null;
+
 function compareOfficialDirectAttempts(a, b) {
   if (!a || !a.ok) return 1;
   if (!b || !b.ok) return -1;
+  const opts = directCompareOpts;
+  let genA = null;
+  let genB = null;
+  if (opts && opts.authoritativeQuestion) {
+    const anchors = extractSeriesAnchors(opts.message, opts.entity);
+    if (anchors.length) {
+      genA = bestMainGenerationFromAttempt(a, opts.message, opts.entity);
+      genB = bestMainGenerationFromAttempt(b, opts.message, opts.entity);
+      if (genA != null && genB != null && genA !== genB) {
+        return genB - genA;
+      }
+    }
+  }
   const wA = isPublishQualityWeak(a);
   const wB = isPublishQualityWeak(b);
   if (wA !== wB) return wA ? 1 : -1;
@@ -87,16 +104,42 @@ function compareOfficialDirectAttempts(a, b) {
   const sc = scoreOfficialDirectUrl(a.url) - scoreOfficialDirectUrl(b.url);
   if (sc !== 0) return -sc;
   if (da !== db) return db - da;
+  if (
+    opts &&
+    opts.authoritativeQuestion &&
+    opts.officialDomain &&
+    genA != null &&
+    genB != null &&
+    genA === genB
+  ) {
+    const rA = isOfficialSiteRootUrl(a.url, opts.officialDomain);
+    const rB = isOfficialSiteRootUrl(b.url, opts.officialDomain);
+    if (rA !== rB) return rB ? 1 : -1;
+  }
   const ia = a._loopIdx != null ? a._loopIdx : 0;
   const ib = b._loopIdx != null ? b._loopIdx : 0;
   return ib - ia;
 }
 
-function pickPrimaryDirectAttempt(attempts) {
+export function pickPrimaryDirectAttemptWithOpts(attempts, opts) {
+  const prev = directCompareOpts;
+  directCompareOpts = opts || null;
+  try {
+    return pickPrimaryDirectAttempt(attempts);
+  } finally {
+    directCompareOpts = prev;
+  }
+}
+
+export function pickPrimaryDirectAttempt(attempts) {
   const list = (Array.isArray(attempts) ? attempts : []).filter((a) => a && a.ok);
   if (!list.length) return null;
-  const nonWeak = list.filter((a) => !isPublishQualityWeak(a));
-  const pool = nonWeak.length ? nonWeak : list;
+  let pool = list;
+  const opts = directCompareOpts;
+  if (!opts || !opts.authoritativeQuestion) {
+    const nonWeak = list.filter((a) => !isPublishQualityWeak(a));
+    pool = nonWeak.length ? nonWeak : list;
+  }
   const sorted = pool.slice().sort((a, b) => compareOfficialDirectAttempts(a, b));
   return sorted[0] || null;
 }
@@ -590,6 +633,15 @@ export async function runOfficialWebPath(env, plan, ctx) {
   );
   let direct = null;
   const directAttempts = [];
+  let rootSubstantiveOk = false;
+  directCompareOpts = authoritativeQ
+    ? {
+        authoritativeQuestion: true,
+        message: userMessage,
+        entity: plan.entity,
+        officialDomain: domain,
+      }
+    : null;
   const fetchDeadline = officialOpDeadlineMs(budget, hasMaterial);
   for (let fi = 0; fi < candidates.length; fi++) {
     if (budget.remaining() < OFFICIAL_MIN_STEP_MS) break;
@@ -631,18 +683,36 @@ export async function runOfficialWebPath(env, plan, ctx) {
         continue;
       }
       directAttempts.push(attempt);
+      if (
+        authoritativeQ &&
+        isOfficialSiteRootUrl(attempt.url, domain) &&
+        attempt.materialTier === "substantive" &&
+        !isPublishQualityWeak(attempt)
+      ) {
+        rootSubstantiveOk = true;
+      }
       const conflictSwap = computeConflictSwap(allResults, attempt, fi, candidates, budget);
       const shouldStopDirectLoop =
-        attempt.materialTier === "substantive" && conflictSwap === false;
+        attempt.materialTier === "substantive" &&
+        conflictSwap === false &&
+        (!authoritativeQ ||
+          rootSubstantiveOk ||
+          isOfficialSiteRootUrl(attempt.url, domain));
       if (!shouldStopDirectLoop) {
         const why =
           attempt.materialTier !== "substantive"
             ? uiLang === "en"
               ? "tier=" + (attempt.materialTier || "snippet")
               : "档位=" + (attempt.materialTier || "snippet")
-            : uiLang === "en"
-              ? "conflict_swap"
-              : "检索日期新于直读";
+            : authoritativeQ &&
+                !rootSubstantiveOk &&
+                !isOfficialSiteRootUrl(attempt.url, domain)
+              ? uiLang === "en"
+                ? "root_not_substantive_yet"
+                : "根未达标继续"
+              : uiLang === "en"
+                ? "conflict_swap"
+                : "检索日期新于直读";
         notes.push(
           uiLang === "en"
             ? "② Official direct read continue: " + why

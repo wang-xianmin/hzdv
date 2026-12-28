@@ -81,6 +81,7 @@ import {
   isQuestionNeedsAuthoritativeAnswer,
   parseWebCtxMaterialFlags,
   officialSearchAllowsNamedSku,
+  resolveAuthoritativeNamedSku,
 } from "../lib/web-intel-material-hints.js";
 import {
   appendPhasedWebSummarizeFallbacks,
@@ -574,11 +575,14 @@ export function buildWebMaterialRules(replyLang, webRuleCtx) {
   const message = webRuleCtx && webRuleCtx.message;
   const entity = webRuleCtx && webRuleCtx.entity;
   const flags = parseWebCtxMaterialFlags(String(webCtx || ""));
-  const sku = officialSearchAllowsNamedSku({ message, webCtx, entity });
+  const sku = resolveAuthoritativeNamedSku({ message, webCtx, entity });
   let out = "";
   if (sku.allow) {
     out += webMaterialRule7cPrime(replyLang, sku.chosenSku);
     out += webMaterialRule7dPrime(replyLang, sku.chosenSku);
+    if (flags.hasOfficialDirectSection) {
+      out += webMaterialRule7h(replyLang);
+    }
     return out;
   }
   if (!flags.hasOfficialDirectSection) {
@@ -586,7 +590,21 @@ export function buildWebMaterialRules(replyLang, webRuleCtx) {
   }
   out += webMaterialRule7d(replyLang, webCtx, message);
   out += webMaterialRule7g(replyLang, webCtx, message, sku.allow);
+  if (flags.hasOfficialDirectSection && isQuestionNeedsAuthoritativeAnswer(String(message || ""))) {
+    out += webMaterialRule7h(replyLang);
+  }
   return out;
+}
+
+function webMaterialRule7h(replyLang) {
+  if (replyLang === "en") {
+    return (
+      "7h) With [Official direct read], if multiple pages or [Official site search] disagree on the current series SKU, prefer the higher main generation and newer-dated official wording across all sections; do not lock the answer on one older deep article alone. "
+    );
+  }
+  return (
+    "7h）存在【官网直查】时，若多页直读或【官网搜索】对同系列型号不一致，须综合各段材料取更高主世代、更晚日期的官方表述，不得单凭一篇旧深链正文定当前旗舰；"
+  );
 }
 
 function webMaterialRule7g(replyLang, webCtx, message, skuAllow) {
