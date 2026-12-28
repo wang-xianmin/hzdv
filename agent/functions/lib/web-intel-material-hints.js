@@ -88,6 +88,121 @@ export function pickNextOpenCandidate(webCtx) {
   return "";
 }
 
+
+const TIER_WORD_RANK = { ultra: 3, max: 2, pro: 1 };
+
+export function extractSeriesAnchors(message, entity) {
+  const raw = `${String(entity || "")} ${String(message || "")}`;
+  const anchors = [];
+  const re = /\b([A-Za-z][A-Za-z0-9]{1,24})\b/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    const w = m[1];
+    if (/^(flagship|latest|current|which|model|series|the|and)$/i.test(w)) continue;
+    if (!anchors.some((a) => a.toLowerCase() === w.toLowerCase())) anchors.push(w);
+  }
+  return anchors;
+}
+
+export function parseSkuMainGeneration(skuFragment) {
+  const m = String(skuFragment || "").match(/(\d+(?:\.\d+)?)/);
+  return m ? parseFloat(m[1]) : null;
+}
+
+function extractTieredSkuCandidates(text, anchors) {
+  const found = [];
+  for (const anchor of anchors) {
+    const esc = anchor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`${esc}(\\d+(?:\\.\\d+)?)?[- ]?(Ultra|Max|Pro)\\b`, "gi");
+    let m;
+    while ((m = re.exec(text))) {
+      const sku = m[0];
+      const tier = String(m[2]).toLowerCase();
+      if (!found.some((f) => f.sku.toLowerCase() === sku.toLowerCase())) {
+        found.push({
+          sku,
+          tier,
+          gen: parseSkuMainGeneration(sku),
+          anchor: anchor,
+        });
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * 权威问、无【官网直查】时，摘要是否允许点名 SKU（非众数、锚对齐、世代比价）。
+ */
+export function officialSearchAllowsNamedSku({ message, webCtx, entity }) {
+  const flags = parseWebCtxMaterialFlags(webCtx);
+  if (!isQuestionNeedsAuthoritativeAnswer(message)) {
+    return { allow: false, reason: "not_authoritative" };
+  }
+  if (flags.hasOfficialDirectSection) {
+    return { allow: false, reason: "has_direct" };
+  }
+  if (flags.hasInsufficientMark) {
+    return { allow: false, reason: "insufficient" };
+  }
+  if (!flags.hasOfficialSearchSection && !flags.hasDisclaimer) {
+    return { allow: false, reason: "no_search" };
+  }
+  const anchors = extractSeriesAnchors(message, entity);
+  if (!anchors.length) return { allow: false, reason: "no_anchor" };
+
+  const text = String(webCtx || "");
+  let skus = extractTieredSkuCandidates(text, anchors);
+  skus = skus.filter((s) =>
+    anchors.some((a) => s.sku.toLowerCase().includes(a.toLowerCase()))
+  );
+  if (!skus.length) {
+    if (/最强|顶级|领先|flagship|top[- ]?tier/i.test(text) && !/\b(Ultra|Max|Pro)\b/i.test(text)) {
+      return { allow: false, reason: "superlative_only" };
+    }
+    return { allow: false, reason: "no_tier_sku" };
+  }
+
+  const maxRank = Math.max(...skus.map((s) => TIER_WORD_RANK[s.tier] || 0));
+  let top = skus.filter((s) => (TIER_WORD_RANK[s.tier] || 0) === maxRank);
+  if (!top.length) return { allow: false, reason: "no_tier" };
+
+  const dualFlagship =
+    /当前旗舰|并列旗舰|current flagship|both flagship/i.test(text) && top.length >= 2;
+  if (dualFlagship) {
+    const gens = top.map((s) => s.gen).filter((g) => g != null);
+    if (gens.length >= 2 && Math.max(...gens) === Math.min(...gens)) {
+      return { allow: false, reason: "flagship_conflict" };
+    }
+  }
+
+  top.sort((a, b) => (b.gen ?? -1) - (a.gen ?? -1));
+  const chosen = top[0];
+  if (top.length >= 2 && chosen.gen == null && top[1].gen == null) {
+    return { allow: false, reason: "incomparable" };
+  }
+  return { allow: true, chosenSku: chosen.sku, reason: "ok" };
+}
+
+/** B2：直读落地页是否与问句/entity 锚相关 */
+export function officialDirectLandingEntityRelevant({ url, text, entity, message }) {
+  const anchors = [
+    ...extractSeriesAnchors(message, ""),
+    ...extractSeriesAnchors("", entity),
+  ];
+  const uniq = [];
+  for (const a of anchors) {
+    if (!uniq.some((u) => u.toLowerCase() === a.toLowerCase())) uniq.push(a);
+  }
+  if (!uniq.length) return true;
+  const blob = (`${url || ""} ${text || ""}`).toLowerCase();
+  const path = String(url || "").toLowerCase();
+  if (/lingma|tongyi-lingma|通义灵码/.test(path) && uniq.some((a) => /^qwen$/i.test(a))) {
+    return false;
+  }
+  return uniq.some((a) => blob.includes(a.toLowerCase()));
+}
+
 /**
  * LLM 决策之后应用；必要时将 stop 改写为 search/open。
  */

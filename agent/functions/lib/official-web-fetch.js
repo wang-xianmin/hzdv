@@ -1,4 +1,5 @@
 import {
+  hostAllowedForOfficialRedirect,
   normalizeHostname,
   parseHttpUrl,
   validatePublicHostname,
@@ -300,7 +301,16 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
           return { ok: false, error: "bad_redirect" };
         }
         current = parseHttpUrl(nextUrl, domain);
-        if (!current) return { ok: false, error: "redirect_host" };
+        if (!current) {
+          const loose = parseHttpUrl(nextUrl, "");
+          if (
+            !loose ||
+            !hostAllowedForOfficialRedirect(loose.host, domain)
+          ) {
+            return { ok: false, error: "redirect_host" };
+          }
+          current = loose;
+        }
         const d2 = await validatePublicHostname(current.host, {
           fetchImpl: fetchFn,
           deadlineMs: deadline,

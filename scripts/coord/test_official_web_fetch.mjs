@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import {
+  hostAllowedForOfficialRedirect,
+  registrableDomain,
+} from "../../agent/functions/lib/official-web-guard.js";
+import {
   fetchOfficialPage,
   isJsShellText,
   stripHtmlToText,
@@ -528,4 +532,17 @@ assert.equal(dedupUrlCount, 2, "dedup got " + dedupUrlCount);
 assert.ok(dedupSec.includes("https://openrouter.ai/fr/collections"));
 assert.ok(dedupSec.includes("unique"));
 
+assert.equal(registrableDomain("bailian.console.aliyun.com"), "aliyun.com");
+assert.ok(
+  hostAllowedForOfficialRedirect("help.aliyun.com", "dashscope.aliyun.com")
+);
+
 console.log("test_official_web_fetch.mjs OK");
+
+
+assert.equal(registrableDomain("bailian.console.aliyun.com"), "aliyun.com");
+assert.ok(
+  hostAllowedForOfficialRedirect("help.aliyun.com", "dashscope.aliyun.com")
+);
+
+

@@ -176,5 +176,61 @@ const r3Multi = evaluateOfficialMultiCompleteness(
 assert.equal(r3Multi.ok, false);
 assert.ok(r3Multi.missing.includes("Ling"));
 
-console.log("test_official_web_run.mjs OK");
 
+
+
+{
+  const dohOk = () => ({
+    ok: true,
+    json: async () => ({
+      Status: 0,
+      Answer: [{ type: 1, data: "93.184.216.34" }],
+    }),
+  });
+  let hops = 0;
+  const fetchR = async (url, init) => {
+    const u = String(url);
+    if (u.includes("dns-query")) return dohOk();
+    if (init && init.redirect === "manual" && u.includes("dashscope.aliyun.com")) {
+      return {
+        ok: true,
+        status: 301,
+        headers: { get: (k) => (k === "location" ? "https://help.aliyun.com/lingma/code" : null) },
+      };
+    }
+    if (u.includes("lingma")) {
+      hops += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "text/html" },
+        arrayBuffer: async () =>
+          new TextEncoder().encode("<html><title>通义灵码</title></html>").buffer,
+      };
+    }
+    return { ok: false, status: 404 };
+  };
+  const unrelated = await runOfficialWebPath(
+    {},
+    {
+      strategy: "official",
+      official_domain: "dashscope.aliyun.com",
+      official_urls: ["https://dashscope.aliyun.com/"],
+      entity: "Qwen",
+      queries: [],
+    },
+    {
+      budget: new WebsearchBudget(60000),
+      notes: [],
+      uiLang: "zh",
+      message: "Qwen 系列的旗舰模型是哪个？",
+      fetchImpl: fetchR,
+      maxResults: 3,
+      searchDepth: "basic",
+    }
+  );
+  const ds = (unrelated.partialSections && unrelated.partialSections.directSection) || "";
+  assert.ok(!ds.includes("【官网直查】"));
+}
+
+console.log("test_official_web_run.mjs OK");

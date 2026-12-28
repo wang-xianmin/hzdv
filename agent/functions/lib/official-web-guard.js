@@ -29,6 +29,23 @@ export function hostMatchesOfficialDomain(host, officialDomain) {
   return h.endsWith("." + d);
 }
 
+
+export function registrableDomain(host) {
+  const h = normalizeHostname(host);
+  if (!h) return "";
+  const parts = h.split(".").filter(Boolean);
+  if (parts.length < 2) return h;
+  return parts.slice(-2).join(".");
+}
+
+export function hostAllowedForOfficialRedirect(host, lockedDomain) {
+  const h = normalizeHostname(host);
+  const d = normalizeHostname(lockedDomain);
+  if (!h || !d) return false;
+  if (hostMatchesOfficialDomain(h, d)) return true;
+  return registrableDomain(h) === registrableDomain(d);
+}
+
 export function parseHttpUrl(url, officialDomain) {
   const s = String(url || "").trim();
   if (!s || s.length > 2048) return null;
