@@ -69,27 +69,48 @@ const WEB_CTX_SECTION_BREAK =
   /^(【官网搜索】|【材料说明】|【联网材料不足】|\[Official site search\]|\[Web material note\]|\[Web material insufficient\])/;
 
 export function extractOfficialDirectReadUrls(webCtx) {
-  const lines = String(webCtx || "").split("\n");
-  let inDirect = false;
+  const s = String(webCtx || "");
   const out = [];
   const seen = new Set();
+  function add(rawUrl) {
+    let url = String(rawUrl || "").trim();
+    if (!url) return;
+    url = url.split(/\s+fetchedAt=/i)[0].trim();
+    if (!/^https:\/\//i.test(url)) return;
+    if (!seen.has(url)) {
+      seen.add(url);
+      out.push(url);
+    }
+  }
+
+  const inlineRe =
+    /(?:【官网直查】URL：|\[Official direct read\]\s*URL:)\s*(https:\/\/\S+)/gi;
+  let m;
+  while ((m = inlineRe.exec(s))) {
+    add(m[1]);
+  }
+
+  const lines = s.split("\n");
+  let inDirect = false;
   for (const raw of lines) {
     const t = raw.trim();
+    if (/^【官网直查】URL：/.test(t) || /^\[Official direct read\]\s*URL:/i.test(t)) {
+      inDirect = true;
+      const lm = /(https:\/\/\S+)/.exec(t);
+      if (lm) add(lm[1]);
+      continue;
+    }
     if (!inDirect) {
-      if (t === DIRECT_SECTION_START_ZH || DIRECT_SECTION_START_EN.test(t)) {
+      if (t === DIRECT_SECTION_START_ZH || /^\[Official direct read\]\s*$/i.test(t)) {
         inDirect = true;
       }
       continue;
     }
     if (WEB_CTX_SECTION_BREAK.test(t)) break;
-    const m = /^URL:\s*(https:\/\/\S+)/i.exec(t) || /^URL：\s*(https:\/\/\S+)/.exec(t);
-    if (m) {
-      const u = m[1].trim();
-      if (!seen.has(u)) {
-        seen.add(u);
-        out.push(u);
-      }
-    }
+    if (t === "---") continue;
+    const um =
+      /^URL:\s*(https:\/\/\S+)/i.exec(t) || /^URL：\s*(https:\/\/\S+)/.exec(t);
+    if (um) add(um[1]);
   }
   return out;
 }
