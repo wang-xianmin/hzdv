@@ -24,6 +24,11 @@ import {
 } from "../lib/web-research-plan.js";
 import { resolveVendorsForCoerce } from "../lib/official-web-discover.js";
 import {
+  isVendorOfficialPriceCompareQuestion,
+  mapSkuAnchorByPlanEntity,
+  entityPriceMaterialReady,
+} from "../lib/official-platform-price.js";
+import {
   WebsearchBudget,
   runOfficialWebPath,
   runGeneralTavily,
@@ -150,6 +155,17 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
   let anyMaterial = false;
   const mergedDirect = [];
   const mergedSearch = [];
+  const vendorsForPrice = resolveVendorsForCoerce(runCtx.message, runCtx.history || []);
+  const isPriceCompare = isVendorOfficialPriceCompareQuestion(
+    runCtx.message,
+    vendorsForPrice
+  );
+  const skuAnchors = isPriceCompare
+    ? mapSkuAnchorByPlanEntity(runCtx.message, plans)
+    : {};
+  runCtx.isVendorOfficialPriceCompare = isPriceCompare;
+  runCtx.priceCompareSkuAnchors = skuAnchors;
+
   const perEntityHasSections = {};
 
   for (const sub of plans) {
@@ -160,7 +176,23 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
       off = { ok: false, official: { strategy: "official", fallback: true } };
     }
     if (sub && sub.entity) {
-      perEntityHasSections[sub.entity] = !!(off && off.ok && off.partialSections);
+      if (isPriceCompare) {
+        const anchor = skuAnchors[sub.entity];
+        const merged = [
+          off && off.partialSections && off.partialSections.directSection,
+          off && off.partialSections && off.partialSections.searchSection,
+        ]
+          .filter(Boolean)
+          .join("\n");
+        perEntityHasSections[sub.entity] = !!(
+          off &&
+          off.ok &&
+          anchor &&
+          entityPriceMaterialReady(merged, anchor)
+        );
+      } else {
+        perEntityHasSections[sub.entity] = !!(off && off.ok && off.partialSections);
+      }
     }
     if (off && off.official && off.official.domain) domains.push(off.official.domain);
     for (const h of extractHostsFromOfficialRun(off, null)) allHosts.add(h);

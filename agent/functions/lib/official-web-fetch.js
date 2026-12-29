@@ -8,6 +8,10 @@ import {
   buildOfficialPageText,
   classifyMaterialTier,
 } from "./official-web-static-extract.js";
+import {
+  extractOutboundHttpsLinks,
+  mergeSkuPriceExcerpt,
+} from "./official-platform-price.js";
 
 const MAX_BYTES = 300 * 1024;
 const ALLOWED_CT =
@@ -362,6 +366,7 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
           visibleLen: 0,
         };
       }
+      const outboundLinks = extractOutboundHttpsLinks(raw);
       const built = buildOfficialPageText(
         { raw, contentType: ct, url: current.url },
         isJsShellText
@@ -379,16 +384,23 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         ldJsonArticleBodyLen: built.ldJsonArticleBodyLen,
         feedParsed: built.feedParsed,
       });
+      let excerpt = selectRelevantExcerpt(text, opts && opts.focusText, 3000);
+      if (opts && opts.skuAnchor) {
+        excerpt = mergeSkuPriceExcerpt(text, opts.skuAnchor, 3000, excerpt);
+      }
       return {
         ok: true,
         url: current.url,
         fetchedAt: Date.now(),
-        text: selectRelevantExcerpt(text, opts && opts.focusText, 3000),
+        text: excerpt,
         contentType: ct,
         truncated,
         materialTier,
         extractSources: built.extractSources,
-        visibleLen: built.visibleMainArticlePlain, ldJsonArticleBodyLen: built.ldJsonArticleBodyLen, feedParsed: built.feedParsed,
+        visibleLen: built.visibleMainArticlePlain,
+        ldJsonArticleBodyLen: built.ldJsonArticleBodyLen,
+        feedParsed: built.feedParsed,
+        outboundLinks,
       };
     } catch (e) {
       if (e && e.name === "AbortError") return { ok: false, error: "timeout" };

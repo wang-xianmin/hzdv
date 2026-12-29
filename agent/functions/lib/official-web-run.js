@@ -23,7 +23,7 @@ import {
   trimSectionToCap,
   OFFICIAL_DIRECT_MAX_WITH_SEARCH,
 } from "./official-web-ctx.js";
-import { parseHttpUrl, isOfficialSiteRootUrl } from "./official-web-guard.js";
+import { parseHttpUrl, isOfficialSiteRootUrl, registrableDomain } from "./official-web-guard.js";
 import {
   domainAsciiTokenMatch,
   domainMatchesEntityBrand,
@@ -47,6 +47,12 @@ import {
   extractSeriesAnchors,
   bestMainGenerationFromAttempt,
 } from "./web-intel-material-hints.js";
+import {
+  entityPriceMaterialReady,
+  isPlatformCatalogOrMarketingLanding,
+  pickPriceFollowHref,
+  isRejectedPlatformMarketingFinalUrl,
+} from "./official-platform-price.js";
 import {
   maxCalendarDateFromText,
   tierRank,
@@ -536,6 +542,51 @@ export async function discoverOfficialDomain(env, entity, budget, opts) {
 }
 
 
+
+async function maybeFollowPlatformPriceLink(direct, ctx, plan, budget, skuAnchor, uiLang, notes) {
+  if (!ctx || !ctx.isVendorOfficialPriceCompare || !skuAnchor || !direct || !direct.ok) {
+    return direct;
+  }
+  if (entityPriceMaterialReady(direct.text, skuAnchor)) return direct;
+  const links = direct.outboundLinks || [];
+  if (!links.length) {
+    if (!isPlatformCatalogOrMarketingLanding(direct, skuAnchor)) return direct;
+    return direct;
+  }
+  let landingReg = "";
+  try {
+    landingReg = registrableDomain(new URL(direct.url).hostname);
+  } catch (e) {
+    return direct;
+  }
+  const picked = pickPriceFollowHref(links, { skuAnchor, landingRegistrable: landingReg });
+  if (!picked || !picked.href) return direct;
+  if (budget.remaining() < OFFICIAL_MIN_STEP_MS) return direct;
+  const fetchCap = Math.min(OFFICIAL_FETCH_MAX_MS, Math.max(0, budget.deadline - Date.now()));
+  if (fetchCap < OFFICIAL_MIN_STEP_MS) return direct;
+  let lockHost = "";
+  try {
+    lockHost = new URL(picked.href).hostname;
+  } catch (e) {
+    return direct;
+  }
+  notes.push(
+    uiLang === "en"
+      ? "② Platform price follow: " + picked.href
+      : "② 平台导流跟链：" + picked.href
+  );
+  const follow = await fetchOfficialPage(picked.href, lockHost, {
+    deadlineMs: Date.now() + fetchCap,
+    fetchImpl: ctx.fetchImpl,
+    focusText: buildOfficialFetchFocus(ctx, plan) + " " + skuAnchor,
+    skuAnchor,
+  });
+  if (!follow.ok) return direct;
+  if (isRejectedPlatformMarketingFinalUrl(follow.url, landingReg)) return direct;
+  if (!entityPriceMaterialReady(follow.text, skuAnchor)) return direct;
+  return follow;
+}
+
 function buildOfficialFetchFocus(ctx, plan) {
   const parts = [];
   if (ctx && ctx.message) parts.push(String(ctx.message));
@@ -673,10 +724,15 @@ export async function runOfficialWebPath(env, plan, ctx) {
       );
     }
     const t0 = Date.now();
+    const skuAnchorLoop =
+      ctx && ctx.priceCompareSkuAnchors && plan.entity
+        ? ctx.priceCompareSkuAnchors[plan.entity]
+        : null;
     const attempt = await fetchOfficialPage(fetchUrl, domain, {
       deadlineMs: Date.now() + fetchCap,
       fetchImpl: ctx.fetchImpl,
       focusText: buildOfficialFetchFocus(ctx, plan),
+      skuAnchor: skuAnchorLoop || undefined,
     });
     const ms = Date.now() - t0;
     if (attempt.ok) {
@@ -757,6 +813,26 @@ export async function runOfficialWebPath(env, plan, ctx) {
         : "② 官网直读跳过：" + (attempt.error || "失败")
     );
   }
+  const skuAnchor =
+    ctx && ctx.priceCompareSkuAnchors && plan.entity
+      ? ctx.priceCompareSkuAnchors[plan.entity]
+      : null;
+  if (direct && ctx && ctx.isVendorOfficialPriceCompare && skuAnchor) {
+    const followed = await maybeFollowPlatformPriceLink(
+      direct,
+      ctx,
+      plan,
+      budget,
+      skuAnchor,
+      uiLang,
+      notes
+    );
+    if (followed && followed.ok && followed !== direct) {
+      directAttempts = [followed];
+      direct = followed;
+    }
+  }
+
   if (!direct && directAttempts.length) {
     direct = pickPrimaryDirectAttempt(directAttempts);
     if (direct) {
