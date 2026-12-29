@@ -1,3 +1,4 @@
+import { bumpFromOpts } from "./official-subrequest.js";
 import {
   hostAllowedForOfficialRedirect,
   normalizeHostname,
@@ -273,6 +274,7 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
     fetchImpl: fetchFn,
     deadlineMs: deadline,
     timeoutMs: Math.min(2500, remainingMs(deadline)),
+    subrequestCtx: opts && (typeof opts.subrequestCount === "number" ? opts : opts.subrequestCtx),
   });
   if (!doh.ok) return { ok: false, error: "doh_" + (doh.error || "fail") };
 
@@ -283,6 +285,7 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), rem) : null;
     try {
+      bumpFromOpts(opts, 1);
       const res = await fetchFn(current.url, {
         method: "GET",
         redirect: "manual",
@@ -320,6 +323,7 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
           fetchImpl: fetchFn,
           deadlineMs: deadline,
           timeoutMs: Math.min(2500, remainingMs(deadline)),
+          subrequestCtx: opts && (typeof opts.subrequestCount === "number" ? opts : opts.subrequestCtx),
         });
         if (!d2.ok) return { ok: false, error: "redirect_doh" };
         redirects += 1;

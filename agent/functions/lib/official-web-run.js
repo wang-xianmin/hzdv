@@ -50,7 +50,7 @@ import {
   extractSeriesAnchors,
   bestMainGenerationFromAttempt,
 } from "./web-intel-material-hints.js";
-import { bumpSubrequests } from "./official-subrequest.js";
+import { bumpSubrequests, bumpFromOpts } from "./official-subrequest.js";
 import {
   entityPriceMaterialReady,
   fitSectionAroundSkuAnchor,
@@ -442,6 +442,7 @@ async function discoverFromTavilyPack(env, ent, budget, opts, pack) {
       fetchImpl: opts && opts.fetchImpl,
       deadlineMs: officialOpDeadlineMs(budget, false) || budget.deadline,
       timeoutMs: dohTmo,
+      subrequestCtx: opts,
     });
     if (v.ok) return { ok: true, domain: dom, sourceUrl: r.url };
   }
@@ -483,6 +484,7 @@ async function tryDiscoverBrandSeedDomains(env, ent, budget, opts) {
       fetchImpl: opts && opts.fetchImpl,
       deadlineMs: officialOpDeadlineMs(budget, false) || budget.deadline,
       timeoutMs: dohTmo,
+      subrequestCtx: opts,
     });
     if (!v.ok) continue;
     const fetchCap = Math.min(
@@ -492,6 +494,7 @@ async function tryDiscoverBrandSeedDomains(env, ent, budget, opts) {
     const probe = await fetchOfficialPage("https://" + dom + "/", dom, {
       deadlineMs: Date.now() + fetchCap,
       fetchImpl: opts && opts.fetchImpl,
+      subrequestCtx: opts,
     });
     const gate = brandSeedRootRejectsDomainLock(probe, ent);
     if (gate.reject) continue;
@@ -531,6 +534,13 @@ export function evaluateOfficialMultiCompleteness(plans, perEntityHasSections, c
 }
 
 
+
+function officialPathSearchTavily(env, q, tavilyOpts, subCtx) {
+  if (subCtx && typeof subCtx.subrequestCount === "number") bumpSubrequests(subCtx, 1);
+  else bumpFromOpts(tavilyOpts, 1);
+  return searchTavily(env, q, tavilyOpts);
+}
+
 export async function discoverOfficialDomain(env, entity, budget, opts) {
   const ent = String(entity || "").trim().slice(0, 80);
   const searchTmo = officialStepTimeoutMs(budget, false, 8000);
@@ -542,11 +552,12 @@ export async function discoverOfficialDomain(env, entity, budget, opts) {
   for (const q of queries) {
     const tmo = officialStepTimeoutMs(budget, false, 8000);
     if (tmo < OFFICIAL_MIN_STEP_MS) break;
-    const pack = await searchTavily(env, q, {
-      skipRefine: true,
-      maxResults: 5,
-      timeoutMs: tmo,
-    });
+    const pack = await officialPathSearchTavily(
+      env,
+      q,
+      { skipRefine: true, maxResults: 5, timeoutMs: tmo },
+      opts
+    );
     const hit = await discoverFromTavilyPack(env, ent, budget, opts, pack);
     if (hit) return hit;
   }
@@ -594,6 +605,7 @@ async function maybeFollowPlatformPriceLink(direct, ctx, plan, budget, skuAnchor
     focusText: buildOfficialFetchFocus(ctx, plan) + " " + skuAnchor,
     skuAnchor,
     priceCompareMaterial: true,
+    subrequestCtx: ctx,
   });
   const fReady = follow.ok && entityPriceMaterialReady(follow.text, skuAnchor);
   notes.push(
@@ -639,7 +651,11 @@ function buildOfficialFetchFocus(ctx, plan) {
 async function coordTestOfficialSearchTavily(env, q, opts) {
   const hook = globalThis.__HZDV_COORD_TEST_OFFICIAL_SEARCH_TAVILY;
   if (typeof hook === "function") return hook(env, q, opts);
-  return searchTavily(env, q, opts);
+  const subCtx =
+    opts && typeof opts.subrequestCount === "number"
+      ? opts
+      : opts && opts.subrequestCtx;
+  return officialPathSearchTavily(env, q, opts, subCtx);
 }
 
 export async function runOfficialWebPath(env, plan, ctx) {
@@ -700,6 +716,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
       maxResults: Math.min(ctx.maxResults || 5, 5),
       searchDepth: ctx.searchDepth || "basic",
       timeoutMs: tmo,
+      subrequestCtx: ctx,
     });
     searchPacks.push(pack);
     if (officialHasMaterial([pack], null)) hasMaterial = true;
@@ -771,6 +788,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
       fetchImpl: ctx.fetchImpl,
       focusText: buildOfficialFetchFocus(ctx, plan),
       skuAnchor: skuAnchorLoop || undefined,
+      subrequestCtx: ctx,
     });
     const ms = Date.now() - t0;
     if (attempt.ok) {

@@ -397,6 +397,26 @@ async function maybeApplyWebIntelLevel2Supplementary(
 }
 
 
+
+function shouldSuppressT2AfterOfficial(runCtx, payload) {
+  if (!runCtx || !runCtx.officialAttempted) return false;
+  if (runCtx.officialMaterialInsufficient) return true;
+  const skipped = payload && payload.skipped;
+  if (skipped === "search_failed" || skipped === "insufficient_subrequests") return true;
+  const err = String((payload && payload.webSearch && payload.webSearch.error) || "");
+  if (/too many subrequests/i.test(err)) return true;
+  if (payload && payload.official && payload.official.fallback) return true;
+  return false;
+}
+
+async function attachWebIntelLoopMetaGuarded(env, phone, message, systemSettings, payload, runCtx) {
+  if (shouldSuppressT2AfterOfficial(runCtx, payload)) {
+    return Object.assign({}, payload, { webIntelLoop: { eligible: false } });
+  }
+  if (payload && payload.webIntelLoop && payload.webIntelLoop.eligible === false) return payload;
+  return attachWebIntelLoopMeta(env, phone, message, systemSettings, payload);
+}
+
 async function attachWebIntelLoopMeta(env, phone, message, systemSettings, payload) {
   if (!payload || payload.success !== true) return payload;
   if (resolveWebIntelLevel(systemSettings) !== 2) return payload;
@@ -462,9 +482,11 @@ async function executeGeneralOnly(env, message, ctx) {
         ? "② Tavily failed: " + (pack.error || "error")
         : "② Tavily 失败：" + (pack.error || "错误")
     );
+    const errStr = String(pack.error || "error");
+    const tooMany = /too many subrequests/i.test(errStr);
     return {
       success: true,
-      skipped: "search_failed",
+      skipped: tooMany ? "insufficient_subrequests" : "search_failed",
       webCtx: "",
       webSearch: { query: pack.query, count: 0, latencyMs: pack.latencyMs, error: pack.error },
       webPlan: null,
@@ -603,6 +625,8 @@ export async function onRequest(context) {
 
   const runCtx = {
     subrequestCount: 0,
+    officialAttempted: false,
+    officialMaterialInsufficient: false,
     uiLang,
     replyLang,
     notes,
@@ -675,6 +699,7 @@ export async function onRequest(context) {
     let officialHandled = false;
 
     if (routeStrategy === "official_multi" && webPlan && budget.canSpend(5000)) {
+      runCtx.officialAttempted = true;
       let multi;
       try {
         multi = await executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang);
@@ -693,6 +718,7 @@ export async function onRequest(context) {
           },
         };
       }
+      if (multi && !multi.ok) runCtx.officialMaterialInsufficient = true;
       if (multi && multi.ok) {
         officialMeta = multi.official;
         notes.push(
@@ -701,7 +727,7 @@ export async function onRequest(context) {
             : "② 搜网完成 → 下一步：生成回答"
         );
         return jsonResponse(
-          await attachWebIntelLoopMeta(env, body.phone, message, ss, {
+          await attachWebIntelLoopMetaGuarded(env, body.phone, message, ss, {
           success: true,
           phase: "websearch",
           webCtx: multi.webCtx,
@@ -716,7 +742,7 @@ export async function onRequest(context) {
           },
           notes,
           latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
-        })
+        }, runCtx)
         );
       }
       const vendorsPc = resolveVendorsForCoerce(message, researchHistory);
@@ -799,6 +825,7 @@ export async function onRequest(context) {
     }
 
     if (routeStrategy === "official" && budget.canSpend(5000)) {
+      runCtx.officialAttempted = true;
       let off;
       try {
         off = await runOfficialWebPath(env, plan, runCtx);
@@ -810,6 +837,7 @@ export async function onRequest(context) {
         webPlan.domains = [off.official.domain];
         webPlan.result_hosts = extractHostsFromOfficialRun(off, null);
       }
+      if (!off.ok) runCtx.officialMaterialInsufficient = true;
       if (off.ok && off.partialSections) {
         const webCtx = clampWebCtx(
           buildWebCtxFromParts(
@@ -829,7 +857,7 @@ export async function onRequest(context) {
             : "② 搜网完成 → 下一步：生成回答"
         );
         return jsonResponse(
-          await attachWebIntelLoopMeta(env, body.phone, message, ss, {
+          await attachWebIntelLoopMetaGuarded(env, body.phone, message, ss, {
           success: true,
           phase: "websearch",
           webCtx,
@@ -844,7 +872,7 @@ export async function onRequest(context) {
           },
           notes,
           latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
-        })
+        }, runCtx)
         );
       }
       if (officialSubrequestsExhausted(runCtx)) {
@@ -857,6 +885,7 @@ export async function onRequest(context) {
       );
       if (officialMeta) officialMeta.fallback = true;
       officialHandled = true;
+      runCtx.officialMaterialInsufficient = true;
     }
 
     const general = await guardedExecuteGeneralOnly(env, message, runCtx, "");
@@ -867,7 +896,7 @@ export async function onRequest(context) {
     );
     const webCtx = clampWebCtx(general.webCtx || "");
     return jsonResponse(
-      await attachWebIntelLoopMeta(env, body.phone, message, ss, {
+      await attachWebIntelLoopMetaGuarded(env, body.phone, message, ss, {
       success: true,
       phase: "websearch",
       skipped: general.skipped,
@@ -878,7 +907,7 @@ export async function onRequest(context) {
       webSearch: general.webSearch,
       notes,
       latencyMs: general.latencyMs,
-    })
+    }, runCtx)
     );
   } catch (e) {
     console.error("llm-websearch:", e);
@@ -896,7 +925,7 @@ export async function onRequest(context) {
             : "② 搜网完成 → 下一步：生成回答"
         );
         return jsonResponse(
-          await attachWebIntelLoopMeta(env, body.phone, message, ss, {
+          await attachWebIntelLoopMetaGuarded(env, body.phone, message, ss, {
           success: true,
           phase: "websearch",
           skipped: general.skipped || "recovered",
@@ -906,7 +935,7 @@ export async function onRequest(context) {
           notes,
           latencyMs: general.latencyMs,
           error: String((e && e.message) || e),
-        })
+        }, runCtx)
         );
       }
     } catch (e2) {}
@@ -922,4 +951,4 @@ export async function onRequest(context) {
   }
 }
 
-export { executeGeneralOnly, maybeApplyWebIntelLevel2Supplementary };
+export { executeGeneralOnly, maybeApplyWebIntelLevel2Supplementary, shouldSuppressT2AfterOfficial };

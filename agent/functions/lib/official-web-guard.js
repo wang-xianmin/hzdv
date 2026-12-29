@@ -1,4 +1,5 @@
 import { hasDeepIdQuery } from "./official-web-recency.js";
+import { bumpFromOpts } from "./official-subrequest.js";
 
 /**
  * 官网直读 SSRF：公网域名校验 + Cloudflare DoH（A/AAAA）
@@ -127,7 +128,8 @@ function answerLooksPrivate(ans) {
   return isPrivateIpv4(data);
 }
 
-async function dohQueryType(name, qtype, fetchFn, signal) {
+async function dohQueryType(name, qtype, fetchFn, signal, opts) {
+  bumpFromOpts(opts, 1);
   const res = await fetchFn(
     DOH_URL + "?name=" + encodeURIComponent(name) + "&type=" + qtype,
     {
@@ -174,7 +176,7 @@ export async function resolveHostViaDoh(host, opts) {
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), rem) : null;
     try {
-      const r = await dohQueryType(name, qtype, fetchFn, ctrl ? ctrl.signal : undefined);
+      const r = await dohQueryType(name, qtype, fetchFn, ctrl ? ctrl.signal : undefined, opts);
       if (!r.ok) return r;
       if (r.hasRecords) sawPublic = true;
     } catch (e) {

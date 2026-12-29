@@ -8,6 +8,17 @@ export function initSubrequestCounter(runCtx) {
   }
 }
 
+export function bumpFromOpts(opts, n = 1) {
+  if (!opts) return;
+  if (typeof opts.subrequestCount === "number") {
+    bumpSubrequests(opts, n);
+    return;
+  }
+  if (opts.subrequestCtx && typeof opts.subrequestCtx.subrequestCount === "number") {
+    bumpSubrequests(opts.subrequestCtx, n);
+  }
+}
+
 export function bumpSubrequests(runCtx, n = 1) {
   if (!runCtx) return;
   initSubrequestCounter(runCtx);
