@@ -249,6 +249,15 @@ function extractSkuPriceSlice(full, skuAnchor) {
   return slice;
 }
 
+export function fitSectionAroundSkuAnchor(section, cap, skuAnchor) {
+  const full = String(section || "");
+  const limit = Math.max(1, Number(cap) || 3000);
+  if (!skuAnchor) return full.length <= limit ? full : full.slice(0, limit);
+  const skuSlice = extractSkuPriceSlice(full, skuAnchor);
+  if (!skuSlice) return full.slice(0, limit);
+  return fitExcerptAroundSkuSlice(full, skuSlice, limit, skuAnchor);
+}
+
 function fitExcerptAroundSkuSlice(excerpt, skuSlice, cap, skuAnchor) {
   const slice = String(skuSlice || "");
   const limit = Math.max(1, Number(cap) || 3000);

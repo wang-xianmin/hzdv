@@ -27,6 +27,7 @@ import {
   isVendorOfficialPriceCompareQuestion,
   mapSkuAnchorByPlanEntity,
   entityPriceMaterialReady,
+  fitSectionAroundSkuAnchor,
 } from "../lib/official-platform-price.js";
 import {
   WebsearchBudget,
@@ -40,6 +41,9 @@ import {
   clampWebCtx,
   buildOfficialWebPack,
   assembleWebCtxHardCap,
+  joinWebCtxSections,
+  parseEntityTaggedDirectParts,
+  assemblePriceCompareWebCtxFromParts,
 } from "../lib/official-web-ctx.js";
 import { clientCountryFromRequest } from "../lib/route-mode.js";
 import {
@@ -156,32 +160,30 @@ export function buildPriceCompareInsufficientWebCtx(
 ) {
   const miss = Array.isArray(missing) ? missing : [];
   const anchors = skuAnchors && typeof skuAnchors === "object" ? skuAnchors : {};
-  const lines = [formatWebIntelInsufficientLine(uiLang)];
+  const prefixLines = [formatWebIntelInsufficientLine(uiLang)];
   if (miss.length) {
     const detail = miss
       .map((ent) => ent + ":" + (anchors[ent] || "?"))
       .join(", ");
-    lines.push(
+    prefixLines.push(
       uiLang === "en"
         ? "Missing official unit price for: " + detail
         : "缺侧官网单价：" + detail
     );
   }
+  const reservedPrefix = joinWebCtxSections(prefixLines);
   const pm = multi && multi.partialMerged;
-  if (pm && (pm.directSection || pm.searchSection)) {
-    lines.push(
-      buildWebCtxFromParts(
-        {
-          directSection: pm.directSection || "",
-          searchSection: pm.searchSection || "",
-        },
-        null,
-        replyLang,
-        uiLang
-      )
-    );
-  }
-  return clampWebCtx(lines.filter(Boolean).join("\n\n"));
+  const directParts = pm
+    ? parseEntityTaggedDirectParts(pm.directSection || "")
+    : [];
+  return assemblePriceCompareWebCtxFromParts({
+    reservedPrefix,
+    directParts,
+    searchSection: (pm && pm.searchSection) || "",
+    skuAnchorsByEntity: anchors,
+    cap: WEB_CTX_HARD_CAP,
+    fitSectionAroundSkuAnchor,
+  });
 }
 
 async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
@@ -215,17 +217,13 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
     if (sub && sub.entity) {
       if (isPriceCompare) {
         const anchor = skuAnchors[sub.entity];
-        const merged = [
-          off && off.partialSections && off.partialSections.directSection,
-          off && off.partialSections && off.partialSections.searchSection,
-        ]
-          .filter(Boolean)
-          .join("\n");
+        const ds = off && off.partialSections && off.partialSections.directSection;
         const ready = !!(
           off &&
           off.ok &&
           anchor &&
-          entityPriceMaterialReady(merged, anchor)
+          ds &&
+          entityPriceMaterialReady(ds, anchor)
         );
         perEntityHasSections[sub.entity] = ready;
         const dom =
@@ -284,6 +282,13 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
     };
   }
 
+  const directPartsByEntity = mergedDirect.map((tagged) => {
+    const m = String(tagged || "").match(/^【([^】]+)】([\s\S]*)/);
+    if (m) {
+      return { entity: m[1], section: ("【" + m[1] + "】" + m[2]).trim() };
+    }
+    return { entity: "", section: String(tagged || "").trim() };
+  });
   const webCtx = clampWebCtx(
     buildWebCtxFromParts(
       {
@@ -292,8 +297,21 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
       },
       null,
       replyLang,
-      uiLang
-    )
+      uiLang,
+      {
+        priceCompare: isPriceCompare,
+        skuAnchorsByEntity: skuAnchors,
+        directPartsByEntity,
+      }
+    ),
+    WEB_CTX_HARD_CAP,
+    {
+      priceCompareMulti: isPriceCompare,
+      directParts: directPartsByEntity,
+      searchSection: mergedSearch.join("\n\n"),
+      skuAnchorsByEntity: skuAnchors,
+      fitSectionAroundSkuAnchor,
+    }
   );
   return {
     ok: true,
@@ -690,28 +708,27 @@ export async function onRequest(context) {
             ? "Step 2/3 web search done → next: generate"
             : "② 搜网完成 → 下一步：生成回答"
         );
-        return jsonResponse(
-          await attachWebIntelLoopMeta(env, body.phone, message, ss, {
-            success: true,
-            phase: "websearch",
-            webCtx,
-            webPlan,
-            official: officialMeta,
-            webPack: {
-              query: message,
-              source: "official",
-              results: [],
-            },
-            webSearch: {
-              query: message,
-              count: 0,
-              latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
-              source: "official",
-            },
-            notes,
+        return jsonResponse({
+          success: true,
+          phase: "websearch",
+          webCtx,
+          webPlan,
+          official: officialMeta,
+          webPack: {
+            query: message,
+            source: "official",
+            results: [],
+          },
+          webSearch: {
+            query: message,
+            count: 0,
             latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
-          })
-        );
+            source: "official",
+          },
+          notes,
+          latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
+          webIntelLoop: { eligible: false },
+        });
       }
       notes.push(
         uiLang === "en"

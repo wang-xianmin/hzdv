@@ -4,6 +4,151 @@ import { sortSearchResultsByRecencyScore } from "./official-web-recency.js";
 export const WEB_CTX_HARD_CAP = 3500;
 
 
+export const WEB_CTX_SECTION_JOIN = "\n\n";
+
+export function joinWebCtxSections(parts) {
+  const sections = (parts || []).map((s) => String(s || "").trim()).filter(Boolean);
+  if (!sections.length) return "";
+  return sections.join(WEB_CTX_SECTION_JOIN);
+}
+
+export function parseEntityTaggedDirectParts(flat) {
+  const s = String(flat || "").trim();
+  if (!s) return [];
+  const re = /【([^】]+)】/g;
+  const hits = [];
+  let m;
+  while ((m = re.exec(s))) {
+    hits.push({ entity: m[1], index: m.index, len: m[0].length });
+  }
+  if (!hits.length) return [{ entity: "", section: s }];
+  const out = [];
+  for (let i = 0; i < hits.length; i++) {
+    const h = hits[i];
+    const end = i + 1 < hits.length ? hits[i + 1].index : s.length;
+    const chunk = s.slice(h.index, end).trim();
+    if (chunk) out.push({ entity: h.entity, section: chunk });
+  }
+  return out;
+}
+
+function fitEntityTaggedSection(section, cap, skuAnchor, capFn) {
+  const raw = String(section || "").trim();
+  const m = raw.match(/^(【[^】]+】)\n?([\s\S]*)$/);
+  if (!m) return capFn(raw, cap, skuAnchor);
+  const tag = m[1];
+  const rest = m[2];
+  const overhead = tag.length + 1;
+  const restCap = Math.max(40, cap - overhead);
+  const fittedRest = capFn(rest, restCap, skuAnchor);
+  return tag + "\n" + fittedRest;
+}
+
+export function fitPriceCompareDirectJoin(
+  directParts,
+  skuAnchorsByEntity,
+  materialBudget,
+  fitSectionAroundSkuAnchor
+) {
+  const capFn = fitSectionAroundSkuAnchor;
+  if (typeof capFn !== "function") {
+    throw new Error("fitSectionAroundSkuAnchor required");
+  }
+  let parts = (directParts || [])
+    .map((p) => ({
+      entity: String((p && p.entity) || ""),
+      section: String((p && p.section) || "").trim(),
+    }))
+    .filter((p) => p.section);
+  if (!parts.length) return "";
+  const perEntityCap = OFFICIAL_DIRECT_MAX_WITH_SEARCH;
+  parts = parts.map((p) => {
+    const anchor = skuAnchorsByEntity && skuAnchorsByEntity[p.entity];
+    let sec = p.section;
+    if (anchor && sec.length > perEntityCap) {
+      sec = fitEntityTaggedSection(sec, perEntityCap, anchor, capFn);
+    }
+    return { entity: p.entity, section: sec };
+  });
+  const joinParts = () => joinWebCtxSections(parts.map((p) => p.section));
+  let joined = joinParts();
+  const sepLen = Math.max(0, parts.length - 1) * WEB_CTX_SECTION_JOIN.length;
+  const budget = Math.max(0, Number(materialBudget) || 0);
+  if (joined.length <= budget) return joined;
+  const totalBody = parts.reduce((n, p) => n + p.section.length, 0) || 1;
+  const contentBudget = Math.max(1, budget - sepLen);
+  parts = parts.map((p) => {
+    const anchor = skuAnchorsByEntity && skuAnchorsByEntity[p.entity];
+    const target = Math.max(
+      120,
+      Math.floor((contentBudget * p.section.length) / totalBody)
+    );
+    if (!anchor) return { entity: p.entity, section: p.section.slice(0, target) };
+    return { entity: p.entity, section: fitEntityTaggedSection(p.section, target, anchor, capFn) };
+  });
+  joined = joinParts();
+  let guard = 0;
+  while (joined.length > budget && guard++ < 40) {
+    const factor = Math.max(
+      0.55,
+      (budget - sepLen) / Math.max(1, joined.length - sepLen)
+    );
+    parts = parts.map((p) => {
+      const anchor = skuAnchorsByEntity && skuAnchorsByEntity[p.entity];
+      const next = Math.max(80, Math.floor(p.section.length * factor));
+      if (anchor) return { entity: p.entity, section: fitEntityTaggedSection(p.section, next, anchor, capFn) };
+      return { entity: p.entity, section: p.section.slice(0, next) };
+    });
+    joined = joinParts();
+  }
+  return joined;
+}
+
+/** rev25/** rev25 locked steps 1–6 */
+export function assemblePriceCompareWebCtxFromParts({
+  reservedPrefix = "",
+  directParts = [],
+  searchSection = "",
+  skuAnchorsByEntity = {},
+  cap = WEB_CTX_HARD_CAP,
+  fitSectionAroundSkuAnchor: fitFn,
+}) {
+  const limit = cap != null ? cap : WEB_CTX_HARD_CAP;
+  const prefix = String(reservedPrefix || "").trim();
+  const prefixLen = prefix.length;
+  const willHaveDirect = (directParts || []).some((p) => String((p && p.section) || "").trim());
+  const prefixDirectJoinOverhead =
+    prefixLen > 0 && willHaveDirect ? WEB_CTX_SECTION_JOIN.length : 0;
+  const directMaterialBudget = Math.max(
+    0,
+    limit - prefixLen - prefixDirectJoinOverhead
+  );
+  const fittedDirectJoin = fitPriceCompareDirectJoin(
+    directParts,
+    skuAnchorsByEntity,
+    directMaterialBudget,
+    fitFn
+  );
+  const prefixPlusDirect = joinWebCtxSections([prefix, fittedDirectJoin]);
+  const searchIn = String(searchSection || "").trim();
+  const directSearchJoinOverhead = searchIn ? WEB_CTX_SECTION_JOIN.length : 0;
+  const searchRemaining = Math.max(
+    0,
+    limit - prefixPlusDirect.length - directSearchJoinOverhead
+  );
+  let fittedSearch = "";
+  if (searchIn && searchRemaining > 0) {
+    fittedSearch = trimSectionToCap(searchIn, searchRemaining);
+  }
+  const webCtx = joinWebCtxSections([prefix, fittedDirectJoin, fittedSearch]);
+  if (webCtx.length > limit) {
+    throw new Error("assemblePriceCompareWebCtxFromParts exceeded cap");
+  }
+  return webCtx;
+}
+
+
+
 
 export function formatOfficialDomainLine(domain, uiLang) {
   const d = normalizeHostname(domain);
@@ -192,20 +337,39 @@ export function formatOfficialSearchSection(packs, uiLang, officialDomain, fmtOp
   return lines.length > 1 ? lines.join("\n\n") : "";
 }
 
-export function assembleWebCtxHardCap(sections, cap) {
+export function assembleWebCtxHardCap(sections, cap, opts) {
   const limit = cap != null ? cap : WEB_CTX_HARD_CAP;
-  const parts = (sections || []).map((s) => String(s || "").trim()).filter(Boolean);
-  if (!parts.length) return "";
-  let text = parts.join("\n\n");
+  if (opts && opts.priceCompareMulti) {
+    return assemblePriceCompareWebCtxFromParts({
+      reservedPrefix: opts.reservedPrefix || "",
+      directParts: opts.directParts || [],
+      searchSection: opts.searchSection || "",
+      skuAnchorsByEntity: opts.skuAnchorsByEntity || {},
+      cap: limit,
+      fitSectionAroundSkuAnchor: opts.fitSectionAroundSkuAnchor,
+    });
+  }
+  const text = joinWebCtxSections(sections);
+  if (!text) return "";
   if (text.length <= limit) return text;
   if (limit <= 1) return text.slice(0, limit);
   return text.slice(0, limit - 1) + "…";
 }
 
-export function clampWebCtx(text, cap) {
+export function clampWebCtx(text, cap, opts) {
   const limit = cap != null ? cap : WEB_CTX_HARD_CAP;
   const s = String(text || "");
   if (s.length <= limit) return s;
+  if (opts && opts.priceCompareMulti && opts.directParts) {
+    return assemblePriceCompareWebCtxFromParts({
+      reservedPrefix: opts.reservedPrefix || "",
+      directParts: opts.directParts,
+      searchSection: opts.searchSection || "",
+      skuAnchorsByEntity: opts.skuAnchorsByEntity || {},
+      cap: limit,
+      fitSectionAroundSkuAnchor: opts.fitSectionAroundSkuAnchor,
+    });
+  }
   if (limit <= 1) return s.slice(0, limit);
   return s.slice(0, limit - 1) + "…";
 }

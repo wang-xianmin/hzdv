@@ -176,6 +176,7 @@ export function inferVendorEntitiesFromMessage(message) {
 
 export function resolveVendorsForCoerce(message, history) {
   const current = inferVendorEntitiesFromMessage(message);
+  if (current.length >= 2) return current;
   if (current.length === 1 && !messageImpliesMultiVendor(message)) {
     return current;
   }

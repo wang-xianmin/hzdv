@@ -22,6 +22,9 @@ import {
   balanceOfficialWebCtxSections,
   trimSectionToCap,
   OFFICIAL_DIRECT_MAX_WITH_SEARCH,
+  joinWebCtxSections,
+  parseEntityTaggedDirectParts,
+  assemblePriceCompareWebCtxFromParts,
 } from "./official-web-ctx.js";
 import { parseHttpUrl, isOfficialSiteRootUrl, registrableDomain } from "./official-web-guard.js";
 import {
@@ -49,6 +52,7 @@ import {
 } from "./web-intel-material-hints.js";
 import {
   entityPriceMaterialReady,
+  fitSectionAroundSkuAnchor,
   isPlatformCatalogOrMarketingLanding,
   pickPriceFollowHref,
   isRejectedPlatformMarketingFinalUrl,
