@@ -696,7 +696,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
     { authoritativeQuestion: authoritativeQ }
   );
   let direct = null;
-  const directAttempts = [];
+  let directAttempts = [];
   let rootSubstantiveOk = false;
   directCompareOpts = authoritativeQ
     ? {
