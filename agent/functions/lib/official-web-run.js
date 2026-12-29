@@ -50,6 +50,7 @@ import {
   extractSeriesAnchors,
   bestMainGenerationFromAttempt,
 } from "./web-intel-material-hints.js";
+import { bumpSubrequests } from "./official-subrequest.js";
 import {
   entityPriceMaterialReady,
   fitSectionAroundSkuAnchor,
@@ -157,7 +158,7 @@ export function pickPrimaryDirectAttempt(attempts) {
   return sorted[0] || null;
 }
 
-function mergeRetainedDirectAttempts(attempts, uiLang) {
+function mergeRetainedDirectAttempts(attempts, uiLang, opts) {
   const seen = new Set();
   const list = [];
   for (let i = 0; i < (attempts || []).length; i++) {
@@ -171,11 +172,16 @@ function mergeRetainedDirectAttempts(attempts, uiLang) {
   const n = capped.length;
   if (!n) return { section: "", urls: [] };
   const perCap = Math.max(400, Math.floor(OFFICIAL_DIRECT_MAX_WITH_SEARCH / n));
-  let rows = capped.map((a) => ({
-    a,
-    weak: isPublishQualityWeak(a),
-    part: trimSectionToCap(formatOfficialDirectSection(a, uiLang), perCap),
-  }));
+  const skuAnchor = opts && opts.skuAnchor;
+  const priceCompare = !!(opts && opts.priceCompare);
+  let rows = capped.map((a) => {
+    const full = formatOfficialDirectSection(a, uiLang);
+    const part =
+      priceCompare && skuAnchor
+        ? fitSectionAroundSkuAnchor(full, perCap, skuAnchor)
+        : trimSectionToCap(full, perCap);
+    return { a, weak: isPublishQualityWeak(a), part };
+  });
   let section = rows.map((r) => r.part).join("\n\n---\n\n");
   while (section.length > OFFICIAL_DIRECT_MAX_WITH_SEARCH && rows.some((r) => r.weak)) {
     const wi = rows.findIndex((r) => r.weak);
@@ -183,7 +189,10 @@ function mergeRetainedDirectAttempts(attempts, uiLang) {
     section = rows.map((r) => r.part).join("\n\n---\n\n");
   }
   if (section.length > OFFICIAL_DIRECT_MAX_WITH_SEARCH) {
-    section = trimSectionToCap(section, OFFICIAL_DIRECT_MAX_WITH_SEARCH);
+    section =
+      priceCompare && skuAnchor
+        ? fitSectionAroundSkuAnchor(section, OFFICIAL_DIRECT_MAX_WITH_SEARCH, skuAnchor)
+        : trimSectionToCap(section, OFFICIAL_DIRECT_MAX_WITH_SEARCH);
   }
   return { section, urls: rows.map((r) => r.a.url) };
 }
@@ -846,22 +855,6 @@ export async function runOfficialWebPath(env, plan, ctx) {
     ctx && ctx.priceCompareSkuAnchors && plan.entity
       ? ctx.priceCompareSkuAnchors[plan.entity]
       : null;
-  if (direct && ctx && ctx.isVendorOfficialPriceCompare && skuAnchor) {
-    const followed = await maybeFollowPlatformPriceLink(
-      direct,
-      ctx,
-      plan,
-      budget,
-      skuAnchor,
-      uiLang,
-      notes
-    );
-    if (followed && followed.ok && followed !== direct) {
-      directAttempts = [followed];
-      direct = followed;
-    }
-  }
-
   if (!direct && directAttempts.length) {
     direct = pickPrimaryDirectAttempt(directAttempts);
     if (direct) {
@@ -872,15 +865,43 @@ export async function runOfficialWebPath(env, plan, ctx) {
       };
     }
   }
+  let followSucceeded = false;
+  const baseForFollow =
+    direct || (directAttempts.length ? pickPrimaryDirectAttempt(directAttempts) : null);
+  if (baseForFollow && ctx && ctx.isVendorOfficialPriceCompare && skuAnchor) {
+    const followed = await maybeFollowPlatformPriceLink(
+      baseForFollow,
+      ctx,
+      plan,
+      budget,
+      skuAnchor,
+      uiLang,
+      notes
+    );
+    if (
+      followed &&
+      followed.ok &&
+      followed !== baseForFollow &&
+      entityPriceMaterialReady(followed.text, skuAnchor)
+    ) {
+      followSucceeded = true;
+      directAttempts = [followed];
+      direct = followed;
+    }
+  }
 
   const domainLine = formatOfficialDomainLine(domain, uiLang);
   let directSection = "";
-  if (allAttemptsPublishWeak(directAttempts)) {
+  if (allAttemptsPublishWeak(directAttempts) && !followSucceeded) {
     direct = null;
     official.directReadEligible = false;
     official.urls = [];
   } else if (directAttempts.length) {
-    const merged = mergeRetainedDirectAttempts(directAttempts, uiLang);
+    const merged = mergeRetainedDirectAttempts(directAttempts, uiLang, {
+      priceCompare: !!(ctx && ctx.isVendorOfficialPriceCompare),
+      skuAnchor:
+        ctx && ctx.isVendorOfficialPriceCompare && skuAnchor ? skuAnchor : null,
+    });
     directSection = merged.section;
     official.urls = merged.urls;
     official.directReadEligible = true;
@@ -934,8 +955,22 @@ export async function runGeneralTavily(env, message, ctx) {
   });
 }
 
-export function buildWebCtxFromParts(officialParts, generalPack, replyLang, uiLang) {
+export function buildWebCtxFromParts(officialParts, generalPack, replyLang, uiLang, opts) {
   const generalSection = generalPack && generalPack.ok ? formatWebContext(generalPack, replyLang) : "";
+  if (officialParts && opts && opts.priceCompare) {
+    const directParts =
+      opts.directPartsByEntity ||
+      parseEntityTaggedDirectParts(officialParts.directSection || "");
+    const pc = assemblePriceCompareWebCtxFromParts({
+      reservedPrefix: opts.reservedPrefix || "",
+      directParts,
+      searchSection: officialParts.searchSection || "",
+      skuAnchorsByEntity: opts.skuAnchorsByEntity || {},
+      cap: WEB_CTX_HARD_CAP,
+      fitSectionAroundSkuAnchor,
+    });
+    return joinWebCtxSections([pc, generalSection].filter(Boolean));
+  }
   const sections = [];
   if (officialParts) {
     const balanced = balanceOfficialWebCtxSections(

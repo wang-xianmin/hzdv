@@ -57,6 +57,12 @@ import {
   MAX_LOOP_WALL_MS,
 } from "../lib/web-intel-loop-store.js";
 import { formatWebIntelInsufficientLine } from "../lib/intel-webctx-prefix.js";
+import {
+  bumpSubrequests,
+  initSubrequestCounter,
+  officialSubrequestsExhausted,
+  MAX_OFFICIAL_SUBREQUESTS_BEFORE_TAVILY,
+} from "../lib/official-subrequest.js";
 
 export const WEBSEARCH_TOTAL_MS = 28000;
 
@@ -326,6 +332,16 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
 
 
 async function coordTestRunGeneralTavily(env, message, ctx) {
+  if (officialSubrequestsExhausted(ctx)) {
+    return {
+      ok: false,
+      error: "too many subrequests",
+      query: message,
+      results: [],
+      latencyMs: 0,
+    };
+  }
+  bumpSubrequests(ctx, 1);
   const hook = globalThis.__HZDV_COORD_TEST_RUN_GENERAL_TAVILY;
   if (typeof hook === "function") return hook(env, message, ctx);
   return runGeneralTavily(env, message, ctx);
@@ -334,6 +350,7 @@ async function coordTestRunGeneralTavily(env, message, ctx) {
 async function coordTestSearchTavily(env, query, opts) {
   const hook = globalThis.__HZDV_COORD_TEST_SEARCH_TAVILY;
   if (typeof hook === "function") return hook(env, query, opts);
+  bumpSubrequests(opts && opts.runCtx, 1);
   return searchTavily(env, query, opts);
 }
 
@@ -404,6 +421,37 @@ async function attachWebIntelLoopMeta(env, phone, message, systemSettings, paylo
   } catch (e) {
     return payload;
   }
+}
+
+
+function insufficientAfterOfficialNoTavily(runCtx, uiLang, partialWebCtx) {
+  const line = formatWebIntelInsufficientLine(uiLang);
+  const webCtx = partialWebCtx ? line + "\n\n" + partialWebCtx : line;
+  runCtx.notes.push(
+    uiLang === "en"
+      ? "② Official subrequests exhausted (" +
+        MAX_OFFICIAL_SUBREQUESTS_BEFORE_TAVILY +
+        "), skip Tavily"
+      : "② 官网 subrequest 已达上限（" +
+        MAX_OFFICIAL_SUBREQUESTS_BEFORE_TAVILY +
+        "），不再回落 Tavily"
+  );
+  return {
+    success: true,
+    skipped: "insufficient_subrequests",
+    webCtx: clampWebCtx(webCtx),
+    webSearch: { query: runCtx.message, count: 0, latencyMs: 0, source: "official" },
+    webPack: null,
+    latencyMs: 0,
+    webIntelLoop: { eligible: false },
+  };
+}
+
+async function guardedExecuteGeneralOnly(env, message, runCtx, partialWebCtx) {
+  if (officialSubrequestsExhausted(runCtx)) {
+    return insufficientAfterOfficialNoTavily(runCtx, runCtx.uiLang, partialWebCtx);
+  }
+  return executeGeneralOnly(env, message, runCtx);
 }
 
 async function executeGeneralOnly(env, message, ctx) {
@@ -554,6 +602,7 @@ export async function onRequest(context) {
   }
 
   const runCtx = {
+    subrequestCount: 0,
     uiLang,
     replyLang,
     notes,
@@ -573,6 +622,7 @@ export async function onRequest(context) {
     let plan = { strategy: "general" };
 
     if (isTier2WebResearchEnabled(env) && budget.canSpend(PLANNER_TIMEOUT_MS + 1000)) {
+      bumpSubrequests(runCtx, 1);
       const planned = await runWebResearchPlanner(env, {
         message,
         uiLang,
@@ -730,6 +780,16 @@ export async function onRequest(context) {
           webIntelLoop: { eligible: false },
         });
       }
+      if (officialSubrequestsExhausted(runCtx)) {
+        notes.push(
+          uiLang === "en"
+            ? "② Official multi empty, subrequests exhausted"
+            : "② 多厂商官网无材料且 subrequest 已满"
+        );
+        return jsonResponse(
+          insufficientAfterOfficialNoTavily(runCtx, uiLang, "")
+        );
+      }
       notes.push(
         uiLang === "en"
           ? "② Official multi path empty → general Tavily"
@@ -787,6 +847,11 @@ export async function onRequest(context) {
         })
         );
       }
+      if (officialSubrequestsExhausted(runCtx)) {
+        return jsonResponse(
+          insufficientAfterOfficialNoTavily(runCtx, uiLang, "")
+        );
+      }
       notes.push(
         uiLang === "en" ? "② Official path empty → general Tavily" : "② 官网路径无材料 → 回落 Tavily"
       );
@@ -794,7 +859,7 @@ export async function onRequest(context) {
       officialHandled = true;
     }
 
-    const general = await executeGeneralOnly(env, message, runCtx);
+    const general = await guardedExecuteGeneralOnly(env, message, runCtx, "");
     notes.push(
       uiLang === "en"
         ? "Step 2/3 web search done → next: generate"
@@ -824,7 +889,7 @@ export async function onRequest(context) {
     );
     try {
       if (budget.canSpend(3000)) {
-        const general = await executeGeneralOnly(env, message, runCtx);
+        const general = await guardedExecuteGeneralOnly(env, message, runCtx, "");
         notes.push(
           uiLang === "en"
             ? "Step 2/3 web search done → next: generate"

@@ -97,4 +97,48 @@ assert.ok(
   "rev22 ling ready same case"
 );
 
+
+
+import { buildWebCtxFromParts } from "../../agent/functions/lib/official-web-run.js";
+import {
+  officialSubrequestsExhausted,
+  bumpSubrequests,
+  MAX_OFFICIAL_SUBREQUESTS_BEFORE_TAVILY,
+} from "../../agent/functions/lib/official-subrequest.js";
+
+// Success path via buildWebCtxFromParts (same as executeOfficialMulti)
+const prodWebCtx = buildWebCtxFromParts(
+  {
+    directSection: qwenBlock + "\n\n" + lingBlock,
+    searchSection: "【官网搜索】\n" + "s".repeat(800),
+  },
+  null,
+  "zh",
+  "zh",
+  {
+    priceCompare: true,
+    skuAnchorsByEntity: {
+      Qwen: "qwen3.8-flash",
+      Ling: "Ling-3.3-flash",
+    },
+    directPartsByEntity: [
+      { entity: "Qwen", section: qwenBlock },
+      { entity: "Ling", section: lingBlock },
+    ],
+  }
+);
+assert.ok(prodWebCtx.length <= 3500, "buildWebCtxFromParts production len");
+const prodLing = prodWebCtx.match(/【Ling】[\s\S]*/)[0];
+assert.ok(
+  entityPriceMaterialReady(prodLing, "Ling-3.3-flash"),
+  "buildWebCtxFromParts production ling ready"
+);
+
+const sr = { subrequestCount: 0 };
+while (sr.subrequestCount < MAX_OFFICIAL_SUBREQUESTS_BEFORE_TAVILY) {
+  bumpSubrequests(sr, 1);
+}
+assert.ok(officialSubrequestsExhausted(sr), "subrequest gate at 42");
+
+
 console.log("test_official_multi_price_gate.mjs OK");

@@ -480,7 +480,7 @@ new_bw = """export function buildWebCtxFromParts(officialParts, generalPack, rep
 
 patch(LIB / "official-web-run.js", old_bw, new_bw, "buildWebCtxFromParts")
 
-(LIB / "official-web-run.js").write_text(run)
+# run.js patches persist via patch_file(); do not rewrite stale `run` buffer
 
 # --- llm-websearch.js ---
 ws = (API / "llm-websearch.js").read_text()
