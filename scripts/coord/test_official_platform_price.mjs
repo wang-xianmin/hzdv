@@ -4,6 +4,8 @@ import {
   pickPriceFollowHref,
   mapSkuAnchorByPlanEntity,
   entityPriceMaterialReady,
+  mergeSkuPriceExcerpt,
+  shouldSkipTrimForPriceMaterial,
   isDisqualifiedPlatformTotalPriceLink,
 } from "../../agent/functions/lib/official-platform-price.js";
 
@@ -68,5 +70,29 @@ assert.equal(entityPriceMaterialReady(priceText, "qwen3.8-flash"), true);
 const usdPrice =
   "qwen3.8-flash input $0.15 per million tokens output $0.47 per million tokens";
 assert.equal(entityPriceMaterialReady(usdPrice, "qwen3.8-flash"), true);
+
+
+const pad = "x".repeat(3000);
+const deepPlain =
+  pad +
+  " intro text. " +
+  "y".repeat(10000) +
+  " qwen3.8-flash 输入 0.8 元/百万 tokens 输出 2.7 元/百万 tokens " +
+  "z".repeat(5000);
+const mergedCap = mergeSkuPriceExcerpt(deepPlain, "qwen3.8-flash", 3000, pad);
+assert.ok(mergedCap.includes("qwen3.8-flash"), "rev8_merge_cap sku");
+assert.equal(entityPriceMaterialReady(mergedCap, "qwen3.8-flash"), true);
+
+let html = "<html><head>";
+for (let i = 0; i < 4; i++) {
+  html += "<script src=a" + i + "></script>";
+}
+html += "</head><body>";
+html += "z".repeat(2700);
+html += "<script>tail";
+html += "y".repeat(105000);
+html += "qwen3.8-flash 0.8 元 2.7 元 per million";
+html += "</body></html>";
+assert.equal(shouldSkipTrimForPriceMaterial(html, "qwen3.8-flash"), true);
 
 console.log("test_official_platform_price.mjs OK");

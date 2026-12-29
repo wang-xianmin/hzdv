@@ -580,10 +580,35 @@ async function maybeFollowPlatformPriceLink(direct, ctx, plan, budget, skuAnchor
     fetchImpl: ctx.fetchImpl,
     focusText: buildOfficialFetchFocus(ctx, plan) + " " + skuAnchor,
     skuAnchor,
+    priceCompareMaterial: true,
   });
+  const fReady = follow.ok && entityPriceMaterialReady(follow.text, skuAnchor);
+  notes.push(
+  uiLang === "en"
+    ? "② follow_diag url=" +
+      (follow.url || "") +
+      " truncated=" +
+      !!follow.truncated +
+      " trim=" +
+      (follow.htmlTrimMode || "none") +
+      " plain_len=" +
+      (follow.plainForSkuMergeLen || 0) +
+      " ready=" +
+      fReady
+    : "② follow_diag url=" +
+      (follow.url || "") +
+      " truncated=" +
+      !!follow.truncated +
+      " trim=" +
+      (follow.htmlTrimMode || "none") +
+      " plain_len=" +
+      (follow.plainForSkuMergeLen || 0) +
+      " ready=" +
+      fReady
+  );
   if (!follow.ok) return direct;
   if (isRejectedPlatformMarketingFinalUrl(follow.url, landingReg)) return direct;
-  if (!entityPriceMaterialReady(follow.text, skuAnchor)) return direct;
+  if (!fReady) return direct;
   return follow;
 }
 

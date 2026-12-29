@@ -250,7 +250,7 @@ export function classifyMaterialTier(ctx) {
   return "snippet";
 }
 
-export function buildVisibleTitleBodyHtml(html) {
+export function plainBodyFromHtml(html) {
   let s = String(html || "");
   s = s.replace(/<script[\s\S]*?<\/script>/gi, " ");
   s = s.replace(/<style[\s\S]*?<\/style>/gi, " ");
@@ -263,11 +263,24 @@ export function buildVisibleTitleBodyHtml(html) {
     if (mainPlain.length >= VISIBLE_MAIN_MIN) plain = mainPlain;
   }
   if (!plain) plain = htmlFragmentToPlain(s);
-  const body = plain.slice(0, 12000);
+  return { title, plain };
+}
+
+export function buildVisibleTitleBodyHtml(html, opts) {
+  const { title, plain } = plainBodyFromHtml(html);
+  const maxPlain = opts && opts.maxPlainChars != null ? opts.maxPlainChars : 12000;
+  const body = plain.slice(0, maxPlain);
   return (title ? "Title: " + title + "\n" : "") + body;
 }
 
-export function buildOfficialPageText({ raw, contentType, url }, isJsShellTextFn) {
+export function buildPlainForSkuMergeFromHtml(html, scanMax) {
+  const { title, plain } = plainBodyFromHtml(html);
+  const cap = Math.max(12000, Number(scanMax) || 120000);
+  const body = plain.slice(0, cap);
+  return (title ? "Title: " + title + "\n" : "") + body;
+}
+
+export function buildOfficialPageText({ raw, contentType, url, buildOpts }, isJsShellTextFn) {
   const ct = String(contentType || "").split(";")[0].trim();
   const feed = parseFeedToPlain(raw, ct);
   if (feed.ok) {
@@ -293,18 +306,35 @@ export function buildOfficialPageText({ raw, contentType, url }, isJsShellTextFn
   }
   const visibleMainArticlePlain = measureVisibleMainArticlePlain(raw);
   const ldJsonArticleBodyLen = measureLdJsonArticleBodyLen(raw);
-  let text = buildVisibleTitleBodyHtml(raw);
+  const visOpts =
+    buildOpts && buildOpts.priceCompareMaterial
+      ? { maxPlainChars: buildOpts.maxPlainChars ?? 12000 }
+      : undefined;
+  let text = buildVisibleTitleBodyHtml(raw, visOpts);
+  let plainForSkuMerge = null;
+  if (buildOpts && buildOpts.skuAnchor) {
+    plainForSkuMerge = buildPlainForSkuMergeFromHtml(
+      raw,
+      buildOpts.plainScanMax ?? 120000
+    ).trim();
+  }
   const sources = [];
   if (isJsShellTextFn(text)) {
     const sup = extractStaticSupplement(raw);
     if (sup.text) {
       text = (text ? text + "\n\n[static-excerpt]\n" : "[static-excerpt]\n") + sup.text;
+      if (plainForSkuMerge) {
+        plainForSkuMerge =
+          (plainForSkuMerge ? plainForSkuMerge + "\n\n[static-excerpt]\n" : "[static-excerpt]\n") +
+          sup.text;
+      }
       sources.push(...sup.sources);
     }
   }
   return {
     ok: true,
     text: text.trim(),
+    plainForSkuMerge: plainForSkuMerge || undefined,
     extractSources: sources,
     visibleMainArticlePlain,
     ldJsonArticleBodyLen,

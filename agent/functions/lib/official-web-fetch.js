@@ -11,6 +11,7 @@ import {
 import {
   extractOutboundHttpsLinks,
   mergeSkuPriceExcerpt,
+  shouldSkipTrimForPriceMaterial,
 } from "./official-platform-price.js";
 
 const MAX_BYTES = 300 * 1024;
@@ -331,8 +332,16 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
       if (!body.ok) return { ok: false, error: body.error || "read_fail" };
       let raw = new TextDecoder("utf-8", { fatal: false }).decode(body.bytes);
       const truncated = !!body.truncated;
+      let htmlTrimMode = "none";
       if (truncated && /html/i.test(ct)) {
-        raw = trimIncompleteHtml(raw);
+        const sku = opts && opts.skuAnchor;
+        const priceMat = opts && opts.priceCompareMaterial;
+        if (sku && priceMat && shouldSkipTrimForPriceMaterial(raw, sku)) {
+          htmlTrimMode = "skip";
+        } else {
+          raw = trimIncompleteHtml(raw);
+          htmlTrimMode = "legacy";
+        }
       }
       if (/^application\/json/i.test(ct)) {
         if (truncated) {
@@ -367,8 +376,17 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         };
       }
       const outboundLinks = extractOutboundHttpsLinks(raw);
+      const buildOpts =
+        opts && opts.skuAnchor
+          ? {
+              skuAnchor: opts.skuAnchor,
+              priceCompareMaterial: !!opts.priceCompareMaterial,
+              plainScanMax: 120000,
+              maxPlainChars: opts.priceCompareMaterial ? 120000 : 12000,
+            }
+          : undefined;
       const built = buildOfficialPageText(
-        { raw, contentType: ct, url: current.url },
+        { raw, contentType: ct, url: current.url, buildOpts },
         isJsShellText
       );
       let text = built.text;
@@ -385,8 +403,9 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         feedParsed: built.feedParsed,
       });
       let excerpt = selectRelevantExcerpt(text, opts && opts.focusText, 3000);
+      const mergeFull = built.plainForSkuMerge || text;
       if (opts && opts.skuAnchor) {
-        excerpt = mergeSkuPriceExcerpt(text, opts.skuAnchor, 3000, excerpt);
+        excerpt = mergeSkuPriceExcerpt(mergeFull, opts.skuAnchor, 3000, excerpt);
       }
       return {
         ok: true,
@@ -395,12 +414,14 @@ export async function fetchOfficialPage(startUrl, officialDomain, opts) {
         text: excerpt,
         contentType: ct,
         truncated,
+        htmlTrimMode,
         materialTier,
         extractSources: built.extractSources,
         visibleLen: built.visibleMainArticlePlain,
         ldJsonArticleBodyLen: built.ldJsonArticleBodyLen,
         feedParsed: built.feedParsed,
         outboundLinks,
+        plainForSkuMergeLen: built.plainForSkuMerge ? built.plainForSkuMerge.length : 0,
       };
     } catch (e) {
       if (e && e.name === "AbortError") return { ok: false, error: "timeout" };

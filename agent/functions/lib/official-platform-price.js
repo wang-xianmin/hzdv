@@ -11,6 +11,29 @@ const PRICE_COMPARE_MSG_RE =
   /定价|价格|计费|多少钱|相比|对比|哪个更贵|比价/i;
 
 const PRICING_ANCHOR_RE = /定价|价格|价目|计费|pricing|价表|收费标准/i;
+export const OFFICIAL_PRICE_PLAIN_SCAN_MAX = 120000;
+
+function htmlToQuickPlain(html) {
+  let s = String(html || "");
+  s = s.replace(/<script[\s\S]*?<\/script>/gi, " ");
+  s = s.replace(/<style[\s\S]*?<\/style>/gi, " ");
+  s = s.replace(/<[^>]+>/g, " ");
+  return s
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function quickPlainScanFromHtmlPrefix(rawHtml) {
+  return htmlToQuickPlain(rawHtml).slice(0, OFFICIAL_PRICE_PLAIN_SCAN_MAX);
+}
+
+export function shouldSkipTrimForPriceMaterial(rawHtml, skuAnchor) {
+  if (!skuAnchor) return false;
+  return entityPriceMaterialReady(quickPlainScanFromHtmlPrefix(rawHtml), skuAnchor);
+}
+
 const EXPERIENCE_RE =
   /console|experience|login|playground|trial|控制台|体验|开通/i;
 
@@ -208,16 +231,51 @@ export function pickPriceFollowHref(outboundLinks, opts) {
   return scored[0].link;
 }
 
+function extractSkuPriceSlice(full, skuAnchor) {
+  const needle = String(skuAnchor || "");
+  const fullStr = String(full || "");
+  const idx = fullStr.toLowerCase().indexOf(needle.toLowerCase());
+  if (idx < 0) return "";
+  let slice = fullStr.slice(
+    Math.max(0, idx - 600),
+    Math.min(fullStr.length, idx + needle.length + 900)
+  );
+  if (!entityPriceMaterialReady(slice, skuAnchor)) {
+    slice = fullStr.slice(
+      Math.max(0, idx - 1200),
+      Math.min(fullStr.length, idx + needle.length + 1800)
+    );
+  }
+  return slice;
+}
+
+function fitExcerptAroundSkuSlice(excerpt, skuSlice, cap, skuAnchor) {
+  const slice = String(skuSlice || "");
+  const limit = Math.max(1, Number(cap) || 3000);
+  if (!slice) return String(excerpt || "").slice(0, limit);
+  if (slice.length >= limit) return slice.slice(0, limit);
+  const sep = "\n…\n";
+  const room = limit - slice.length - sep.length;
+  let ex = String(excerpt || "");
+  if (room <= 0) return slice;
+  if (ex.length > room) ex = ex.slice(ex.length - room);
+  return ex ? ex + sep + slice : slice;
+}
+
 export function mergeSkuPriceExcerpt(fullText, skuAnchor, maxLen, existingExcerpt) {
   const cap = Math.max(1, Number(maxLen) || 3000);
   const ex = String(existingExcerpt || "");
-  if (entityPriceMaterialReady(ex, skuAnchor)) return ex;
+  if (entityPriceMaterialReady(ex, skuAnchor)) {
+    return ex.length <= cap
+      ? ex
+      : fitExcerptAroundSkuSlice(ex, extractSkuPriceSlice(fullText, skuAnchor), cap, skuAnchor);
+  }
   const full = String(fullText || "");
-  const needle = String(skuAnchor || "");
-  const idx = full.toLowerCase().indexOf(needle.toLowerCase());
-  if (idx < 0) return ex.slice(0, cap);
-  const slice = full.slice(Math.max(0, idx - 600), Math.min(full.length, idx + needle.length + 900));
-  let merged = ex ? ex + "\n…\n" + slice : slice;
-  if (merged.length > cap) merged = merged.slice(0, cap - 1) + "…";
+  const skuSlice = extractSkuPriceSlice(full, skuAnchor);
+  if (!skuSlice) return ex.slice(0, cap);
+  let merged = fitExcerptAroundSkuSlice(ex, skuSlice, cap, skuAnchor);
+  if (!entityPriceMaterialReady(merged, skuAnchor) && entityPriceMaterialReady(skuSlice, skuAnchor)) {
+    merged = skuSlice.length <= cap ? skuSlice : skuSlice.slice(0, cap);
+  }
   return merged.trim();
 }
