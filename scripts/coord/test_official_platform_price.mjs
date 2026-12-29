@@ -65,4 +65,8 @@ const priceText =
   "qwen3.8-flash 输入 0.8 元/百万 tokens 输出 2.7 元/百万 tokens";
 assert.equal(entityPriceMaterialReady(priceText, "qwen3.8-flash"), true);
 
+const usdPrice =
+  "qwen3.8-flash input $0.15 per million tokens output $0.47 per million tokens";
+assert.equal(entityPriceMaterialReady(usdPrice, "qwen3.8-flash"), true);
+
 console.log("test_official_platform_price.mjs OK");

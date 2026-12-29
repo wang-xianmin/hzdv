@@ -52,6 +52,7 @@ import {
   MAX_EXTRA_STEPS,
   MAX_LOOP_WALL_MS,
 } from "../lib/web-intel-loop-store.js";
+import { formatWebIntelInsufficientLine } from "../lib/intel-webctx-prefix.js";
 
 export const WEBSEARCH_TOTAL_MS = 28000;
 
@@ -147,6 +148,42 @@ function extractHostsFromOfficialRun(off, webPack) {
   return [...hosts].filter(Boolean);
 }
 
+
+
+export function buildPriceCompareInsufficientWebCtx(
+  multi,
+  { replyLang, uiLang, missing, skuAnchors }
+) {
+  const miss = Array.isArray(missing) ? missing : [];
+  const anchors = skuAnchors && typeof skuAnchors === "object" ? skuAnchors : {};
+  const lines = [formatWebIntelInsufficientLine(uiLang)];
+  if (miss.length) {
+    const detail = miss
+      .map((ent) => ent + ":" + (anchors[ent] || "?"))
+      .join(", ");
+    lines.push(
+      uiLang === "en"
+        ? "Missing official unit price for: " + detail
+        : "缺侧官网单价：" + detail
+    );
+  }
+  const pm = multi && multi.partialMerged;
+  if (pm && (pm.directSection || pm.searchSection)) {
+    lines.push(
+      buildWebCtxFromParts(
+        {
+          directSection: pm.directSection || "",
+          searchSection: pm.searchSection || "",
+        },
+        null,
+        replyLang,
+        uiLang
+      )
+    );
+  }
+  return clampWebCtx(lines.filter(Boolean).join("\n\n"));
+}
+
 async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
   const plans = Array.isArray(webPlan.plans) ? webPlan.plans : [];
   const notes = runCtx.notes;
@@ -184,11 +221,33 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
         ]
           .filter(Boolean)
           .join("\n");
-        perEntityHasSections[sub.entity] = !!(
+        const ready = !!(
           off &&
           off.ok &&
           anchor &&
           entityPriceMaterialReady(merged, anchor)
+        );
+        perEntityHasSections[sub.entity] = ready;
+        const dom =
+          (off && off.official && off.official.domain) ? off.official.domain : "-";
+        notes.push(
+          uiLang === "en"
+            ? "② Compare material[" +
+              sub.entity +
+              "] anchor=" +
+              (anchor || "-") +
+              " ready=" +
+              ready +
+              " domain=" +
+              dom
+            : "② 比价材料[" +
+              sub.entity +
+              "] anchor=" +
+              (anchor || "-") +
+              " ready=" +
+              ready +
+              " domain=" +
+              dom
         );
       } else {
         perEntityHasSections[sub.entity] = !!(off && off.ok && off.partialSections);
@@ -218,6 +277,10 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
     return {
       ok: false,
       official: { strategy: "official_multi", fallback: true, domains, missing },
+      partialMerged: {
+        directSection: mergedDirect.join("\n\n"),
+        searchSection: mergedSearch.join("\n\n"),
+      },
     };
   }
 
@@ -548,7 +611,19 @@ export async function onRequest(context) {
       try {
         multi = await executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang);
       } catch (eMulti) {
-        multi = { ok: false };
+        const planEnts = (webPlan.plans || [])
+          .map((p) => p && p.entity)
+          .filter(Boolean);
+        multi = {
+          ok: false,
+          official: {
+            strategy: "official_multi",
+            fallback: true,
+            missing: planEnts.length
+              ? planEnts
+              : resolveVendorsForCoerce(message, researchHistory),
+          },
+        };
       }
       if (multi && multi.ok) {
         officialMeta = multi.official;
@@ -574,6 +649,68 @@ export async function onRequest(context) {
           notes,
           latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
         })
+        );
+      }
+      const vendorsPc = resolveVendorsForCoerce(message, researchHistory);
+      const isPriceCompareFail = isVendorOfficialPriceCompareQuestion(
+        message,
+        vendorsPc
+      );
+      if (isPriceCompareFail) {
+        const missing =
+          (multi.official && multi.official.missing) ||
+          officialMultiMissingEntities(
+            webPlan.plans || [],
+            {},
+            vendorsPc
+          );
+        const skuAnchors =
+          runCtx.priceCompareSkuAnchors ||
+          mapSkuAnchorByPlanEntity(message, webPlan.plans || []);
+        notes.push(
+          uiLang === "en"
+            ? "② Compare official material incomplete: missing " +
+              missing.join(", ")
+            : "② 比价官网材料未完成：缺侧 " + missing.join("、")
+        );
+        officialMeta = (multi && multi.official) || {
+          strategy: "official_multi",
+          fallback: true,
+          missing,
+        };
+        officialMeta.fallback = true;
+        const webCtx = buildPriceCompareInsufficientWebCtx(multi, {
+          replyLang,
+          uiLang,
+          missing,
+          skuAnchors,
+        });
+        notes.push(
+          uiLang === "en"
+            ? "Step 2/3 web search done → next: generate"
+            : "② 搜网完成 → 下一步：生成回答"
+        );
+        return jsonResponse(
+          await attachWebIntelLoopMeta(env, body.phone, message, ss, {
+            success: true,
+            phase: "websearch",
+            webCtx,
+            webPlan,
+            official: officialMeta,
+            webPack: {
+              query: message,
+              source: "official",
+              results: [],
+            },
+            webSearch: {
+              query: message,
+              count: 0,
+              latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
+              source: "official",
+            },
+            notes,
+            latencyMs: WEBSEARCH_TOTAL_MS - budget.remaining(),
+          })
         );
       }
       notes.push(

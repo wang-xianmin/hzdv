@@ -66,6 +66,20 @@ export function mapSkuAnchorByPlanEntity(message, plans) {
   return out;
 }
 
+function windowHasPriceSignal(win) {
+  const cny =
+    /(?:¥|￥|\d+(?:\.\d+)?\s*元|元\s*\/|\/\s*(?:百万|万)?\s*tokens?)/i.test(win);
+  const usd =
+    /(?:\$|USD|US\$)/i.test(win) &&
+    /(?:per\s*(?:million|m)\s*tokens?|\/\s*(?:million|m)\s*tokens?|百万\s*tokens?)/i.test(
+      win
+    );
+  const usdTable =
+    /(?:\$|USD|US\$)/i.test(win) &&
+    /(?:input|output|输入|输出)/i.test(win);
+  return cny || usd || usdTable;
+}
+
 export function entityPriceMaterialReady(text, skuAnchor) {
   const blob = String(text || "");
   const needle = String(skuAnchor || "").trim();
@@ -73,10 +87,9 @@ export function entityPriceMaterialReady(text, skuAnchor) {
   const idx = blob.toLowerCase().indexOf(needle.toLowerCase());
   if (idx < 0) return false;
   const win = blob.slice(Math.max(0, idx - 1200), Math.min(blob.length, idx + needle.length + 1200));
-  const priceRe = /(?:¥|￥|\d+(?:\.\d+)?\s*元|元\s*\/|\/\s*(?:百万|万)?\s*tokens?)/i;
-  if (!priceRe.test(win)) return false;
-  const nums = win.match(/\d+\.\d+/g) || [];
-  return nums.length >= 1;
+  if (!windowHasPriceSignal(win)) return false;
+  const nums = win.match(/\d+(?:\.\d+)?/g) || [];
+  return nums.some((n) => /\./.test(n) || parseFloat(n) > 0);
 }
 
 export function isPlatformCatalogOrMarketingLanding(probe, skuAnchor) {
