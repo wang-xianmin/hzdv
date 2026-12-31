@@ -66,6 +66,13 @@ import {
 
 export const GENERAL_FALLBACK_RESERVE_MS = 4000;
 export const OFFICIAL_MIN_STEP_MS = 1500;
+
+export class OfficialMultiEntitiesLeftError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "OfficialMultiEntitiesLeftError";
+  }
+}
 export const OFFICIAL_FETCH_MAX_MS = 7000;
 export const OFFICIAL_MAX_DIRECT_ATTEMPTS = 4;
 
@@ -421,6 +428,47 @@ export function officialStepTimeoutMs(budget, hasMaterial, maxMs = 8000) {
   return Math.min(maxMs, Math.max(0, ddl - Date.now()));
 }
 
+export function computeEntityWallDeadlineMs(budget, entitiesLeft) {
+  const poolMs = Math.max(0, budget.remaining() - GENERAL_FALLBACK_RESERVE_MS);
+  const downstreamCount = Math.max(0, Number(entitiesLeft) - 1);
+  const downstreamReserveMs = downstreamCount * OFFICIAL_MIN_STEP_MS;
+  const entityPrimaryCapMs = Math.max(0, poolMs - downstreamReserveMs);
+  return Math.min(budget.deadline, Date.now() + entityPrimaryCapMs);
+}
+
+function effectiveOpDeadlineMs(budget, hasMaterial, ctx) {
+  const c = ctx && typeof ctx === "object" ? ctx : null;
+  if (c && c.entitiesLeft != null && Number.isFinite(Number(c.entitiesLeft))) {
+    const entLeft = Number(c.entitiesLeft);
+    if (entLeft >= 1) {
+      const wall = computeEntityWallDeadlineMs(budget, entLeft);
+      const legacy = officialOpDeadlineMs(budget, hasMaterial);
+      if (!legacy) return wall;
+      return Math.min(legacy, wall);
+    }
+  }
+  return officialOpDeadlineMs(budget, hasMaterial);
+}
+
+function effectiveStepTimeoutMs(budget, hasMaterial, maxMs, opts) {
+  const ctx = opts && typeof opts === "object" ? opts : {};
+  const ddl = effectiveOpDeadlineMs(budget, hasMaterial, ctx);
+  if (!ddl) return 0;
+  return Math.min(maxMs, Math.max(0, ddl - Date.now()));
+}
+
+function clampFetchCapMs(budget, ctx, capUpper) {
+  const c = ctx && typeof ctx === "object" ? ctx : null;
+  const wall =
+    c && c.entitiesLeft != null && Number.isFinite(Number(c.entitiesLeft))
+      ? computeEntityWallDeadlineMs(budget, Number(c.entitiesLeft))
+      : budget.deadline;
+  return Math.min(
+    capUpper,
+    Math.max(0, Math.min(budget.deadline, wall) - Date.now())
+  );
+}
+
 async function discoverFromTavilyPack(env, ent, budget, opts, pack) {
   if (!pack.ok || !pack.results.length) return null;
   const passing = [];
@@ -436,11 +484,11 @@ async function discoverFromTavilyPack(env, ent, budget, opts, pack) {
   }
   passing.sort((a, b) => b.brandHit - a.brandHit);
   for (const { r, dom } of passing) {
-    const dohTmo = officialStepTimeoutMs(budget, false, 2500);
+    const dohTmo = effectiveStepTimeoutMs(budget, false, 2500, opts);
     if (dohTmo < 400) break;
     const v = await validatePublicHostname(dom, {
       fetchImpl: opts && opts.fetchImpl,
-      deadlineMs: officialOpDeadlineMs(budget, false) || budget.deadline,
+      deadlineMs: effectiveOpDeadlineMs(budget, false, opts),
       timeoutMs: dohTmo,
       subrequestCtx: opts,
     });
@@ -478,19 +526,17 @@ async function tryDiscoverBrandSeedDomains(env, ent, budget, opts) {
   for (const seed of seeds) {
     const dom = normalizeOfficialDomain(seed);
     if (!dom || !seedDomainMatchesEntity(ent, dom)) continue;
-    const dohTmo = officialStepTimeoutMs(budget, false, 2500);
+    const dohTmo = effectiveStepTimeoutMs(budget, false, 2500, opts);
     if (dohTmo < 400) break;
     const v = await validatePublicHostname(dom, {
       fetchImpl: opts && opts.fetchImpl,
-      deadlineMs: officialOpDeadlineMs(budget, false) || budget.deadline,
+      deadlineMs: effectiveOpDeadlineMs(budget, false, opts),
       timeoutMs: dohTmo,
       subrequestCtx: opts,
     });
     if (!v.ok) continue;
-    const fetchCap = Math.min(
-      5000,
-      Math.max(400, officialStepTimeoutMs(budget, false, 5000))
-    );
+    const fetchCap = effectiveStepTimeoutMs(budget, false, 5000, opts);
+    if (fetchCap < OFFICIAL_MIN_STEP_MS) continue;
     const probe = await fetchOfficialPage("https://" + dom + "/", dom, {
       deadlineMs: Date.now() + fetchCap,
       fetchImpl: opts && opts.fetchImpl,
@@ -543,14 +589,14 @@ function officialPathSearchTavily(env, q, tavilyOpts, subCtx) {
 
 export async function discoverOfficialDomain(env, entity, budget, opts) {
   const ent = String(entity || "").trim().slice(0, 80);
-  const searchTmo = officialStepTimeoutMs(budget, false, 8000);
+  const searchTmo = effectiveStepTimeoutMs(budget, false, 8000, opts);
   if (!ent || searchTmo < OFFICIAL_MIN_STEP_MS) return { ok: false, error: "budget" };
   if (isJunkOfficialEntity(ent, null)) return { ok: false, error: "discover_invalid" };
   const seedHit = await tryDiscoverBrandSeedDomains(env, ent, budget, opts);
   if (seedHit) return seedHit;
   const queries = buildDiscoverOfficialQueries(ent, opts && opts.brandPhrases);
   for (const q of queries) {
-    const tmo = officialStepTimeoutMs(budget, false, 8000);
+    const tmo = effectiveStepTimeoutMs(budget, false, 8000, opts);
     if (tmo < OFFICIAL_MIN_STEP_MS) break;
     const pack = await officialPathSearchTavily(
       env,
@@ -586,7 +632,7 @@ async function maybeFollowPlatformPriceLink(direct, ctx, plan, budget, skuAnchor
   const picked = pickPriceFollowHref(links, { skuAnchor, landingRegistrable: landingReg });
   if (!picked || !picked.href) return direct;
   if (budget.remaining() < OFFICIAL_MIN_STEP_MS) return direct;
-  const fetchCap = Math.min(OFFICIAL_FETCH_MAX_MS, Math.max(0, budget.deadline - Date.now()));
+  const fetchCap = clampFetchCapMs(budget, ctx, OFFICIAL_FETCH_MAX_MS);
   if (fetchCap < OFFICIAL_MIN_STEP_MS) return direct;
   let lockHost = "";
   try {
@@ -659,6 +705,12 @@ async function coordTestOfficialSearchTavily(env, q, opts) {
 }
 
 export async function runOfficialWebPath(env, plan, ctx) {
+  if (ctx && ctx.requireEntitiesLeft === true) {
+    const el = ctx.entitiesLeft;
+    if (el == null || !Number.isFinite(el) || el < 1) {
+      throw new OfficialMultiEntitiesLeftError("entitiesLeft required");
+    }
+  }
   const uiLang = ctx.uiLang || "zh";
   const replyLang = ctx.replyLang || uiLang;
   const budget = ctx.budget;
@@ -671,7 +723,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
     fallback: false,
   };
   let domain = normalizeOfficialDomain(plan.official_domain);
-  if (!domain && plan.entity && officialStepTimeoutMs(budget, false, 8000) >= OFFICIAL_MIN_STEP_MS) {
+  if (!domain && plan.entity && effectiveStepTimeoutMs(budget, false, 8000, ctx) >= OFFICIAL_MIN_STEP_MS) {
     const brandPhrases = collectBrandDiscoverPhrases(
       ctx && ctx.message,
       ctx && ctx.history,
@@ -708,7 +760,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
   const queries = buildOfficialSearchQueries(plan, userMessage);
   let hasMaterial = false;
   for (const q of queries) {
-    const tmo = officialStepTimeoutMs(budget, hasMaterial, 8000);
+    const tmo = effectiveStepTimeoutMs(budget, hasMaterial, 8000, ctx);
     if (tmo < OFFICIAL_MIN_STEP_MS) break;
     const pack = await coordTestOfficialSearchTavily(env, q, {
       skipRefine: true,
@@ -761,15 +813,12 @@ export async function runOfficialWebPath(env, plan, ctx) {
         officialDomain: domain,
       }
     : null;
-  const fetchDeadline = officialOpDeadlineMs(budget, hasMaterial);
+  const fetchDeadline = effectiveOpDeadlineMs(budget, hasMaterial, ctx);
   for (let fi = 0; fi < candidates.length; fi++) {
     if (budget.remaining() < OFFICIAL_MIN_STEP_MS) break;
     const fetchUrl = candidates[fi];
     if (!fetchUrl || !fetchDeadline) break;
-    const fetchCap = Math.min(
-      OFFICIAL_FETCH_MAX_MS,
-      Math.max(0, Math.min(budget.deadline, fetchDeadline) - Date.now())
-    );
+    const fetchCap = clampFetchCapMs(budget, ctx, OFFICIAL_FETCH_MAX_MS);
     if (fetchCap < OFFICIAL_MIN_STEP_MS) break;
     if (fi > 0) {
       notes.push(

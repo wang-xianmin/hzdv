@@ -35,6 +35,7 @@ import {
   runGeneralTavily,
   buildWebCtxFromParts,
   officialMultiMissingEntities,
+  OfficialMultiEntitiesLeftError,
 } from "../lib/official-web-run.js";
 import {
   WEB_CTX_HARD_CAP,
@@ -192,7 +193,7 @@ export function buildPriceCompareInsufficientWebCtx(
   });
 }
 
-async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
+export async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
   const plans = Array.isArray(webPlan.plans) ? webPlan.plans : [];
   const notes = runCtx.notes;
   const domains = [];
@@ -213,11 +214,23 @@ async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang) {
 
   const perEntityHasSections = {};
 
-  for (const sub of plans) {
+  for (let i = 0; i < plans.length; i++) {
+    const sub = plans[i];
+    const entitiesLeft = plans.length - i;
+    const pathCtx = {
+      ...runCtx,
+      entitiesLeft,
+      requireEntitiesLeft: true,
+    };
+      const el = pathCtx.entitiesLeft;
+    if (!Number.isFinite(el) || el < 1) {
+      throw new OfficialMultiEntitiesLeftError("entitiesLeft invalid");
+    }
     let off;
     try {
-      off = await runOfficialWebPath(env, sub, runCtx);
+      off = await runOfficialWebPath(env, sub, pathCtx);
     } catch (eOff) {
+      if (eOff instanceof OfficialMultiEntitiesLeftError) throw eOff;
       off = { ok: false, official: { strategy: "official", fallback: true } };
     }
     if (sub && sub.entity) {
@@ -704,6 +717,7 @@ export async function onRequest(context) {
       try {
         multi = await executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLang);
       } catch (eMulti) {
+        if (eMulti instanceof OfficialMultiEntitiesLeftError) throw eMulti;
         const planEnts = (webPlan.plans || [])
           .map((p) => p && p.entity)
           .filter(Boolean);
@@ -910,6 +924,7 @@ export async function onRequest(context) {
     }, runCtx)
     );
   } catch (e) {
+    if (e instanceof OfficialMultiEntitiesLeftError) throw e;
     console.error("llm-websearch:", e);
     notes.push(
       uiLang === "en"
