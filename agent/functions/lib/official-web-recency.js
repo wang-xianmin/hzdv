@@ -50,6 +50,29 @@ export function buildOfficialSearchQueries(plan, message) {
   return [q0, q1];
 }
 
+const OFFICIAL_PRICING_QUERY_RE = /定价|价格|pricing|计费|token/i;
+
+export function officialPricingSearchQuery(entity) {
+  const ent = String(entity || "").trim().slice(0, 60);
+  return ((ent ? ent + " " : "") + "定价 价格 pricing 计费 token")
+    .trim()
+    .slice(0, 200);
+}
+
+/** Replace (never append past the 2-query official search cap) one slot. */
+export function replaceOfficialQueryWithPricing(queries, entity) {
+  const list = (Array.isArray(queries) ? queries : [])
+    .map((q) => String(q || "").trim())
+    .filter(Boolean)
+    .slice(0, 2);
+  if (list.some((q) => OFFICIAL_PRICING_QUERY_RE.test(q))) return list;
+  const pricingQuery = officialPricingSearchQuery(entity);
+  if (list.length >= 2) list[list.length - 1] = pricingQuery;
+  else if (list.length === 1) list[0] = pricingQuery;
+  else list.push(pricingQuery);
+  return list.slice(0, 2);
+}
+
 export function recencyQueryLooksGeneric(q) {
   const s = String(q || "");
   return RECENCY_ZH.test(s) || RECENCY_EN.test(s);

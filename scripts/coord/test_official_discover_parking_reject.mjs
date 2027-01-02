@@ -46,7 +46,10 @@ const fetchShell = async (url, init) => {
   }
   return { ok: false };
 };
+// rev5: a js_shell root on a registry brand-seed domain locks the domain
+// (seed dom pre-matched); direct reads then skip the shell root. See
+// test_brand_seed_lock_js_shell.mjs.
 const rShell = await runDiscover(fetchShell);
-assert.ok(!rShell.ok || rShell.domain !== "inclusionai.com" || rShell.via !== "brand_seed");
+assert.ok(rShell.ok && rShell.domain === "inclusionai.com" && rShell.via === "brand_seed" && rShell.rootJsShell === true);
 
 console.log("test_official_discover_parking_reject.mjs OK");

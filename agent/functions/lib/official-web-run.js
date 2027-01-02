@@ -39,6 +39,7 @@ import {
 } from "./official-web-discover.js";
 import {
   buildOfficialSearchQueries,
+  replaceOfficialQueryWithPricing,
   sortUrlsByRecencyScore,
   scoreOfficialDirectUrl,
   hasDeepIdQuery,
@@ -50,8 +51,16 @@ import {
   extractSeriesAnchors,
   bestMainGenerationFromAttempt,
 } from "./web-intel-material-hints.js";
-import { bumpSubrequests, bumpFromOpts } from "./official-subrequest.js";
 import {
+  bumpSubrequests,
+  bumpFromOpts,
+  entityOfficialSubrequestCap,
+  entitySubrequestBudgetExhausted,
+  resolveSubrequestCtx,
+  MIN_DIRECT_READ_SUBREQUESTS,
+} from "./official-subrequest.js";
+import {
+  messageOfficialPricingIntent,
   entityPriceMaterialReady,
   fitSectionAroundSkuAnchor,
   isPlatformCatalogOrMarketingLanding,
@@ -526,6 +535,7 @@ async function tryDiscoverBrandSeedDomains(env, ent, budget, opts) {
   for (const seed of seeds) {
     const dom = normalizeOfficialDomain(seed);
     if (!dom || !seedDomainMatchesEntity(ent, dom)) continue;
+    if (entitySubrequestBudgetExhausted(opts)) break;
     const dohTmo = effectiveStepTimeoutMs(budget, false, 2500, opts);
     if (dohTmo < 400) break;
     const v = await validatePublicHostname(dom, {
@@ -542,13 +552,14 @@ async function tryDiscoverBrandSeedDomains(env, ent, budget, opts) {
       fetchImpl: opts && opts.fetchImpl,
       subrequestCtx: opts,
     });
-    const gate = brandSeedRootRejectsDomainLock(probe, ent);
+    const gate = brandSeedRootRejectsDomainLock(probe, ent, dom);
     if (gate.reject) continue;
     return {
       ok: true,
       domain: dom,
       sourceUrl: "https://" + dom + "/",
       via: "brand_seed",
+      rootJsShell: gate.reason === "brand_seed_root_js_shell",
     };
   }
   return null;
@@ -596,6 +607,7 @@ export async function discoverOfficialDomain(env, entity, budget, opts) {
   if (seedHit) return seedHit;
   const queries = buildDiscoverOfficialQueries(ent, opts && opts.brandPhrases);
   for (const q of queries) {
+    if (entitySubrequestBudgetExhausted(opts)) break;
     const tmo = effectiveStepTimeoutMs(budget, false, 8000, opts);
     if (tmo < OFFICIAL_MIN_STEP_MS) break;
     const pack = await officialPathSearchTavily(
@@ -723,18 +735,19 @@ export async function runOfficialWebPath(env, plan, ctx) {
     fallback: false,
   };
   let domain = normalizeOfficialDomain(plan.official_domain);
+  let rootJsShellKnown = false;
   if (!domain && plan.entity && effectiveStepTimeoutMs(budget, false, 8000, ctx) >= OFFICIAL_MIN_STEP_MS) {
     const brandPhrases = collectBrandDiscoverPhrases(
       ctx && ctx.message,
       ctx && ctx.history,
       [plan.entity]
     );
-    const disc = await discoverOfficialDomain(env, plan.entity, budget, {
-      ...(ctx || {}),
-      brandPhrases,
-    });
+    const discOpts = { ...(ctx || {}), brandPhrases };
+    if (ctx && typeof ctx === "object") discOpts.runCtx = ctx;
+    const disc = await discoverOfficialDomain(env, plan.entity, budget, discOpts);
     if (disc.ok) {
       domain = disc.domain;
+      rootJsShellKnown = !!disc.rootJsShell;
       notes.push(
         uiLang === "en"
           ? "② Official domain located: " + domain
@@ -757,9 +770,17 @@ export async function runOfficialWebPath(env, plan, ctx) {
   const searchPacks = [];
   const userMessage = String((ctx && ctx.message) || "");
   const authoritativeQ = isQuestionNeedsAuthoritativeAnswer(userMessage);
-  const queries = buildOfficialSearchQueries(plan, userMessage);
+  let queries = buildOfficialSearchQueries(plan, userMessage);
+  if (
+    !authoritativeQ &&
+    ((ctx && ctx.isVendorOfficialPriceCompare) ||
+      messageOfficialPricingIntent(userMessage))
+  ) {
+    queries = replaceOfficialQueryWithPricing(queries, plan.entity);
+  }
   let hasMaterial = false;
   for (const q of queries) {
+    if (entitySubrequestBudgetExhausted(ctx)) break;
     const tmo = effectiveStepTimeoutMs(budget, hasMaterial, 8000, ctx);
     if (tmo < OFFICIAL_MIN_STEP_MS) break;
     const pack = await coordTestOfficialSearchTavily(env, q, {
@@ -795,7 +816,7 @@ export async function runOfficialWebPath(env, plan, ctx) {
         : "② 官网检索：丢弃 " + filterOut.dropped + " 条域外结果"
     );
   }
-  const candidates = listOfficialFetchCandidates(
+  let candidates = listOfficialFetchCandidates(
     plan.official_urls,
     allResults,
     domain,
@@ -814,10 +835,53 @@ export async function runOfficialWebPath(env, plan, ctx) {
       }
     : null;
   const fetchDeadline = effectiveOpDeadlineMs(budget, hasMaterial, ctx);
+  const rootUrlKey = (u) => {
+    try {
+      const parsed = new URL(String(u || ""));
+      return parsed.origin + (parsed.pathname || "/");
+    } catch (e) {
+      return String(u || "");
+    }
+  };
+  const jsShellRootKeys = new Set();
+  if (rootJsShellKnown) jsShellRootKeys.add(rootUrlKey("https://" + domain + "/"));
+  const remainingSubrequestSlots = () => {
+    const root = resolveSubrequestCtx(ctx);
+    const count =
+      root && typeof root.subrequestCount === "number" ? root.subrequestCount : 0;
+    return entityOfficialSubrequestCap(ctx) - count;
+  };
+  // Only one direct read fits: score the pool first and skip a known
+  // js_shell root instead of spending the last read on the empty shell.
+  if (
+    candidates.length > 1 &&
+    remainingSubrequestSlots() < MIN_DIRECT_READ_SUBREQUESTS
+  ) {
+    let pool = candidates.slice();
+    if (jsShellRootKeys.size) {
+      const nonRoot = pool.filter(
+        (u) => !jsShellRootKeys.has(rootUrlKey(u)) && !isOfficialSiteRootUrl(u, domain)
+      );
+      if (nonRoot.length) pool = nonRoot;
+    }
+    pool.sort(
+      (a, b) =>
+        scoreOfficialDirectUrl(b, { authoritativeQuestion: authoritativeQ }) -
+        scoreOfficialDirectUrl(a, { authoritativeQuestion: authoritativeQ })
+    );
+    candidates = pool;
+  }
   for (let fi = 0; fi < candidates.length; fi++) {
     if (budget.remaining() < OFFICIAL_MIN_STEP_MS) break;
     const fetchUrl = candidates[fi];
     if (!fetchUrl || !fetchDeadline) break;
+    if (entitySubrequestBudgetExhausted(ctx)) break;
+    if (
+      remainingSubrequestSlots() < MIN_DIRECT_READ_SUBREQUESTS &&
+      jsShellRootKeys.has(rootUrlKey(fetchUrl))
+    ) {
+      continue;
+    }
     const fetchCap = clampFetchCapMs(budget, ctx, OFFICIAL_FETCH_MAX_MS);
     if (fetchCap < OFFICIAL_MIN_STEP_MS) break;
     if (fi > 0) {
@@ -911,6 +975,12 @@ export async function runOfficialWebPath(env, plan, ctx) {
             : "② 官网直读：1 页（" + ms + "ms）"
       );
       break;
+    }
+    if (
+      attempt.error === "js_shell" &&
+      isOfficialSiteRootUrl(attempt.url || fetchUrl, domain)
+    ) {
+      jsShellRootKeys.add(rootUrlKey(attempt.url || fetchUrl));
     }
     notes.push(
       uiLang === "en"

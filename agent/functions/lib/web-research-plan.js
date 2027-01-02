@@ -25,6 +25,10 @@ import {
   defaultOfficialQueries,
   normalizePlannerEntity,
 } from "./official-web-discover.js";
+import { messageOfficialPricingIntent } from "./official-platform-price.js";
+import { isQuestionNeedsAuthoritativeAnswer } from "./web-intel-material-hints.js";
+
+export { messageOfficialPricingIntent };
 
 export const PLANNER_TIMEOUT_MS = 12000;
 export const PLANNER_RETRY_MIN_MS = 1500;
@@ -585,7 +589,13 @@ export function coerceOfficialPlanAfterPlanner(plan, ctx) {
     }
   }
 
-  if (vendors.length === 1 && (explicit || junkOrEmpty) && seed.strategy === "general") {
+  const pricingIntent = messageOfficialPricingIntent(message);
+  const authoritativeIntent = isQuestionNeedsAuthoritativeAnswer(message);
+  if (
+    vendors.length === 1 &&
+    (explicit || junkOrEmpty || pricingIntent || authoritativeIntent) &&
+    seed.strategy === "general"
+  ) {
     return { coerced: true, note, webPlan: buildSubPlan(vendors[0]) };
   }
 

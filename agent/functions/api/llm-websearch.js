@@ -212,17 +212,16 @@ export async function executeOfficialMulti(env, webPlan, runCtx, replyLang, uiLa
   runCtx.isVendorOfficialPriceCompare = isPriceCompare;
   runCtx.priceCompareSkuAnchors = skuAnchors;
 
+  initSubrequestCounter(runCtx);
   const perEntityHasSections = {};
 
   for (let i = 0; i < plans.length; i++) {
     const sub = plans[i];
     const entitiesLeft = plans.length - i;
-    const pathCtx = {
-      ...runCtx,
-      entitiesLeft,
-      requireEntitiesLeft: true,
-    };
-      const el = pathCtx.entitiesLeft;
+    runCtx.entitiesLeft = entitiesLeft;
+    runCtx.requireEntitiesLeft = true;
+    const pathCtx = runCtx;
+    const el = pathCtx.entitiesLeft;
     if (!Number.isFinite(el) || el < 1) {
       throw new OfficialMultiEntitiesLeftError("entitiesLeft invalid");
     }

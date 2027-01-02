@@ -1,11 +1,34 @@
 import { hasDeepIdQuery } from "./official-web-recency.js";
-import { bumpFromOpts } from "./official-subrequest.js";
+import { bumpFromOpts, resolveSubrequestCtx } from "./official-subrequest.js";
 
 /**
  * 官网直读 SSRF：公网域名校验 + Cloudflare DoH（A/AAAA）
  */
 
 const DOH_URL = "https://cloudflare-dns.com/dns-query";
+
+// Per-request DoH cache: hung on the request-scoped ctx resolved from
+// opts.subrequestCtx (the shared runCtx), so it is created and destroyed
+// with that single request. No module-level state, no cross-request reuse.
+// A hit re-runs the private-IP check over the cached answers and mirrors
+// the A+AAAA subrequest counting, so budget semantics are unchanged;
+// only the real network queries are saved.
+function dohCacheForOpts(opts) {
+  if (!opts || typeof opts !== "object") return null;
+  const candidate =
+    opts.subrequestCtx && typeof opts.subrequestCtx === "object"
+      ? opts.subrequestCtx
+      : typeof opts.subrequestCount === "number"
+        ? opts
+        : null;
+  if (!candidate) return null;
+  const root = resolveSubrequestCtx(candidate);
+  if (!root) return null;
+  if (!(root.__dohOkByHost instanceof Map)) {
+    root.__dohOkByHost = new Map();
+  }
+  return root.__dohOkByHost;
+}
 
 export function normalizeHostname(host) {
   let h = String(host || "")
@@ -149,11 +172,11 @@ async function dohQueryType(name, qtype, fetchFn, signal, opts) {
   }
   if (st !== 0) return { ok: false, error: "doh_status_" + st };
   const answers = ipAnswersFromDoh(json);
-  if (!answers.length) return { ok: true, hasRecords: false };
+  if (!answers.length) return { ok: true, hasRecords: false, answers };
   for (const ans of answers) {
     if (answerLooksPrivate(ans)) return { ok: false, error: "private_dns" };
   }
-  return { ok: true, hasRecords: true };
+  return { ok: true, hasRecords: true, answers };
 }
 
 export async function resolveHostViaDoh(host, opts) {
@@ -168,7 +191,20 @@ export async function resolveHostViaDoh(host, opts) {
     return Math.max(0, deadline - Date.now());
   }
 
+  const okCache = dohCacheForOpts(opts);
+  if (okCache && okCache.has(name)) {
+    if (remaining() < 200) return { ok: false, error: "doh_timeout" };
+    const hit = okCache.get(name) || {};
+    const hitAnswers = Array.isArray(hit.answers) ? hit.answers : [];
+    for (const ans of hitAnswers) {
+      if (answerLooksPrivate(ans)) return { ok: false, error: "private_dns" };
+    }
+    bumpFromOpts(opts, 2);
+    return { ok: true, cached: true };
+  }
+
   let sawPublic = false;
+  const collectedAnswers = [];
   const types = [1, 28];
   for (const qtype of types) {
     const rem = remaining();
@@ -179,6 +215,7 @@ export async function resolveHostViaDoh(host, opts) {
       const r = await dohQueryType(name, qtype, fetchFn, ctrl ? ctrl.signal : undefined, opts);
       if (!r.ok) return r;
       if (r.hasRecords) sawPublic = true;
+      if (Array.isArray(r.answers)) collectedAnswers.push(...r.answers);
     } catch (e) {
       if (e && e.name === "AbortError") return { ok: false, error: "doh_timeout" };
       return { ok: false, error: "doh_fail" };
@@ -187,6 +224,7 @@ export async function resolveHostViaDoh(host, opts) {
     }
   }
   if (!sawPublic) return { ok: false, error: "doh_empty" };
+  if (okCache) okCache.set(name, { answers: collectedAnswers });
   return { ok: true };
 }
 

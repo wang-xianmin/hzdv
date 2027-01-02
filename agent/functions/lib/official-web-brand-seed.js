@@ -1,4 +1,13 @@
 /** Brand-seed discover: root probe before domain lock (no vendor URL constants). */
+import { seedDomainMatchesEntity } from "./official-web-discover.js";
+
+function hostFromProbeUrl(url) {
+  try {
+    return new URL(String(url || "")).hostname.toLowerCase();
+  } catch (e) {
+    return "";
+  }
+}
 
 export const BRAND_SEED_MIN_ROOT_VISIBLE = 50;
 
@@ -18,12 +27,26 @@ export function rootShowsModelSignals(text, entity) {
   return false;
 }
 
-export function brandSeedRootRejectsDomainLock(probe, entity) {
-  if (!probe || !probe.ok) {
-    return { reject: true, reason: (probe && probe.error) || "fetch_fail" };
+export function brandSeedRootRejectsDomainLock(probe, entity, seedDom) {
+  if (!probe) {
+    return { reject: true, reason: "fetch_fail" };
   }
+  // fetchOfficialPage returns js_shell as ok=false (no host field): lock the
+  // domain first, matched via the pre-matched seed dom or probe.url host.
   if (probe.error === "js_shell") {
+    const seed = String(seedDom || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .split("/")[0];
+    const matchHost = seed || hostFromProbeUrl(probe.url);
+    if (matchHost && seedDomainMatchesEntity(entity, matchHost)) {
+      return { reject: false, reason: "brand_seed_root_js_shell" };
+    }
     return { reject: true, reason: "js_shell" };
+  }
+  if (!probe.ok) {
+    return { reject: true, reason: probe.error || "fetch_fail" };
   }
   const vis =
     probe.visibleLen != null

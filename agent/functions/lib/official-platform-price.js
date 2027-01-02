@@ -51,6 +51,10 @@ export function isVendorOfficialPriceCompareQuestion(message, vendors) {
   return PRICE_COMPARE_MSG_RE.test(String(message || ""));
 }
 
+export function messageOfficialPricingIntent(message) {
+  return PRICE_COMPARE_MSG_RE.test(String(message || ""));
+}
+
 export function vendorTokenMatchesEntity(sku, entity) {
   const ent = String(entity || "").trim();
   const s = String(sku || "").toLowerCase();
